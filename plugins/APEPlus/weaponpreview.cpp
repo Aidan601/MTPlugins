@@ -2,6 +2,8 @@
 // preview (preview Model, Attach Model and tags answered for the weapon), then anims are swapped with SetAnim.
 #include "modtools_plugin.hpp"
 #include "weaponpreview.h"
+#include "playeranim.h"
+#include "notefx.h"
 #include "notesounds.h"
 #include "fxplayer.h"
 #include "previewfix.h"
@@ -164,8 +166,10 @@ namespace
     } g_set;
 
     // ---- the selected weapon ----
-    const char* const kWeaponTypes[] = {"bulletweapon", "projectileweapon", "dualwieldweapon", "dualwieldprojectileweapon"};
-    int g_types[4] = {-2, -2, -2, -2};
+    const char* const kWeaponTypes[] = {"bulletweapon", "projectileweapon", "dualwieldweapon", "dualwieldprojectileweapon",
+                                        "grenadeweapon", "meleeweapon", "gasweapon", "cybercomweapon"};
+    const int kWeaponTypeCount = int(sizeof kWeaponTypes / sizeof *kWeaponTypes);
+    int g_types[kWeaponTypeCount] = {-2, -2, -2, -2, -2, -2, -2, -2};
     unsigned g_dispatches = 0;
     int g_lastType = -9;
     std::string g_dispLog;
@@ -175,6 +179,8 @@ namespace
     void* g_widget = nullptr;            // apePreviewWidget, from the dispatch
     bool g_firstPerson = true;
     bool g_ads = false, g_holdFire = false;
+    bool g_tpAimed = false;              // 3P: the scene plays the ADS idle (set once the aim-in blend is done)
+    bool g_tpSwitch = false;             // 3P: the aim-in blend finished, Tick switches the scene to the ADS idle
     float g_adsFrac = 0;                 // the aim fraction, 0 hip to 1 aimed
     float g_adsUpWeight = 0;             // ADS Up's weight, ADS Down has the rest
     ULONGLONG g_adsTick = 0;
@@ -248,24 +254,47 @@ namespace
     void DropShells();
     void AttachParts(bool fp);
     std::string W(const char* key);
+    std::string AnimW(const char* key);
+    std::string TagW(const char* key);
+    bool LeftHand();
+    bool SetEntryName(uint8_t* entry, const char* name, size_t n);
+
+    // an attached model without an anim of its own keeps no name: APE times the preview by the longest named entry
+    void ClearStillNames()
+    {
+        uint8_t* e = Entries();
+        for (int i = 1; e && i < 32; ++i)
+        {
+            uint8_t* entry = e + size_t(i) * kEntryStride;
+            uint8_t* inst = entry[kEntryInUse] ? *reinterpret_cast<uint8_t**>(entry + kEntryHolder) : nullptr;
+            if (inst && !*reinterpret_cast<void**>(inst + kInstAnim)) SetEntryName(entry, "", 0);
+        }
+    }
+
     bool Build(const std::string& anim)
     {
         if (!g_weapon || !g_widget) return false;
         uint8_t* xr = Find(anim, g_xanimType);
         if (!xr) { g_status = "anim '" + anim + "' is not in gdt.db"; Say(g_status); return false; }
         const bool fp = g_firstPerson;
+        // 3P holds the World Gun on its World Model Tag, still: the game never plays player anims on a world model
         const std::string gun = W(fp ? "gunModel" : "worldModel");
+        const bool left = LeftHand();
+        std::string tag = fp ? TagW("viewmodelTag") : left ? TagW("worldModelTagLeft") : TagW("worldModelTagRight");
+        if (tag.empty()) tag = left ? "tag_weapon_left" : "tag_weapon_right";
         g_over = {{"previewModel", fp ? g_set.arms : g_set.body},
                   {"previewAttachModel", gun},
-                  {"previewAlignParentTag", "tag_weapon_right"},
+                  {"previewAlignParentTag", tag},
                   {"previewAlignChildTag", fp ? "tag_weapon" : "tag_origin"}};
         g_overRecord = xr;
         DropShells();
         ba::previewfix::ClearLayers();
+        ba::previewfix::SetAttachStill(!fp);
         g_inBuild = true;
         DispatchSafe(g_widget, xr);
         g_inBuild = false;
         if (!gun.empty()) AttachParts(fp);
+        ClearStillNames();
         if (g_camWeapon != g_weapon || g_camFirstPerson != fp) { SetCamera(fp); g_camWeapon = g_weapon; g_camFirstPerson = fp; }
         g_sceneAnim = anim;
         g_sceneFirstPerson = fp;
@@ -294,7 +323,7 @@ namespace
         __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     }
 
-    // the anim on the preview Model and on every attached model that plays one (the view gun)
+    // the anim on the preview Model and, in 1P, on every attached model that plays one (the view gun)
     bool SwitchAnim(const std::string& anim)
     {
         if (anim == g_sceneAnim && g_sceneFirstPerson == g_firstPerson) { ResetTime(); return true; }
@@ -307,7 +336,7 @@ namespace
             uint8_t* entry = e + size_t(i) * kEntryStride;
             uint8_t* inst = entry[kEntryInUse] || i == 0 ? *reinterpret_cast<uint8_t**>(entry + kEntryHolder) : nullptr;
             if (!inst || !entry[kEntryEnabled]) continue;
-            if (i > 0 && !*reinterpret_cast<void**>(inst + kInstAnim)) continue;
+            if (i > 0 && (!g_firstPerson || !*reinterpret_cast<void**>(inst + kInstAnim))) { SetEntryName(entry, "", 0); continue; }
             ok = SetAnimSafe(entry + kEntryHolder, &s) && SetEntryName(entry, anim.c_str(), anim.size());
         }
         if (!ok) { g_trace += "switch " + anim + ": SetAnim failed, rebuilt; "; return Build(anim); }
@@ -381,7 +410,7 @@ namespace
 
     void Flash()
     {
-        if (!g_fxOn || !g_weapon) return;
+        if (!g_fxOn || !ba::notefx::On() || !g_weapon) return;
         const std::string path = W(g_sceneFirstPerson ? "viewFlashEffect" : "worldFlashEffect");
         if (path.empty()) return;
         ba::fxplayer::Xform x{};
@@ -496,7 +525,7 @@ namespace
 
     void Eject()
     {
-        if (!g_fxOn || !g_weapon) return;
+        if (!g_fxOn || !ba::notefx::On() || !g_weapon) return;
         const std::string path = W(g_sceneFirstPerson ? "viewShellEjectEffect" : "worldShellEjectEffect");
         if (path.empty()) return;
         for (const std::string& m : ba::fxplayer::ModelNames(path)) EnsureShells(m);
@@ -555,6 +584,21 @@ namespace
         }
         return Field(g_weapon, key);
     }
+    // an anim field, or its Left twin on the left hand weapon of a dual wield pair
+    std::string AnimW(const char* key)
+    {
+        const std::string v = W(key);
+        return v.empty() ? W((std::string(key) + "Left").c_str()) : v;
+    }
+    // a tag field, "" when it holds no bone name (some stock tags are a control character)
+    std::string TagW(const char* key)
+    {
+        const std::string v = W(key);
+        for (char c : v) if (static_cast<unsigned char>(c) <= ' ') return {};
+        return v;
+    }
+    bool LeftHand() { return W("idleAnim").empty() && !W("idleAnimLeft").empty(); }
+    bool IsGrenade() { return g_weaponType == "grenadeweapon"; }
     double Seconds(const char* key, double def) { const std::string v = W(key); double d = v.empty() ? def : atof(v.c_str()); return d > 0 ? d : def; }
     std::string Sound(const std::string& base)
     {
@@ -573,59 +617,107 @@ namespace
         return g_firstPerson ? (player.empty() ? npc : player) : (npc.empty() ? player : npc);
     }
 
-    // ---- third person: the anims the weapon's Player Anim Type plays, by BO3's player anim names ----
+    // ---- third person: the anims the weapon's Player Anim Type plays, from the player anim scripts ----
     struct Tp
     {
         std::string type, prefix;
-        std::string idle, idleAds, fire, fireAds, raise, firstRaise, drop, melee, reload, reloadEmpty, sprint;
+        std::string idle, idleAds, fire, fireAds, raise, firstRaise, drop, melee, meleeCharge, prime, reload, reloadEmpty, sprint;
         std::string found, missing;
     } g_tp;
     std::vector<std::string> g_tpTold;
+    std::string ToolsRoot();
+    // the stock player anim scripts APE+ ships, for installs without share\raw\gamedata\playeranim
+    std::string ShippedScripts()
+    {
+        const std::wstring w = rp::PluginDir() + L"\\playeranim";
+        char buf[MAX_PATH * 2] = {};
+        return WideCharToMultiByte(CP_ACP, 0, w.c_str(), -1, buf, int(sizeof buf), nullptr, nullptr) > 0 ? std::string(buf) : std::string();
+    }
+
+    // a player anim in gdt.db under its own name, else APE+'s shipped copy (apeplus_<name>), else ""
+    std::string PlayerAnim(const std::string& name)
+    {
+        if (name.empty()) return {};
+        if (Find(name, g_xanimType)) return name;
+        const std::string shipped = "apeplus_" + name;
+        return Find(shipped, g_xanimType) ? shipped : std::string();
+    }
+    bool IsTorso(const std::string& anim) { return anim.rfind("pt_", 0) == 0 || anim.rfind("apeplus_pt_", 0) == 0; }
 
     void ResolveTp()
     {
         Tp t;
         t.type = Lower(W("playerAnimType"));
-        t.prefix = rp::ConfigGet("weaponpreview", ("prefix_" + t.type).c_str(), "");
-        if (t.prefix.empty()) t.prefix = t.type.empty() || t.type == "default" || t.type == "other" || t.type == "none" ? "rifle" : t.type;
-        auto pick = [&](std::string& out, const char* label, std::initializer_list<const char*> names)
+        const std::string prefix = rp::ConfigGet("weaponpreview", ("prefix_" + t.type).c_str(), "");
+        t.prefix = !prefix.empty() ? prefix : t.type.empty() || t.type == "default" || t.type == "other" || t.type == "none" ? "rifle" : t.type;
+        ba::playeranim::Query q;
+        q.type = t.type.empty() ? "default" : t.type;
+        q.weapon = Lower(g_weaponName);
+        q.weaponClass = Lower(W("weaponClass"));
+        std::replace(q.weaponClass.begin(), q.weaponClass.end(), ' ', '_');
+        q.weaponType = Lower(W("weaponType"));
+        const std::vector<std::string> dirs = ba::playeranim::Dirs(ToolsRoot(), rp::ConfigGet("weaponpreview", "playeranim", ""), ShippedScripts());
+        // an explicit prefix_<type> wins, then the scripts (map and mod overrides before stock, as the game reads them), then the prefix names
+        auto pick = [&](std::string& out, const char* label, const char* block, bool ads, std::initializer_list<const char*> names)
         {
-            for (const char* n : names)
+            auto guess = [&]()
             {
-                const std::string name = std::string(n[1] == 'b' ? "pb_" : "pt_") + t.prefix + "_stand_" + (n + 3);
-                if (Find(name, g_xanimType)) { out = name; t.found += std::string(t.found.empty() ? "" : ", ") + label; return; }
+                for (const char* n : names)
+                {
+                    const std::string name = std::string(n[1] == 'b' ? "pb_" : "pt_") + t.prefix + "_stand_" + (n + 3);
+                    if (const std::string have = PlayerAnim(name); !have.empty()) return have;
+                }
+                return std::string();
+            };
+            if (!prefix.empty()) out = guess();
+            std::string scripted;
+            q.ads = ads;
+            for (const char* game : {"zm", "mp", "cp"})   // a type the ZM blocks leave to the defaults can have its own anims in MP
+            {
+                q.gametype = game;
+                for (size_t i = 0; out.empty() && i < dirs.size(); ++i)
+                {
+                    const std::string name = ba::playeranim::Resolve(dirs[i], block, q);
+                    if (name.empty()) continue;
+                    if (const std::string have = PlayerAnim(name); !have.empty()) out = have;
+                    else if (scripted.empty()) scripted = name;
+                }
             }
-            t.missing += std::string(t.missing.empty() ? "" : ", ") + std::string(names.begin()[0][1] == 'b' ? "pb_" : "pt_") + t.prefix + "_stand_" + (names.begin()[0] + 3);
+            if (out.empty()) out = guess();
+            if (!out.empty()) { t.found += std::string(t.found.empty() ? "" : ", ") + label + " " + out; return; }
+            t.missing += std::string(t.missing.empty() ? "" : ", ") + label + (scripted.empty() ? std::string(" (no script entry)") : " " + scripted);
         };
-        pick(t.idle, "idle", {"pb_idle"});
-        pick(t.idleAds, "ads idle", {"pb_idle_ads"});
-        pick(t.fire, "fire", {"pt_fire"});
-        pick(t.fireAds, "ads fire", {"pt_fire_ads"});
-        pick(t.raise, "raise", {"pt_raise"});
-        pick(t.firstRaise, "first raise", {"pt_firstraise"});
-        pick(t.drop, "putaway", {"pt_putaway"});
-        pick(t.melee, "melee", {"pt_melee"});
-        pick(t.reload, "reload", {"pt_reload"});
-        pick(t.reloadEmpty, "empty reload", {"pt_reload_empty"});
-        pick(t.sprint, "sprint", {"pb_sprint_f", "pb_sprint"});
+        pick(t.idle, "idle", "idle", false, {"pb_idle"});
+        pick(t.idleAds, "ads idle", "idle", true, {"pb_idle_ads"});
+        pick(t.fire, "fire", "fireweapon", false, {"pt_fire"});
+        pick(t.fireAds, "ads fire", "fireweapon", true, {"pt_fire_ads"});
+        pick(t.raise, "raise", "raiseweapon", false, {"pt_raise"});
+        pick(t.firstRaise, "first raise", "firstraiseweapon", false, {"pt_firstraise"});
+        pick(t.drop, "putaway", "dropweapon", false, {"pt_putaway"});
+        pick(t.melee, "melee", "meleeattack", false, {"pt_melee"});
+        if (g_weaponType == "meleeweapon") pick(t.meleeCharge, "melee charge", "melee_charge", false, {"pt_melee_charge"});
+        if (IsGrenade()) pick(t.prime, "pull pin", "prime_grenade", false, {"pt_prime"});
+        pick(t.reload, "reload", "reload", false, {"pt_reload"});
+        pick(t.reloadEmpty, "empty reload", "reload_empty", false, {"pt_reload_empty"});
+        pick(t.sprint, "sprint", "sprint", false, {"pb_sprint_f", "pb_sprint"});
         g_tp = t;
         if (std::find(g_tpTold.begin(), g_tpTold.end(), t.type) == g_tpTold.end())
         {
             g_tpTold.push_back(t.type);
             Say("Player Anim Type '" + t.type + "': third person anims " + (t.found.empty() ? std::string("none found") : "found: " + t.found)
-                + (t.missing.empty() ? std::string() : "; not in gdt.db: " + t.missing + " (the mod tools ship none for most types, add them to a gdt to see them)"));
+                + (t.missing.empty() ? std::string() : "; not in gdt.db: " + t.missing + " (the mod tools ship few player anims, add them to a gdt to see them)"));
         }
     }
 
     std::string TpReload(bool empty) { return empty && !g_tp.reloadEmpty.empty() ? g_tp.reloadEmpty : !g_tp.reload.empty() ? g_tp.reload : g_set.tpReload; }
-    std::string TpIdle() { return g_ads && !g_tp.idleAds.empty() ? g_tp.idleAds : !g_tp.idle.empty() ? g_tp.idle : g_set.tpIdle; }
+    std::string TpIdle() { return g_tpAimed && !g_tp.idleAds.empty() ? g_tp.idleAds : !g_tp.idle.empty() ? g_tp.idle : g_set.tpIdle; }
 
     Step IdleStep()
     {
         Step s;
         if (g_firstPerson)
         {
-            s.anim = W("idleAnim"); s.loop = true;
+            s.anim = AnimW("idleAnim"); s.loop = true;
             const std::string ads = W("adsUpAnim");
             if (s.anim.empty() && g_ads && !ads.empty()) { s.anim = ads; s.loop = false; s.stay = true; }
         }
@@ -638,7 +730,12 @@ namespace
     {
         Step s;
         if (soundBase) s.sound = Sound(soundBase);
-        if (g_firstPerson) { s.anim = W(animKey); if (s.anim.empty()) s.hold = Seconds(timeKey, defTime); }
+        if (g_firstPerson)
+        {
+            s.anim = AnimW(animKey);
+            // an action that reuses the idle anim lasts its time field, not the whole idle
+            if (s.anim.empty() || s.anim == AnimW("idleAnim")) s.hold = Seconds(timeKey, defTime);
+        }
         else if (!tpAnim.empty() && first) s.anim = tpAnim;
         else s.hold = Seconds(timeKey, defTime);
         return s;
@@ -655,6 +752,13 @@ namespace
             const std::string tpFire = g_ads && !g_tp.fireAds.empty() ? g_tp.fireAds : !g_tp.fire.empty() ? g_tp.fire : g_set.tpFire;
             Step s = Segment(ads ? "adsFireAnim" : "fireAnim", "fireTime", 0.1, "fireSound", tpFire, true);
             s.flash = true;
+            if (IsGrenade())
+            {
+                if (g_firstPerson ? !W("holdFireAnim").empty() : !g_tp.prime.empty())
+                    steps.push_back(Segment("holdFireAnim", "holdFireTime", 0.1, "pullbackSound", g_tp.prime, true));
+                steps.push_back(s);
+                return true;
+            }
             if (g_holdFire) s.hold = Seconds("fireTime", 0.1);
             steps.push_back(s);
             return true;
@@ -680,11 +784,14 @@ namespace
         if (n == "firstraise") { steps.push_back(shared(Segment("firstRaiseAnim", "firstRaiseTime", 1, "firstRaiseSound", g_tp.firstRaise.empty() ? g_tp.raise : g_tp.firstRaise, true), "firstRaiseWeapon")); return true; }
         if (n == "drop") { Step s = shared(Segment("dropAnim", "dropTime", 0.5, "putawaySound", g_tp.drop, true), "putAway"); s.stay = true; steps.push_back(s); return true; }
         if (n == "melee") { steps.push_back(shared(Segment("meleeAnim", "meleeTime", 0.8, nullptr, g_tp.melee, true), "meleeWhoosh")); return true; }
+        if (n == "meleecharge") { steps.push_back(shared(Segment("meleeChargeAnim", "meleeChargeTime", 0.8, nullptr, g_tp.meleeCharge.empty() ? g_tp.melee : g_tp.meleeCharge, true), "meleeWhoosh")); return true; }
+        if (n == "quicktoss") { steps.push_back(Segment("quickTossAnim", "quickTossTime", 0.4, "fireSound", g_tp.fire, true)); return true; }
+        if (n == "detonate") { steps.push_back(Segment("detonateAnim", "detonateTime", 0.2, "detonateSound", {}, false)); return true; }
         if (n == "sprint")
         {
             if (!g_firstPerson)
             {
-                if (g_tp.sprint.empty()) { why = "no 3P sprint anim (pb_" + g_tp.prefix + "_stand_sprint_f) in gdt.db"; return false; }
+                if (g_tp.sprint.empty()) { why = "no 3P sprint anim for Player Anim Type '" + g_tp.type + "' in gdt.db"; return false; }
                 Step s; s.anim = g_tp.sprint; s.loop = true; s.hold = 2 * Seconds("sprintLoopTime", 1);
                 steps.push_back(s);
                 return true;
@@ -708,7 +815,7 @@ namespace
         {
             SwitchAnim(s.anim);
             // a torso anim plays over the body idle, as the game layers them
-            if (!g_sceneFirstPerson && s.anim.rfind("pt_", 0) == 0) ba::previewfix::SetLayer(s.anim, TpIdle());
+            if (!g_sceneFirstPerson && IsTorso(s.anim)) ba::previewfix::SetLayer(s.anim, TpIdle());
         }
         if (!s.sound.empty()) ba::notesounds::PlayAlias(s.sound);
         if (s.flash) { Flash(); Eject(); }
@@ -894,7 +1001,10 @@ namespace
         ModToolsWidget toolbar = nullptr, root = nullptr;
         ModToolsWidget fp = nullptr, tp = nullptr, ads = nullptr, hold = nullptr, list = nullptr, status = nullptr;
         ModToolsWidget arms = nullptr, body = nullptr, tpIdle = nullptr, tpFire = nullptr, tpReload = nullptr;
+        ModToolsWidget modelsToggle = nullptr, models = nullptr;
         bool tried = false;
+        struct Item { ModToolsWidget w; const char* keys; const char* types; };
+        std::vector<Item> items;             // shown by the type's fields (SyncItems)
         std::vector<std::string> listAnims;
         bool filling = false;
     } g_bar;
@@ -942,6 +1052,26 @@ namespace
         for (ModToolsWidget tb : old) { rp::host->ui->SetVisible(tb, 0); qf.deleteLater(tb); }
     }
 
+    // the action's name as APE titles the weapon field it plays
+    std::string ActionTitle(const std::string& a)
+    {
+        static const std::pair<const char*, const char*> titles[] = {{"idle", "Idle"}, {"fire", "Fire"}, {"reload", "Reload"}, {"emptyreload", "Reload Empty"},
+                                                                     {"raise", "Raise"}, {"firstraise", "First Raise"}, {"drop", "Drop"}, {"sprint", "Sprint"}, {"melee", "Melee"},
+                                                                     {"meleecharge", "Melee Charge"}, {"quicktoss", "Quick Toss"}, {"detonate", "Detonate"}};
+        for (const auto& [k, t] : titles) if (a == k) return t;
+        return a.rfind("anim ", 0) == 0 ? a.substr(5) : a;
+    }
+    std::string AnimLabel(const std::string& anim)
+    {
+        return anim.rfind("apeplus_", 0) == 0 ? anim.substr(8) + " (APE+ stock copy)" : anim;
+    }
+    std::string StatusLine(const std::string& action)
+    {
+        std::string s = g_weaponName + "  |  " + (g_firstPerson ? "first person" : "third person") + (g_ads ? ", ADS" : "") + "  |  " + ActionTitle(action);
+        if (!g_sceneAnim.empty() && g_sceneAnim != ActionTitle(action)) s += ": " + AnimLabel(g_sceneAnim);
+        return s;
+    }
+
     void SetStatus(const std::string& s)
     {
         g_status = s;
@@ -956,6 +1086,20 @@ namespace
         ui->SetChecked(g_bar.tp, g_firstPerson ? 0 : 1);
     }
 
+    // an action shows when the weapon type has one of its fields (keys, lower case) and is one of its types ("" = any, "!" = all but)
+    void SyncItems()
+    {
+        const auto& awi = AwiKeys(g_weaponType);
+        auto listed = [](const char* list, const std::string& word) { return (" " + std::string(list) + " ").find(" " + word + " ") != std::string::npos; };
+        for (const Bar::Item& it : g_bar.items)
+        {
+            const bool allBut = *it.types == '!';
+            bool on = !*it.types || listed(it.types + (allBut ? 1 : 0), g_weaponType) != allBut;
+            if (on && !awi.empty()) on = std::any_of(awi.begin(), awi.end(), [&](const auto& k) { return listed(it.keys, k.first); });
+            rp::host->ui->SetVisible(it.w, on ? 1 : 0);
+        }
+    }
+
     void FillList()
     {
         if (!g_bar.list || !g_weapon) return;
@@ -963,7 +1107,7 @@ namespace
         g_bar.filling = true;
         ui->ComboClear(g_bar.list);
         g_bar.listAnims.clear();
-        ui->ComboAdd(g_bar.list, "Play one anim...");
+        ui->ComboAdd(g_bar.list, "Other anims of this weapon (first person)...");
         g_bar.listAnims.push_back({});
         for (const AnimField& f : AwiFields(g_weaponType))
         {
@@ -1006,10 +1150,12 @@ namespace
     void OnAds(void*, int on)
     {
         g_ads = on != 0;
-        if (!g_weapon || !g_firstPerson) return;
+        if (!g_weapon) return;
         const std::string snd = SharedSound(g_ads ? "raiseADSWeapon" : "lowerADSWeapon");
         if (!snd.empty()) ba::notesounds::PlayAlias(snd);
-        if (g_action.empty()) Action("idle");
+        // 3P aims in from the hip idle (UpdateAds blends, then switches), aiming out starts from the hip idle at once
+        if (!g_firstPerson) { g_tpSwitch = false; if (g_ads) return; g_tpAimed = false; }
+        if (g_action.empty() || g_action == "idle") Action("idle");
     }
     void OnHold(void*, int on) { g_holdFire = on != 0; }
     void OnList(void*, int index)
@@ -1034,6 +1180,7 @@ namespace
         if (affects) Rebuild();
     }
     void OnView(void*) { SetCamera(g_firstPerson); }
+    void OnModels(void*, int on) { if (g_bar.models) rp::host->ui->SetVisible(g_bar.models, on ? 1 : 0); }
 
     ModToolsWidget Button(ModToolsWidget row, const char* text, const char* action, const char* tip)
     {
@@ -1044,18 +1191,6 @@ namespace
         ui->BoxAddWidget(row, b, 0);
         return b;
     }
-    ModToolsWidget Edit(ModToolsWidget row, const char* label, std::string* field, const char* tip)
-    {
-        const ModToolsUiApi* ui = rp::host->ui;
-        ModToolsWidget l = ui->Label(label, g_bar.root);
-        ui->BoxAddWidget(row, l, 0);
-        ModToolsWidget e = ui->LineEdit(field->c_str(), g_bar.root);
-        ui->SetToolTip(e, tip);
-        rp::host->OnChanged(rp::self, e, &OnEdit, field);
-        ui->BoxAddWidget(row, e, 1);
-        return e;
-    }
-
     bool MakeBar()
     {
         if (g_bar.root) return true;
@@ -1084,47 +1219,80 @@ namespace
         ui->BoxAddLayout(col, row2, 0);
         ui->BoxAddLayout(col, row3, 0);
 
-        g_bar.fp = ui->RadioButton("1P", g_bar.root);
-        g_bar.tp = ui->RadioButton("3P", g_bar.root);
-        ui->SetToolTip(g_bar.fp, "First person: the arms and the View Gun, the camera at the eye");
-        ui->SetToolTip(g_bar.tp, "Third person: the body and the World Gun on tag_weapon_right");
+        // ---- row 1: how the weapon is shown ----
+        g_bar.fp = ui->RadioButton("First person", g_bar.root);
+        g_bar.tp = ui->RadioButton("Third person", g_bar.root);
+        ui->SetToolTip(g_bar.fp, "The arms and the View Gun, seen from the eye");
+        ui->SetToolTip(g_bar.tp, "The body holding the World Gun on its World Model Tag (tag_weapon_right when empty), anims from the Player Anim Type");
         rp::host->OnChanged(rp::self, g_bar.fp, &OnMode, reinterpret_cast<void*>(1));
         rp::host->OnChanged(rp::self, g_bar.tp, &OnMode, nullptr);
         ui->BoxAddWidget(row1, g_bar.fp, 0);
         ui->BoxAddWidget(row1, g_bar.tp, 0);
-        Button(row1, "Idle", "idle", nullptr);
-        Button(row1, "Fire", "fire", "Fire anim, fire sound and flash, back to idle");
-        g_bar.hold = ui->CheckBox("Hold", g_bar.root);
-        ui->SetToolTip(g_bar.hold, "Fire repeats every Fire Time (fireTime) until unticked");
-        rp::host->OnChanged(rp::self, g_bar.hold, &OnHold, nullptr);
-        ui->BoxAddWidget(row1, g_bar.hold, 0);
-        g_bar.ads = ui->CheckBox("ADS", g_bar.root);
-        ui->SetToolTip(g_bar.ads, "First person aims: the ADS Up pose over idle and fire, Fire plays ADS Fire");
+        g_bar.ads = ui->CheckBox("Aim down sights", g_bar.root);
+        ui->SetToolTip(g_bar.ads, "Idle and Fire play aimed: the ADS Up pose and ADS Fire in first person, the ADS anims in third person");
         rp::host->OnChanged(rp::self, g_bar.ads, &OnAds, nullptr);
         ui->BoxAddWidget(row1, g_bar.ads, 0);
-        Button(row1, "Reload", "reload", "Reload (start, a loop per round, end when Segmented Reload is set)");
-        Button(row1, "Empty", "emptyreload", "Empty reload");
         ui->BoxAddStretch(row1, 1);
-
-        Button(row2, "Raise", "raise", nullptr);
-        Button(row2, "First raise", "firstraise", nullptr);
-        Button(row2, "Drop", "drop", nullptr);
-        Button(row2, "Sprint", "sprint", "Sprint in, loop, out");
-        Button(row2, "Melee", "melee", nullptr);
-        g_bar.list = ui->ComboBox(g_bar.root);
-        ui->SetToolTip(g_bar.list, "Every anim the weapon sets, played on its own in first person");
-        rp::host->OnChanged(rp::self, g_bar.list, &OnList, nullptr);
-        ui->BoxAddWidget(row2, g_bar.list, 1);
-        ModToolsWidget view = ui->PushButton("View", g_bar.root);
-        ui->SetToolTip(view, "Camera back to the eye (1P) or in front of the body (3P)");
+        ModToolsWidget view = ui->PushButton("Reset camera", g_bar.root);
+        ui->SetToolTip(view, "Camera back to the eye (first person) or in front of the body (third person)");
         rp::host->OnClicked(rp::self, view, &OnView, nullptr);
-        ui->BoxAddWidget(row2, view, 0);
+        ui->BoxAddWidget(row1, view, 0);
+        g_bar.modelsToggle = ui->CheckBox("Models", g_bar.root);
+        ui->SetToolTip(g_bar.modelsToggle, "Show the arms and body models and the fallback third person anims");
+        rp::host->OnChanged(rp::self, g_bar.modelsToggle, &OnModels, nullptr);
+        ui->BoxAddWidget(row1, g_bar.modelsToggle, 0);
 
-        g_bar.arms = Edit(row3, "Arms", &g_set.arms, "1P arms model (xmodel)");
-        g_bar.body = Edit(row3, "Body", &g_set.body, "3P body model (a full body xmodel)");
-        g_bar.tpIdle = Edit(row3, "3P idle", &g_set.tpIdle, "3P idle xanim on the body");
-        g_bar.tpFire = Edit(row3, "3P fire", &g_set.tpFire, "3P fire xanim, empty = the idle pose for Fire Time");
-        g_bar.tpReload = Edit(row3, "3P reload", &g_set.tpReload, "3P reload xanim, empty = the idle pose for the reload times");
+        // ---- rows 2 and 3: what it plays, named like the weapon's anim fields ----
+        Button(row2, "Idle", "idle", "Idle, looped");
+        auto item = [&](ModToolsWidget w, const char* keys, const char* types) { g_bar.items.push_back({w, keys, types}); };
+        item(Button(row2, "Fire", "fire", "Fire anim, fire sound and flash, then back to idle (a grenade pulls the pin, then throws)"), "fireanim fireanimleft", "");
+        g_bar.hold = ui->CheckBox("Hold fire", g_bar.root);
+        ui->SetToolTip(g_bar.hold, "Fire repeats every Fire Time until unticked");
+        rp::host->OnChanged(rp::self, g_bar.hold, &OnHold, nullptr);
+        ui->BoxAddWidget(row2, g_bar.hold, 0);
+        item(g_bar.hold, "fireanim fireanimleft", "!grenadeweapon");
+        item(Button(row2, "Quick Toss", "quicktoss", "Quick Toss (thrown without holding)"), "quicktossanim", "");
+        item(Button(row2, "Detonate", "detonate", "Detonate"), "detonateanim", "grenadeweapon");
+        item(Button(row2, "Reload", "reload", "Reload (start, a loop per round, end when Segmented Reload is set)"), "reloadanim reloadanimleft", "");
+        item(Button(row2, "Reload Empty", "emptyreload", "Reload with an empty clip"), "reloademptyanim reloademptyanimleft", "");
+        item(Button(row2, "Melee", "melee", nullptr), "meleeanim", "");
+        item(Button(row2, "Melee Charge", "meleecharge", "Melee Charge (the lunge)"), "meleechargeanim", "meleeweapon cybercomweapon");
+        ui->BoxAddStretch(row2, 1);
+
+        item(Button(row3, "Raise", "raise", "Raise (switching to the weapon)"), "raiseanim", "");
+        item(Button(row3, "First Raise", "firstraise", "First Raise (the first time the weapon is picked up)"), "firstraiseanim", "");
+        item(Button(row3, "Drop", "drop", "Drop (switching away from the weapon), held at the end"), "dropanim", "");
+        item(Button(row3, "Sprint", "sprint", "Sprint in, loop, out"), "sprintloopanim", "");
+        g_bar.list = ui->ComboBox(g_bar.root);
+        ui->SetToolTip(g_bar.list, "Any anim the weapon sets, played once on its own in first person");
+        rp::host->OnChanged(rp::self, g_bar.list, &OnList, nullptr);
+        ui->BoxAddWidget(row3, g_bar.list, 1);
+
+        // ---- models and fallbacks, hidden until ticked ----
+        g_bar.models = ui->Widget(g_bar.root);
+        ModToolsWidget mcol = ui->VBox(g_bar.models);
+        ui->LayoutMargins(mcol, 0, 4, 0, 0);
+        ui->LayoutSpacing(mcol, 3);
+        ModToolsWidget mrow1 = ui->HBox(), mrow2 = ui->HBox();
+        auto edit = [&](ModToolsWidget row, const char* label, std::string* field, const char* tip)
+        {
+            ui->BoxAddWidget(row, ui->Label(label, g_bar.models), 0);
+            ModToolsWidget e = ui->LineEdit(field->c_str(), g_bar.models);
+            ui->SetToolTip(e, tip);
+            rp::host->OnChanged(rp::self, e, &OnEdit, field);
+            ui->BoxAddWidget(row, e, 1);
+            return e;
+        };
+        ui->BoxAddLayout(mcol, mrow1, 0);
+        g_bar.arms = edit(mrow1, "Arms model", &g_set.arms, "First person arms (xmodel)");
+        g_bar.body = edit(mrow1, "Body model", &g_set.body, "Third person body (a full body xmodel)");
+        ui->BoxAddWidget(mcol, ui->Label("Third person anims used when the Player Anim Type finds none:", g_bar.models), 0);
+        ui->BoxAddLayout(mcol, mrow2, 0);
+        g_bar.tpIdle = edit(mrow2, "Idle", &g_set.tpIdle, "Idle xanim on the body");
+        g_bar.tpFire = edit(mrow2, "Fire", &g_set.tpFire, "Fire xanim, empty = the idle pose for Fire Time");
+        g_bar.tpReload = edit(mrow2, "Reload", &g_set.tpReload, "Reload xanim, empty = the idle pose for the reload times");
+        ui->BoxAddWidget(col, g_bar.models, 0);
+        ui->SetVisible(g_bar.models, 0);
 
         g_bar.status = ui->Label("", g_bar.root);
         ui->SetWordWrap(g_bar.status, 0);
@@ -1174,7 +1342,7 @@ namespace
     // ---- dispatch: a weapon gets the scene, anything else turns the weapon preview off ----
     bool IsWeapon(int type, std::string& name)
     {
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < kWeaponTypeCount; ++i)
         {
             if (g_types[i] == -2) g_types[i] = TypeIndex(kWeaponTypes[i]);
             if (type >= 0 && type == g_types[i]) { name = kWeaponTypes[i]; return true; }
@@ -1195,7 +1363,19 @@ namespace
         DropShells();
         ba::previewfix::ClearLayers();
         ba::previewfix::ClearAds(); g_adsSet = false; g_adsFrac = 0; g_adsUpWeight = 0;
+        ba::previewfix::SetAttachStill(false);
         ShowBar(false);
+    }
+
+    // melee and grenade idles hold the hands out of view, so selecting one plays what it does once
+    std::string ShowAction()
+    {
+        if (!g_firstPerson) return {};
+        const std::string idle = AnimW("idleAnim");
+        auto plays = [&](const char* key) { const std::string a = W(key); return !a.empty() && a != idle && Find(a, g_xanimType); };
+        if (g_weaponType == "meleeweapon") return plays("meleeAnim") ? "melee" : "";
+        if (IsGrenade()) return plays("fireAnim") ? "fire" : plays("raiseAnim") ? "raise" : "";
+        return {};
     }
 
     void DispatchInner(void* widget, uint8_t* rec)
@@ -1220,9 +1400,9 @@ namespace
         RefreshLive();
         ResolveTp();
         g_sceneAnim.clear();
-        if (!same) g_ads = false;
+        if (!same) { g_ads = false; g_tpAimed = false; }
         ShowBar(true);
-        if (!same) FillList();
+        if (!same) { SyncItems(); FillList(); }
         SyncBar();
         std::string why;
         if (!Action("idle", &why) || g_sceneAnim.empty())
@@ -1232,7 +1412,9 @@ namespace
             SetStatus(g_weaponName + ": no Idle anim (" + (why.empty() ? g_status : why) + ")");
             return;
         }
-        SetStatus(g_weaponName + (g_firstPerson ? ": 1P, " : ": 3P, ") + g_sceneAnim);
+        SetStatus(StatusLine("idle"));
+        const std::string show = same ? std::string() : ShowAction();
+        if (!show.empty()) Action(show);
     }
 
     // runs inside APE's selection handling, outside the host's isolation: an exception here turns the weapon preview off
@@ -1278,23 +1460,9 @@ namespace
 static void InstallHooks();
 static bool g_hooksTried = false;
 
-// In development: a copy installed next to the editor (<bin>\plugins) never turns it on, only a dev build elsewhere does
-static bool DevCopy()
-{
-    wchar_t exe[MAX_PATH], self[MAX_PATH];
-    HMODULE m = nullptr;
-    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)
-        || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&DevCopy), &m)
-        || !GetModuleFileNameW(m, self, MAX_PATH)) return false;
-    std::wstring dir(exe);
-    dir.resize(dir.find_last_of(L'\\') + 1);
-    dir += L"plugins\\";
-    return _wcsnicmp(self, dir.c_str(), dir.size()) != 0;
-}
-
 void Install()
 {
-    g_on = DevCopy() && rp::ConfigGetBool("weaponpreview", "enabled", false);
+    g_on = rp::ConfigGetBool("weaponpreview", "enabled", true);
     g_set.arms = rp::ConfigGet("weaponpreview", "arms", g_set.arms.c_str());
     g_set.body = rp::ConfigGet("weaponpreview", "body", g_set.body.c_str());
     g_set.tpIdle = rp::ConfigGet("weaponpreview", "anim_3p_idle", g_set.tpIdle.c_str());
@@ -1385,11 +1553,15 @@ void Tick()
                 + " has no sound notes (GDT Sound notes or exported sndnt# notetracks)");
         }
     }
+    if (g_tpSwitch)
+    {
+        g_tpSwitch = false;
+        if (g_ads && !g_firstPerson && g_action == "idle") { g_tpAimed = true; Action("idle"); }
+    }
     StepTick();
     if (g_weapon && g_stepOn && g_step < g_steps.size())
     {
-        const std::string what = g_action.rfind("anim ", 0) == 0 ? g_action.substr(5) : g_action;
-        const std::string s = g_weaponName + (g_firstPerson ? ": 1P, " : ": 3P, ") + what + (g_sceneAnim.empty() ? "" : " (" + g_sceneAnim + ")");
+        const std::string s = StatusLine(g_action);
         if (s != g_status) SetStatus(s);
     }
 }
@@ -1513,6 +1685,28 @@ static void UpdateAds()
     const double dt = g_adsTick ? std::min(0.25, double(now - g_adsTick) / 1000.0) : 0.0;
     g_adsTick = now;
     const bool fp = g_weapon && g_sceneFirstPerson;
+    const uint8_t* o3 = g_opts ? *g_opts : nullptr;
+    if (g_weapon && !fp)
+    {
+        // 3P: the hip idle crossfades to the ADS idle over the weapon's ADS times, as the game blends the two idle states
+        const std::string hip = !g_tp.idle.empty() ? g_tp.idle : g_set.tpIdle, aimed = g_tp.idleAds;
+        if (aimed.empty() || aimed == hip || g_action != "idle")
+        {
+            if (g_adsSet) ba::previewfix::ClearAds();
+            g_adsSet = false; g_adsFrac = g_ads ? 1.0f : 0.0f; g_tpAimed = g_ads; g_adsUpWeight = 0;
+            return;
+        }
+        if (!(o3 && o3[kOptsPaused]))
+        {
+            const double rate = g_ads ? 1.0 / Seconds("adsTransInTime", 0.2) : -1.0 / Seconds("adsTransOutTime", 0.2);
+            g_adsFrac = float(std::clamp(g_adsFrac + dt * rate, 0.0, 1.0));
+        }
+        if (g_ads && g_adsFrac >= 1.0f && !g_tpAimed) g_tpSwitch = true;
+        ba::previewfix::SetAdsLerp(true);
+        g_adsSet = ba::previewfix::SetAds(aimed, g_adsFrac, 0.0f, nullptr, std::string(), 0.0f, 0.0f, nullptr);
+        return;
+    }
+    ba::previewfix::SetAdsLerp(false);
     const std::string up = fp && W("aimDownSight") != "0" ? W("adsUpAnim") : std::string();
     const std::string down = fp ? W("adsDownAnim") : std::string();
     if (up.empty() && down.empty())
@@ -1552,6 +1746,16 @@ static void BeforeFrameInner()
     *reinterpret_cast<double*>(o + kOptsTime) = std::max(0.0, double(len) - 0.004);
     *reinterpret_cast<int*>(o + kOptsClock) = now;
     g_atEnd = true;
+}
+
+void ClearFx()
+{
+    ba::fxplayer::StopAll();
+    if (g_ready && g_weapon) PlaceShells();
+    void* widget = g_widget ? g_widget : g_frameWidget;
+    HMODULE qw = GetModuleHandleW(L"Qt5Widgets64r.dll");
+    auto update = qw ? reinterpret_cast<void (*)(void*)>(GetProcAddress(qw, "?update@QWidget@@QEAAXXZ")) : nullptr;
+    if (widget && update) update(widget);
 }
 
 bool SetPaused(bool paused)
@@ -1600,7 +1804,7 @@ bool Command(const std::string& command, std::string& reply)
 {
     if (command.compare(0, 13, "weaponpreview") != 0) return false;
     const std::string arg = command.size() > 14 ? command.substr(14) : std::string();
-    if (arg == "on" && !g_ready && DevCopy()) InstallHooks();
+    if (arg == "on" && !g_ready) InstallHooks();
     if (!g_ready) { reply = g_hooksTried ? "weaponpreview unavailable" : "weaponpreview off (enabled=0, no hooks installed; \"weaponpreview on\" turns it on)"; return true; }
     if (arg == "on" || arg == "off")
     {
@@ -1643,6 +1847,13 @@ bool Command(const std::string& command, std::string& reply)
         return true;
     }
     if (arg == "view") { SetCamera(g_firstPerson); reply = "camera reset"; return true; }
+    if (arg == "models on" || arg == "models off")   // test harness: the Models box
+    {
+        if (!g_bar.modelsToggle) { reply = "no bar"; return true; }
+        rp::host->ui->SetChecked(g_bar.modelsToggle, arg == "models on" ? 1 : 0);
+        reply = arg;
+        return true;
+    }
     if (arg == "trace") { reply = g_trace; g_trace.clear(); return true; }
     if (arg.compare(0, 7, "fxslow ") == 0) { ba::fxplayer::SetTimeScale(atof(arg.c_str() + 7)); reply = "fx time scale " + arg.substr(7); return true; }
     if (arg == "play" || arg == "pause")   // test harness: the preview's pause flag (the tool bar icon is not updated)
@@ -1811,7 +2022,7 @@ bool Command(const std::string& command, std::string& reply)
     reply = line;
     reply += "arms '" + g_set.arms + "', body '" + g_set.body + "', 3P idle '" + g_set.tpIdle + "', 3P fire '" + g_set.tpFire + "', 3P reload '" + g_set.tpReload + "'\n";
     if (!g_status.empty()) reply += "status: " + g_status + "\n";
-    reply += "dispatches " + std::to_string(g_dispatches) + ", last type " + std::to_string(g_lastType) + ", weapon types " + std::to_string(g_types[0]) + " " + std::to_string(g_types[1]) + " " + std::to_string(g_types[2]) + " " + std::to_string(g_types[3]) + ", log " + g_dispLog + "\n";
+    reply += "dispatches " + std::to_string(g_dispatches) + ", last type " + std::to_string(g_lastType) + ", weapon types" + [] { std::string t; for (int i : g_types) t += " " + std::to_string(i); return t; }() + ", log " + g_dispLog + "\n";
     {
         char b[256];
         uint8_t* gun = GunEntry();

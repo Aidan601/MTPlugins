@@ -47,6 +47,8 @@ AEMainWindow/Resources/notfavorite.png	16	16
 AEMainWindow/Resources/p4add.png	16	16
 AEMainWindow/Resources/p4edit.png	16	16
 AEMainWindow/Resources/photoshop.png	16	16
+AEMainWindow/Resources/previewfx.png	24	24
+AEMainWindow/Resources/previewsound.png	24	24
 AEMainWindow/Resources/pushpin.png	32	32
 AEMainWindow/Resources/rearrange.png	16	16
 AEMainWindow/Resources/redo.png	16	16

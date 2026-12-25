@@ -905,7 +905,7 @@ namespace zonesync
                 if (!ValidMap(map)) return;
                 // a client that dials direct links gets the port opened and the offer before its file list
                 const uint8_t caps = r.u8();
-                if (r.ok && (caps & 1) && rp::ConfigGetBool("direct", "enabled", true)) { direct::HostEnsure(ServeDirect, SendOffer); direct::HostAsk(m.from); }
+                if (r.ok && (caps & 1) && rp::ConfigGetBool("direct", "enabled", true)) { direct::AddServe(net::MSG_ZONE_GET, ServeDirect); direct::HostEnsure(SendOffer); direct::HostAsk(m.from); }
                 {
                     // the worker hashes one build at a time: a request during a hash is answered busy, the client asks again
                     std::lock_guard<std::mutex> lock(g_hostMutex);

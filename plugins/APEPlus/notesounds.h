@@ -8,6 +8,9 @@ namespace ba::notesounds
 void Install();
 // Follows the preview's play position and starts the sounds of the notes it passed. APE main thread, OnTick.
 void Tick();
+// The preview's sound switch ([notesounds] enabled): notes, weapon sounds and the fx player's. SetOn saves it. APE main thread.
+bool On();
+void SetOn(bool on);
 // Plays a sound alias; keep = an anim change does not stop it (the weapon preview's fire and reload sounds). APE main thread.
 void PlayAlias(const std::string& alias, bool keep = true);
 // Starts an alias as a loop (one voice per alias) and stops every voice of an alias: the fx player's follow sounds.

@@ -10,6 +10,7 @@
 #include "diag.h"
 #include "compat.h"
 #include "presence.h"
+#include "../common/diskcap.h"
 #include <map>
 
 #pragma comment(lib, "shell32.lib")
@@ -318,6 +319,8 @@ namespace
         }
     }
 
+    void PruneDumps(const std::wstring& peerDir) { diskcap::Prune(peerDir, L"*.dmp", 5, 30); }
+
     std::wstring PeerDir(const std::string& peerName)
     {
         std::wstring dir = diag::PeerLogsDir() + L"\\" + Widen(SafeName(peerName));
@@ -337,6 +340,13 @@ namespace diag
         g_logStartOffset = FileSize(g_logPath);
         g_logToken = (uint64_t(GetCurrentProcessId()) << 32) ^ GetTickCount64() ^ (uint64_t(g_logStartOffset) << 8);
         for (const DumpFile& d : ScanDumps()) g_knownDumps.insert(d.path);
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((PeerLogsDir() + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do { if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != L'.') PruneDumps(PeerLogsDir() + L"\\" + fd.cFileName); } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
         LOG("diag: host log '%s' (%llu bytes before this start), %zu dump(s) on this machine, share=%d keep=%d",
             Narrow(g_logPath).c_str(), (unsigned long long)g_logStartOffset, g_knownDumps.size(), Cfg().diagShare, Cfg().diagKeep);
     }
@@ -415,6 +425,7 @@ namespace diag
             if (!g_markedPeers.count(who))
             {
                 g_markedPeers.insert(who);
+                diskcap::TrimLog(file, 16ull << 20, 4u << 20);
                 SYSTEMTIME st; GetLocalTime(&st);
                 char marker[256];
                 _snprintf_s(marker, _TRUNCATE, "==== %04d-%02d-%02d %02d:%02d:%02d local: log lines from '%s' (peer %u) ====\n",
@@ -441,6 +452,7 @@ namespace diag
             HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
             if (h != INVALID_HANDLE_VALUE) { if (kind == "dump") SetFileTime(h, nullptr, nullptr, &mtime); CloseHandle(h); }
             g_filesRecv++; g_lastFile = who + "/" + name;
+            if (kind == "dump") PruneDumps(PeerDir(who));
             LOG("diag: received %s '%s' (%u bytes) from '%s' -> %s", kind.c_str(), name.c_str(), total, who.c_str(), Narrow(path).c_str());
         }
         else if (m.type == net::MSG_FILE)
@@ -456,6 +468,7 @@ namespace diag
             HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
             if (h != INVALID_HANDLE_VALUE) { if (kind == "dump") SetFileTime(h, nullptr, nullptr, &mtime); CloseHandle(h); }
             g_filesRecv++; g_lastFile = who + "/" + name;
+            if (kind == "dump") PruneDumps(PeerDir(who));
             LOG("diag: received %s '%s' (%zu bytes) from '%s' -> %s", kind.c_str(), name.c_str(), data.size(), who.c_str(), Narrow(path).c_str());
         }
     }

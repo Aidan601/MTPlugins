@@ -12,6 +12,9 @@ void Tick();
 void Shutdown();
 // True while Radiant's Preferences window is on screen.
 bool PrefsOpen();
+// First widget whose class name is exactly this, null = none. Also finds closed panes, which are not under the main window.
+void* FindWidgetOfClass(const char* className);
+std::string ObjectName(void* widget);
 // Handles "theme ..." and "colors ..." commands, false when the command is not ours.
 bool Command(const std::string& command, std::string& reply);
 }

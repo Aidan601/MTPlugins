@@ -14,6 +14,13 @@ namespace assetfiles
     std::string KeyHex(const std::string& hash16);
     // Key of the pct100 mesh Radiant converts for drawing an .xmodel_bin, from that file's RadiantHash.
     std::string MeshKey(const std::string& fileHash16);
+    // The RadiantHash (16 raw bytes) named by a converted image "ToolsGfx/images/v<N>/<settings>/<source>_<face>_<key>.lz4",
+    // empty for another source file name or a mesh.
+    std::string ImageKeyHash(const std::string& convertedPath, const std::string& sourceName);
+    // Radiant takes a source file's hash from ToolsGfx\filesignature.db while the file's write time and size match the row.
+    // Writes that row for the file as it is on disk now. False without the database or on any failure.
+    // radiantDb: Radiant's own open handle of that database (it keeps the file locked against other connections), null outside Radiant.
+    bool WriteSignature(const fs::path& root, const fs::path& file, const std::string& hash16, void* radiantDb = nullptr);
     // Wire check: "ToolsGfx/images/v<N>/<settings>/<file>.lz4" or "ToolsGfx/xmeshes/v<N>/<mesh>/<file>.lz4".
     bool ConvertedPath(const std::string& path);
 

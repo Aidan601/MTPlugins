@@ -120,6 +120,17 @@ void Install()
 }
 
 bool Enabled() { return g_on && g_ready; }
+bool On() { return g_on; }
+
+void SetOn(bool on)
+{
+    if (on == g_on) return;
+    g_on = on;
+    rp::ConfigSet("notefx", "enabled", on ? "1" : "0");
+    if (on) { if (!g_ready) g_ready = ba::weaponpreview::EnsureFx(); return; }
+    g_anchors.clear();
+    ba::weaponpreview::ClearFx();
+}
 
 bool IsFxAction(const std::string& action)
 {
@@ -183,9 +194,7 @@ bool Command(const std::string& c, std::string& reply)
     std::string arg = c.size() > 6 ? c.substr(7) : std::string();
     if (arg == "on" || arg == "off")
     {
-        g_on = arg == "on"; rp::ConfigSet("notefx", "enabled", g_on ? "1" : "0");
-        if (g_on && !g_ready) g_ready = ba::weaponpreview::EnsureFx();
-        if (!g_on) StopAll();
+        SetOn(arg == "on");
         reply = std::string("notefx ") + (g_on ? "on" : "off") + (g_on && !g_ready ? " (fx player not installed)" : "");
         return true;
     }

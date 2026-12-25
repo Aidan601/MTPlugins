@@ -133,6 +133,119 @@ typedef void (*ModToolsValueFn)(void* user, int value);   /* host->OnChanged */
 #define MODTOOLS_MOD_SHIFT 2
 #define MODTOOLS_MOD_ALT   4
 
+/* ---- [all] interactive 2D canvas (CreateCanvas) ------------------------------------------------- */
+
+/* Pixel formats of CanvasSetPixels: 4 bytes per pixel, top row first, alpha ignored. BGRA8 is a Windows 32-bit DIB and 0xAARRGGBB in a uint32_t. */
+#define MODTOOLS_CANVAS_BGRA8 0
+#define MODTOOLS_CANVAS_RGBA8 1
+
+/* ModToolsCanvasEvent::button and buttons */
+#define MODTOOLS_BUTTON_LEFT   1
+#define MODTOOLS_BUTTON_RIGHT  2
+#define MODTOOLS_BUTTON_MIDDLE 4
+#define MODTOOLS_BUTTON_X1     8
+#define MODTOOLS_BUTTON_X2    16
+
+/* ModToolsCanvasEvent::type. A press you return 1 for starts a drag, which ends in exactly one final RELEASE (buttons 0) or one CANCEL.
+ * During a drag moves keep coming outside the widget, with negative or too large coordinates. */
+enum
+{
+    MODTOOLS_CANVAS_PRESS = 1,         /* return 0 and the rest of this press goes unreported */
+    MODTOOLS_CANVAS_RELEASE = 2,
+    MODTOOLS_CANVAS_MOVE = 3,          /* also without a button (hover) */
+    MODTOOLS_CANVAS_DOUBLE_CLICK = 4,  /* comes in place of the second PRESS */
+    MODTOOLS_CANVAS_WHEEL = 5,         /* return 0 to pass it to the parent (a scroll area) */
+    MODTOOLS_CANVAS_CANCEL = 6,        /* Escape, focus or window lost, hidden, disabled, unload, CanvasCancelDrag: restore the old value */
+    MODTOOLS_CANVAS_KEY_DOWN = 7,      /* only with focus. Return 1 to keep the key from the editor's shortcuts */
+    MODTOOLS_CANVAS_KEY_UP = 8,
+    MODTOOLS_CANVAS_RESIZE = 9,        /* a PAINT follows */
+    MODTOOLS_CANVAS_SHOW = 10,         /* a PAINT follows */
+    MODTOOLS_CANVAS_HIDE = 11,
+    MODTOOLS_CANVAS_FOCUS_IN = 12,
+    MODTOOLS_CANVAS_FOCUS_OUT = 13,
+    MODTOOLS_CANVAS_LEAVE = 14,        /* the pointer left the widget, not sent during a drag */
+    MODTOOLS_CANVAS_PAINT = 15         /* the canvas is about to be drawn and CanvasUpdate, SHOW or RESIZE asked for new pixels, or the theme changed: call CanvasSetPixels now */
+};
+
+/* Valid during the callback only. Coordinates are logical pixels of the canvas, origin top left. */
+typedef struct ModToolsCanvasEvent
+{
+    uint32_t size;
+    uint32_t type;             /* MODTOOLS_CANVAS_* */
+    float    x, y;             /* pointer, the last known one for events without a pointer */
+    uint32_t button;           /* the button of PRESS, RELEASE, DOUBLE_CLICK */
+    uint32_t buttons;          /* buttons held after the event (pointer and wheel events) */
+    uint32_t modifiers;        /* MODTOOLS_MOD_* (pointer, wheel and key events) */
+    int32_t  wheelX, wheelY;   /* 120 per notch, wheelY above 0 = away from the user, wheelX above 0 = to the left. Alt + wheel arrives in wheelX */
+    int32_t  key;              /* Windows virtual key code (VK_DELETE, 'A') */
+    int32_t  repeat;           /* 1 = auto-repeat of a held key */
+    int32_t  width, height;    /* logical size of the canvas */
+    float    devicePixelRatio;
+} ModToolsCanvasEvent;
+
+/* Return 1 when you used the event */
+typedef int (*ModToolsCanvasEventFn)(void* user, ModToolsWidget canvas, const ModToolsCanvasEvent* event);
+
+typedef struct ModToolsCanvasMetrics
+{
+    uint32_t size;             /* set before the call */
+    int32_t  width, height;    /* logical size */
+    float    devicePixelRatio; /* raster size = logical size times this */
+    int32_t  dpi;              /* 96 = 100 % Windows scaling: scale text and handles with it */
+    int32_t  visible, focused;
+    int32_t  dragging;         /* 1 between a used press and its release or cancel */
+} ModToolsCanvasMetrics;
+
+/* The look in effect (the theme picked in Preferences, or the editor's own). Colors are 0xRRGGBB, for GDI use RGB(r, g, b) of the parts. */
+typedef struct ModToolsThemeColors
+{
+    uint32_t size;             /* set before the call */
+    int32_t  dark;             /* 1 = light text on a dark window */
+    uint32_t window, panel;    /* window background, raised areas and headers */
+    uint32_t base, alternate;  /* background of inputs and lists, every second row */
+    uint32_t border;
+    uint32_t text, textDim, textDisabled;
+    uint32_t accent;           /* the theme's own color: curves, marks, sliders */
+    uint32_t selection, selectionText;
+    uint32_t button;
+} ModToolsThemeColors;
+
+/* A setting the Plugins window lists beside the plugin (RegisterSettings). Values are ini text. */
+#define MODTOOLS_SETTING_BOOL   0   /* check box, "1" or "0" */
+#define MODTOOLS_SETTING_INT    1   /* whole number from minimum to maximum */
+#define MODTOOLS_SETTING_NUMBER 2   /* decimal number from minimum to maximum */
+#define MODTOOLS_SETTING_CHOICE 3   /* drop-down, choices = "value=Label|value=Label" */
+#define MODTOOLS_SETTING_TEXT   4   /* one line of text */
+
+#define MODTOOLS_SETTING_RESTART  1   /* takes effect after the editor restarts, the window says so */
+#define MODTOOLS_SETTING_ADVANCED 2   /* listed only with "Show advanced" ticked */
+
+typedef struct ModToolsSetting
+{
+    uint32_t size;             /* sizeof(ModToolsSetting): the array stride */
+    int32_t  type;             /* MODTOOLS_SETTING_* */
+    uint32_t flags;            /* MODTOOLS_SETTING_RESTART | ADVANCED */
+    const char* section;
+    const char* key;
+    const char* def;           /* default as ini text: "1", "15", "tool" */
+    const char* label;         /* text beside the control */
+    const char* tooltip;       /* may be NULL */
+    const char* group;         /* heading the setting is listed under, NULL = "General" */
+    const char* choices;       /* CHOICE only */
+    double minimum, maximum;   /* INT and NUMBER, both 0 = no range */
+} ModToolsSetting;
+
+/* CanvasSetCursor shapes */
+#define MODTOOLS_CURSOR_ARROW       0
+#define MODTOOLS_CURSOR_CROSS       2
+#define MODTOOLS_CURSOR_SIZE_VER    5
+#define MODTOOLS_CURSOR_SIZE_HOR    6
+#define MODTOOLS_CURSOR_SIZE_ALL    9
+#define MODTOOLS_CURSOR_HAND       13
+#define MODTOOLS_CURSOR_FORBIDDEN  14
+#define MODTOOLS_CURSOR_OPEN_HAND  17
+#define MODTOOLS_CURSOR_CLOSED_HAND 18
+
 /* ---- [all] Qt widget helpers (MAIN THREAD only) -------------------------------------------------- */
 /* Wrappers over Radiant's Qt 5.3 (no Qt headers needed), widgets get Radiant's stylesheet, parents own children, label text is rich text.
  * Layouts go to a widget with SetLayout or to a box with BoxAddLayout. host->ui is NULL when Qt could not be bound (CreatePane fails too). */
@@ -241,7 +354,8 @@ typedef struct ModToolsUiApi
     void (*TreeSetExpanded)(ModToolsTreeItem item, int on);
     void (*TreeSetDragDrop)(ModToolsWidget tree, int on);
     /* The editor's own widgets (read them, do not delete them). FindEditorWidget: a QObject name anywhere under the main
-     * window. FindChild: the index-th descendant (depth first) of class className or a subclass ("QSlider").
+     * window. FindChild: the index-th descendant (depth first) of class className or a subclass ("QSlider"),
+     * parent NULL = the main window where ui->PlainText exists (NULL result on older hosts).
      * WidgetNumber: a slider, spin box, line edit, combo index or check box value, *ok = 0 when the widget has none. */
     ModToolsWidget (*FindEditorWidget)(const char* objectName);
     ModToolsWidget (*FindChild)(ModToolsWidget parent, const char* className, int index);
@@ -252,6 +366,9 @@ typedef struct ModToolsUiApi
     void (*ClickButton)(ModToolsWidget button);
     /* Make a menu action (AddMenuItem's return) checkable and set its check mark (check ui->size). Its callback fires on every click. */
     void (*SetActionChecked)(ModToolsWidget action, int checkable, int on);
+    /* The text of a QPlainTextEdit, QTextEdit or QLineEdit, also the editor's own (check ui->size). "" for any other widget.
+     * MAIN THREAD. Returns the length needed (without NUL). */
+    size_t (*PlainText)(ModToolsWidget edit, char* out, size_t cap);
 } ModToolsUiApi;
 
 /* Aggregate main-thread timing counters for profiling, in QueryPerformanceCounter ticks. Optional, check host->size
@@ -324,6 +441,35 @@ enum
     MODTOOLS_CAMERA_LUT_PREVIEW_UNSUPPORTED = 3,
     MODTOOLS_CAMERA_LUT_PREVIEW_NO_MATCH = 4,
     MODTOOLS_CAMERA_LUT_PREVIEW_MATCHED = 5
+};
+
+/* Depth of field preview for Radiant's 3D view, in the units of a BO3 XCam export. The host copies the struct during the
+ * call. Give all three lens values on every update. Set size to sizeof(ModToolsCameraDofPreview). */
+typedef struct ModToolsCameraDofPreview
+{
+    uint32_t size;
+    int      enabled;
+    float    focalLength;      /* millimetres on the game's 14 mm tall film ("flen"), 1 to 1000 */
+    float    focusDistance;    /* map units (inches) from the camera to the focus plane ("fdist"), above 0 */
+    float    fStop;            /* f-number ("fstop"), 0.1 to 4096, smaller blurs more */
+    uint32_t flags;            /* MODTOOLS_CAMERA_DOF_* flags */
+} ModToolsCameraDofPreview;
+
+enum
+{
+    MODTOOLS_CAMERA_DOF_NO_NEAR_BLUR = 1,   /* flags: leave what is in front of the focus plane sharp (an XCam's "disableNearDof") */
+    MODTOOLS_CAMERA_DOF_FULL_FRAME = 2      /* flags: blur as strong as if the lens's picture filled the view. Without it the blur is right
+                                             * inside the part of the view the lens would frame, which is weak in a wide view */
+};
+
+enum
+{
+    MODTOOLS_CAMERA_DOF_OFF = 0,            /* you have no request */
+    MODTOOLS_CAMERA_DOF_WAITING = 1,        /* accepted, no camera frame has used it yet */
+    MODTOOLS_CAMERA_DOF_ACTIVE = 2,         /* the last camera frame drew with it */
+    MODTOOLS_CAMERA_DOF_UNSUPPORTED = 3,    /* this Radiant's camera image or depth cannot be used */
+    MODTOOLS_CAMERA_DOF_FAILED = 4,         /* a shader or texture could not be created (see the log) */
+    MODTOOLS_CAMERA_DOF_BUSY = 5            /* another plugin's request is shown, yours follows when that one is cleared */
 };
 
 /* ---- host services: the first argument is always your plugin handle ------------------------ */
@@ -441,7 +587,8 @@ typedef struct ModToolsHostApi
     ModToolsWidget (*CreateDialogWindow)(ModToolsPlugin* p, const char* title, ModToolsWidget content, int w, int h);   /* "CreateDialog" is a Win32 macro */
     /* [all] MAIN THREAD. The application's own menu actions by label ("Edit/Undo"), ignoring '&', a trailing "..." and case.
      * TriggerMenuAction: 1 = triggered, 0 = no such entry, -1 = found but disabled. MenuEntries lists a menu ("" = the menu
-     * bar), one "label<TAB>enabled<TAB>has_submenu" line per entry ("---" = separator), returns the length needed. */
+     * bar), one "label<TAB>enabled<TAB>has_submenu" line per entry ("---" = separator), returns the length needed.
+     * A label may hold a '/' ("Selection/Select By/Select by Key/Value"). */
     int    (*TriggerMenuAction)(ModToolsPlugin* p, const char* path);
     size_t (*MenuEntries)(ModToolsPlugin* p, const char* path, char* out, size_t cap);
     /* [Radiant] MAIN THREAD: one undo operation across several DeleteBrushes/ImportMapText calls, so a rebuild is a single Ctrl+Z.
@@ -536,6 +683,30 @@ typedef struct ModToolsHostApi
     /* [Radiant] (check rp::Has): OFF, WAITING, ACTIVE, UNSUPPORTED, NO_MATCH or MATCHED for the selected camera LUT.
      * The search ends after 600 camera frames; a new referenceRgb starts it again. */
     int  (*CameraLutPreviewStatus)(ModToolsPlugin* p);
+    /* [Radiant] MAIN THREAD (check rp::Has): depth of field in the 3D view, drawn on the finished scene and under the grid, the
+     * selection, the HUD and OnDraw. NULL or enabled 0 clears your request, so does unloading. The first plugin that asks is shown.
+     * Returns 1 when accepted, 0 for values that are not finite or not above 0. Call RequestRedraw to see a change in a still view. */
+    int  (*SetCameraDofPreview)(ModToolsPlugin* p, const ModToolsCameraDofPreview* request);
+    /* [Radiant] MAIN THREAD (check rp::Has): MODTOOLS_CAMERA_DOF_OFF, WAITING, ACTIVE, UNSUPPORTED, FAILED or BUSY, for your request. */
+    int  (*CameraDofPreviewStatus)(ModToolsPlugin* p);
+    /* [all] MAIN THREAD (check rp::HasCanvas): a widget you draw yourself and that reports its own mouse, wheel and keyboard input.
+     * Put it in a layout like any widget, parent may be NULL. NULL result = not available. Callbacks stop when you unload.
+     * Draw on PAINT: call CanvasUpdate whenever something changed, however often, and one PAINT follows. Hidden canvases get none. */
+    ModToolsWidget (*CreateCanvas)(ModToolsPlugin* p, ModToolsWidget parent, ModToolsCanvasEventFn fn, void* user);
+    int  (*CanvasGetMetrics)(ModToolsPlugin* p, ModToolsWidget canvas, ModToolsCanvasMetrics* out);
+    /* Copies the raster (up to 8192 a side and 7680x4320 pixels in all). It is shown at the top left, unscaled. Returns 0 when refused. */
+    int  (*CanvasSetPixels)(ModToolsPlugin* p, ModToolsWidget canvas, const void* pixels, int width, int height, int strideBytes, int format);
+    int  (*CanvasUpdate)(ModToolsPlugin* p, ModToolsWidget canvas);
+    int  (*CanvasCancelDrag)(ModToolsPlugin* p, ModToolsWidget canvas);          /* CANCEL arrives inside the call, 0 = no drag */
+    int  (*CanvasSetCursor)(ModToolsPlugin* p, ModToolsWidget canvas, int shape);   /* MODTOOLS_CURSOR_* */
+    /* [all] MAIN THREAD (check rp::Has): the colors of the current theme. Ask while you draw: a canvas gets a PAINT when the theme changes. */
+    int  (*ThemeColors)(ModToolsPlugin* p, ModToolsThemeColors* out);
+    /* [all] MAIN THREAD (check rp::HasSettings): your settings, listed in the Plugins window when you are selected. Copied, a call replaces
+     * the list. While the ini lacks a listed key, ConfigGet and ConfigGetInt return its def. The window stores a value equal to def
+     * as no key, so a changed default reaches users who never set it. Returns the number listed. */
+    int  (*RegisterSettings)(ModToolsPlugin* p, const ModToolsSetting* settings, size_t count);
+    /* [all] MAIN THREAD: open the Plugins window on your settings, e.g. from your own menu. 0 = nothing registered. */
+    int  (*ShowSettings)(ModToolsPlugin* p);
 } ModToolsHostApi;
 
 /* ---- [APE] Asset Property Editor services: host->ape (NULL in Radiant and the launcher), MAIN THREAD unless noted ------------- */
@@ -628,6 +799,10 @@ typedef struct ModToolsPluginApi
     /* [Radiant] a root map load is about to start (File > Open, reloads, the command-line map, which loads before the main
      * window shows). OnMapLoaded follows when it is done. */
     void (*OnMapLoading)(const wchar_t* path);
+
+    /* [all] a registered setting was changed in the Plugins window or by "settings <Name> set", after the ini was written.
+     * Return 1 when it took effect now, 0 when it needs a restart (the window says so). NULL = every change needs a restart. */
+    int  (*OnSettingChanged)(const char* section, const char* key, const char* value);
 } ModToolsPluginApi;
 
 typedef const ModToolsPluginApi* (*ModToolsPluginEntryFn)(ModToolsPlugin* self, const ModToolsHostApi* host);

@@ -13,8 +13,8 @@ Faster builds and a few improvements for the Black Ops III Mod Tools Launcher. T
 - Localized child: the second linker the main link starts for the language fastfile runs with the same optimizations (its own sound skip and entity cache included) instead of stock code.
 - Skip unchanged builds: a compile or link whose inputs did not change since the last one is skipped (the outputs are already current), and the last link's errors are shown again. `skip_unchanged=0` under `[compile]` or `[linker]` in LauncherPlus.ini always runs them.
 - Light with BetterBuild: faster light bakes, and Low and Medium come out closer to High.
+- Light bake results are cached, so a rebake with unchanged geometry is faster. The cache stays under `trace_cache_mb` (`[light]`, 4 GB by default).
 - Draft in the Light quality box, in front of Low: a fast bake for quick checks.
-- Better auto LODs (off by default, `meshopt_lods=1` under `[linker]` in LauncherPlus.ini turns them on): the linker reduces models with meshoptimizer, much faster than the stock simplifier and with fewer broken LODs. Radiant+ and APE+ preview the same LODs.
 - Models over the stock 220,000-face limit get auto LODs too, as long as they fit in memory.
 - An auto LOD with broken (zero or NaN) normals is repaired instead of failing the link with "Produced invalid normal".
 - Each of the three can be switched off in the Launcher+ menu; the stock tool then runs as before. A build already running keeps the setting it started with.
@@ -33,10 +33,10 @@ Faster builds and a few improvements for the Black Ops III Mod Tools Launcher. T
 
 ## Settings
 
-The switches are in the Launcher+ menu and Edit > Options. Everything else lives in `LauncherPlus.ini` next to `LauncherPlus.dll`, with one comment line per key. Apart from the switches below, the keys are for diagnostics: leave them at their defaults.
+The switches are in the Launcher+ menu and Edit > Options. Everything else is in the Plugins window (Ctrl+Shift+P, select Launcher+, Settings) and in `LauncherPlus.ini` next to `LauncherPlus.dll`, with one comment line per key. Apart from the switches below, the keys are for diagnostics: leave them at their defaults.
 
 - `[launcherplus] enabled` turns every redirect off at once
-- `[compile]`, `[linker]`, `[light]` each build step, on or off, and its optimizations (the auto LOD switches are under `[linker]`)
+- `[compile]`, `[linker]`, `[light]` each build step, on or off, and its optimizations (the auto LOD fixes are under `[linker]`)
 - `[defender]` the Defender exclusions
 - `[theme]` the launcher's theme
 - `[discord]` Discord presence

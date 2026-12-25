@@ -13,11 +13,13 @@
 #include "ui.h"
 #include "radiant_addrs.h"
 #include "config.h"
+#include "bench.h"
 #include "log.h"
 #include "app.h"
 #include "browse.h"
 #include "update.h"
 #include "support.h"
+#include "settings.h"
 
 #pragma comment(lib, "shell32.lib")
 
@@ -33,6 +35,11 @@ namespace
     void* g_detail = nullptr;
     void* g_btnReload = nullptr; void* g_btnRefresh = nullptr; void* g_btnFolder = nullptr; void* g_btnSettings = nullptr; void* g_btnWebsite = nullptr;
     void* g_btnUninstall = nullptr;
+    void* g_right = nullptr;         // the settings side, hidden until the Settings button shows it
+    void* g_split = nullptr; void* g_left = nullptr;   // the splitter, and in it the list with the details under it
+    void* g_btnOwnWindow = nullptr;  // for a plugin that lists settings and has a window too
+    bool  g_settingsOpen = false;
+    int   g_grown = 0, g_movedLeft = 0;   // what showing the settings side did to the window
     void* g_filter = nullptr;
     void* g_search = nullptr;        // QLineEdit above the list, both views
     std::string g_searchShown;
@@ -135,6 +142,55 @@ namespace
         return plugins::Find(g_rowNames[size_t(row)]);
     }
 
+    const int kSettingsWidth = 420, kSettingsMin = 320, kListMin = 160;
+
+    bool ListsSettings(ModToolsPlugin* p) { return g_right && p && settings::Has(p); }
+
+    // Widens the window by the settings side and takes the same width back, so the list keeps its size.
+    void OpenSettings(bool open)
+    {
+        if (!g_right || open == g_settingsOpen) return;
+        g_settingsOpen = open;
+        HWND h = reinterpret_cast<HWND>(qt::WinId(g_dialog));
+        RECT r{};
+        bool sized = h && !IsZoomed(h) && GetWindowRect(h, &r);
+        int lx, ly, list, lh; qt::Geometry(g_left, lx, ly, list, lh);
+        if (!open) qt::SetVisible(g_right, false);
+        if (sized)
+        {
+            int x = r.left, w = r.right - r.left, cx, cy, cw, ch;
+            qt::Geometry(g_dialog, cx, cy, cw, ch);      // the size without the frame
+            if (open)
+            {
+                MONITORINFO mi{ sizeof mi };
+                RECT a = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi) ? mi.rcWork : r;
+                g_grown = (std::max)(0, (std::min)(kSettingsWidth, int(a.right - a.left) - w));
+                g_movedLeft = (std::min)((std::max)(0, x + w + g_grown - int(a.right)), (std::max)(0, x - int(a.left)));
+                x -= g_movedLeft; cw += g_grown;
+            }
+            else { x += g_movedLeft; cw -= g_grown; }
+            // through Qt: it undoes a SetWindowPos made while the window is hidden
+            qt::Resize(g_dialog, cw, ch);
+            if (g_movedLeft) qt::Move(g_dialog, x, r.top);
+        }
+        if (!open) { g_grown = g_movedLeft = 0; return; }
+        qt::SetVisible(g_right, true);
+        int settingsWidth = (std::max)(kSettingsMin, g_grown);      // the list keeps its width when the window could grow
+        qt::SplitterSetSizes(g_split, (std::max)(kListMin, list + g_grown - settingsWidth), settingsWidth);
+    }
+
+    // The settings side and its button for the selected plugin (null = none).
+    void SyncSettings(ModToolsPlugin* p)
+    {
+        bool lists = ListsSettings(p), window = p && p->state == ModToolsPlugin::Loaded && p->api.OnSettings;
+        if (!lists) OpenSettings(false);
+        settings::Select(g_settingsOpen ? p : nullptr);
+        qt::SetToolTip(g_btnSettings, !p ? "Select a plugin first" : lists ? "Show or hide the selected plugin's settings" : window ? "Open the selected plugin's own window" :
+                                      p->state != ModToolsPlugin::Loaded ? "No settings known for this plugin. If it has any, they show here once it has run" : "This plugin has no settings here");
+        qt::SetEnabled(g_btnSettings, lists || window);
+        if (g_btnOwnWindow) qt::SetVisible(g_btnOwnWindow, lists && window);
+    }
+
     void UpdateDetail()
     {
         ModToolsPlugin* p = Selected();
@@ -143,7 +199,8 @@ namespace
             std::string note = browse::UninstallNote("");
             qt::SetLabelText(g_detail, ("<b>" + std::to_string(g_rowNames.size()) + " plugin(s) shown</b>" + SearchNote() + " in " + Escape(Narrow(plugins::Root())) + "<br>Use Show all plugins to manage other applications. Enabled states are shared." +
                                         (note.empty() ? "" : "<br><span style=\"color:#e0c060\">" + Escape(note) + "</span>")).c_str());
-            qt::SetEnabled(g_btnReload, false); qt::SetEnabled(g_btnSettings, false); qt::SetEnabled(g_btnWebsite, false); qt::SetEnabled(g_btnUninstall, false);
+            qt::SetEnabled(g_btnReload, false); qt::SetEnabled(g_btnWebsite, false); qt::SetEnabled(g_btnUninstall, false);
+            SyncSettings(nullptr);
             return;
         }
         std::string col = p->state == ModToolsPlugin::Loaded ? "#7fd67f" : (p->state == ModToolsPlugin::Failed || p->state == ModToolsPlugin::Incompatible) ? "#ff7070" : "#d0d0d0";
@@ -159,8 +216,8 @@ namespace
         qt::SetLabelText(g_detail, t.c_str());
         qt::SetEnabled(g_btnUninstall, !browse::Installing());
         qt::SetEnabled(g_btnReload, p->enabled && plugins::ForThisEditor(p));
-        qt::SetEnabled(g_btnSettings, p->state == ModToolsPlugin::Loaded && p->api.OnSettings != nullptr);
         qt::SetEnabled(g_btnWebsite, !p->url.empty());
+        SyncSettings(p);
     }
 
     bool SelectedEntry(browse::Entry& out)
@@ -247,7 +304,9 @@ namespace
 
     void ApplyMode()
     {
+        if (!g_browse) qt::SetVisible(g_btnInstall, false);      // before the others show, or all of them together widen the window
         for (void* b : { g_btnReload, g_btnFolder, g_btnSettings, g_btnUninstall }) qt::SetVisible(b, !g_browse);
+        if (g_browse) SyncSettings(nullptr);
         qt::SetVisible(g_btnInstall, g_browse);
         qt::SetEnabled(g_btnRefresh, true);
         qt::SetToolTip(g_btnRefresh, g_browse ? "Download the plugin list again" : "Look for new plugins in the plugins folder");
@@ -293,6 +352,7 @@ namespace
     {
         if (!g_dialog) return;
         int x, y, w, h; qt::Geometry(g_dialog, x, y, w, h);
+        w -= g_grown; x += g_movedLeft;      // the next open starts without the settings side
         if (w < 100 || h < 100) return;
         wchar_t buf[128]; _snwprintf_s(buf, _TRUNCATE, L"%d %d %d %d", x, y, w, h);
         WritePrivateProfileStringW(L"window", L"plugins_dialog", buf, Cfg().iniPath.c_str());
@@ -372,10 +432,17 @@ namespace
         CreateDirectoryW(plugins::Root().c_str(), nullptr);
         ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
-    void OnSettings(void*)
+    void OpenOwnWindow(void*)
     {
         ModToolsPlugin* p = Selected();
         if (p && p->state == ModToolsPlugin::Loaded && p->api.OnSettings) plugins::Call(p, "OnSettings", [](void* a) { reinterpret_cast<void (*)(void)>(a)(); }, reinterpret_cast<void*>(p->api.OnSettings));
+    }
+    void OnSettings(void*)
+    {
+        ModToolsPlugin* p = Selected();
+        if (!ListsSettings(p)) { OpenOwnWindow(nullptr); return; }
+        OpenSettings(!g_settingsOpen);
+        SyncSettings(p);
     }
     void OnWebsite(void*)
     {
@@ -391,7 +458,7 @@ namespace
 
     bool OnEvent(void*, void* w, int type)
     {
-        if (type == 3 /* MouseButtonRelease */ && (w == g_btnReload || w == g_btnRefresh || w == g_btnFolder || w == g_btnSettings || w == g_btnWebsite || w == g_btnInstall || w == g_btnClose) && qt::IsDown(w) && qt::CursorInside(w))
+        if (type == 3 /* MouseButtonRelease */ && (w == g_btnReload || w == g_btnRefresh || w == g_btnFolder || w == g_btnSettings || w == g_btnOwnWindow || w == g_btnWebsite || w == g_btnInstall || w == g_btnClose) && qt::IsDown(w) && qt::CursorInside(w))
             g_pendingClick = w;
         if (type == 18 /* Hide */ && w == g_dialog) SaveGeometry();     // closed with the title bar, Esc or Toggle
         return false;
@@ -435,14 +502,43 @@ namespace
         qt::BoxAddWidget(top, g_chkShowAll);
         qt::BoxAddLayout(main, top);
 
-        g_list = qt::ListWidget(g_root);
+        // the list over the selected plugin's details, beside them the settings side (hidden until asked for)
+        void* split = g_split = qt::PanelBound() ? qt::Splitter(true, g_root) : nullptr;
+        void* left = split ? (g_left = qt::Widget(nullptr)) : g_root;
+        g_list = qt::ListWidget(left);
         qt::SetObjectName(g_list, "PluginsList");
         qt::SetMinimumHeight(g_list, 80);
-        qt::BoxAddWidget(main, g_list, 1);
-
-        g_detail = qt::Label("", g_root);
+        g_detail = qt::Label("", left);
         qt::SetWordWrap(g_detail, true);
-        qt::BoxAddWidget(main, g_detail);
+        if (split)
+        {
+            void* lbox = qt::VBox(left);
+            qt::LayoutMargins(lbox, 0, 0, 0, 0);
+            qt::BoxAddWidget(lbox, g_list, 1);
+            qt::BoxAddWidget(lbox, g_detail);
+            qt::SetMinimumSize(g_detail, 1, 0);       // a long path must not keep the divider from moving
+            g_right = qt::Widget(nullptr);
+            void* rbox = qt::VBox(g_right);
+            qt::LayoutMargins(rbox, 6, 0, 0, 0);
+            g_btnOwnWindow = qt::PushButton("Open its window", g_right);
+            qt::SetToolTip(g_btnOwnWindow, "Open the selected plugin's own window");
+            void* own = qt::HBox();
+            qt::BoxAddWidget(own, g_btnOwnWindow);
+            qt::BoxAddStretch(own);
+            qt::BoxAddLayout(rbox, own);
+            if (void* panel = settings::BuildPanel(g_right)) qt::BoxAddWidget(rbox, panel, 1);
+            qt::SetMinimumSize(left, kListMin, 0);
+            qt::SetMinimumSize(g_right, kSettingsMin, 0);
+            qt::SplitterAdd(split, left, 0);          // the settings side takes the width added for it
+            qt::SplitterAdd(split, g_right, 1);
+            qt::SetVisible(g_right, false);
+            qt::BoxAddWidget(main, split, 1);
+        }
+        else
+        {
+            qt::BoxAddWidget(main, g_list, 1);
+            qt::BoxAddWidget(main, g_detail);
+        }
 
         g_chkUpdates = qt::CheckBox("Ask about MTPlugins updates", g_root);
         qt::SetObjectName(g_chkUpdates, "PluginsAskUpdates");
@@ -469,7 +565,6 @@ namespace
         qt::SetToolTip(g_btnRefresh, "Look for new plugins in the plugins folder");
         g_btnFolder = qt::PushButton("Open folder", g_root);
         g_btnSettings = qt::PushButton("Settings", g_root);
-        qt::SetToolTip(g_btnSettings, "Open the selected plugin's own window");
         g_btnUninstall = qt::PushButton("Uninstall", g_root);
         qt::SetToolTip(g_btnUninstall, "Unload the selected plugin and delete its folder, settings included");
         g_btnInstall = qt::PushButton("Install", g_root);
@@ -482,7 +577,7 @@ namespace
         qt::BoxAddWidget(buttons, g_btnClose);
         qt::BoxAddLayout(main, buttons);
 
-        Wire(g_btnReload, OnReload); Wire(g_btnRefresh, OnRefresh); Wire(g_btnFolder, OnFolder); Wire(g_btnSettings, OnSettings); Wire(g_btnWebsite, OnWebsite); Wire(g_btnInstall, OnInstall); Wire(g_btnUninstall, OnUninstall); Wire(g_btnClose, OnClose);
+        Wire(g_btnReload, OnReload); Wire(g_btnRefresh, OnRefresh); Wire(g_btnFolder, OnFolder); Wire(g_btnSettings, OnSettings); if (g_btnOwnWindow) Wire(g_btnOwnWindow, OpenOwnWindow); Wire(g_btnWebsite, OnWebsite); Wire(g_btnInstall, OnInstall); Wire(g_btnUninstall, OnUninstall); Wire(g_btnClose, OnClose);
         ApplyMode();
         if (!g_filter) g_filter = qt::MakeEventFilter(OnEvent, nullptr);
         qt::InstallFilter(g_dialog, g_filter);      // remembers the geometry on close
@@ -491,7 +586,7 @@ namespace
         if (LoadGeometry(x, y, w, h)) { qt::Resize(g_dialog, w, h); qt::Move(g_dialog, x, y); }
         else
         {
-            w = 520; h = 360;
+            w = 560; h = 440;
             RECT r{}; HWND main = mt::MainWindow();
             if (main && GetWindowRect(main, &r)) qt::Move(g_dialog, (r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
             qt::Resize(g_dialog, w, h);
@@ -504,6 +599,7 @@ namespace
     void MenuWhatsNew(void*) { support::ShowWhatsNew(); }
     void MenuCheckUpdates(void*) { update::CheckNow(); }
     void MenuReport(void*) { support::Report(true); }
+    void MenuBenchmark(void*) { bench::Run(true); }
     void MenuAbout(void*) { support::ShowAbout(); }
     void MenuThunk(void* user, void**) { reinterpret_cast<void (*)(void*)>(user)(nullptr); }
 
@@ -521,6 +617,7 @@ namespace
         void* a3 = qt::Action("What's new...", menu); qt::AddAction(menu, a3); qt::Connect(a3, qt::Signal::ActionTriggered, MenuThunk, reinterpret_cast<void*>(MenuWhatsNew));
         void* a6 = qt::Action("Check for updates...", menu); qt::AddAction(menu, a6); qt::Connect(a6, qt::Signal::ActionTriggered, MenuThunk, reinterpret_cast<void*>(MenuCheckUpdates));
         void* a4 = qt::Action("Report a problem...", menu); qt::AddAction(menu, a4); qt::Connect(a4, qt::Signal::ActionTriggered, MenuThunk, reinterpret_cast<void*>(MenuReport));
+        void* a7 = qt::Action("Run benchmark...", menu); qt::AddAction(menu, a7); qt::Connect(a7, qt::Signal::ActionTriggered, MenuThunk, reinterpret_cast<void*>(MenuBenchmark));
         qt::MenuAddSeparator(menu);
         void* a5 = qt::Action("About MTPlugins...", menu); qt::AddAction(menu, a5); qt::Connect(a5, qt::Signal::ActionTriggered, MenuThunk, reinterpret_cast<void*>(MenuAbout));
     }
@@ -553,13 +650,14 @@ namespace pluginmgr
         if (g_pendingClick)
         {
             void* w = g_pendingClick; g_pendingClick = nullptr;
-            if (w == g_btnReload) OnReload(nullptr); else if (w == g_btnRefresh) OnRefresh(nullptr); else if (w == g_btnFolder) OnFolder(nullptr); else if (w == g_btnSettings) OnSettings(nullptr); else if (w == g_btnWebsite) OnWebsite(nullptr); else if (w == g_btnInstall) OnInstall(nullptr); else if (w == g_btnClose) OnClose(nullptr);
+            if (w == g_btnReload) OnReload(nullptr); else if (w == g_btnRefresh) OnRefresh(nullptr); else if (w == g_btnFolder) OnFolder(nullptr); else if (w == g_btnSettings) OnSettings(nullptr); else if (w == g_btnOwnWindow) OpenOwnWindow(nullptr); else if (w == g_btnWebsite) OnWebsite(nullptr); else if (w == g_btnInstall) OnInstall(nullptr); else if (w == g_btnClose) OnClose(nullptr);
         }
         browse::Tick();              // moves a verified download into place, window or not
         if (!Visible()) return;      // nothing to keep current while hidden
         uint64_t now = GetTickCount64();
         if (now - g_lastPoll < 200) return;
         g_lastPoll = now;
+        if (!g_browse) settings::Tick();
         bool browseMode = qt::IsChecked(g_radBrowse);
         std::string search = qt::EditText(g_search);
         if (search != g_searchShown) { g_searchShown = search; Rebuild(); return; }      // the 200 ms poll debounces typing
@@ -609,6 +707,7 @@ namespace pluginmgr
     void Show()
     {
         if (!g_dialog) return;
+        if (!Visible()) OpenSettings(false);
         g_updatesShown = update::Enabled();       // another editor may have changed it
         qt::SetChecked(g_chkUpdates, g_updatesShown);
         g_pluginUpdatesShown = update::PluginsEnabled();
@@ -637,6 +736,19 @@ namespace pluginmgr
         return int(g_browse ? g_browseNames.size() : g_rowNames.size());
     }
 
+    void ShowPlugin(const std::string& name)
+    {
+        if (!g_dialog) return;
+        if (g_browse) { qt::SetChecked(g_radInstalled, true); g_browse = false; ApplyMode(); }
+        qt::SetEditText(g_search, "");
+        g_searchShown.clear();
+        ModToolsPlugin* target = plugins::Find(name);
+        if (target && !g_showAll && !plugins::ForThisEditor(target)) { qt::SetChecked(g_chkShowAll, true); g_showAll = true; }
+        if (!Visible()) Show(); else Rebuild();
+        for (size_t i = 0; i < g_rowNames.size(); ++i)
+            if (_stricmp(g_rowNames[i].c_str(), name.c_str()) == 0) { qt::ListSetCurrentRow(g_list, int(i)); g_shownRow = int(i); if (ListsSettings(Selected())) OpenSettings(true); UpdateDetail(); break; }
+    }
+
     void Toggle()
     {
         if (!g_dialog) return;
@@ -646,7 +758,7 @@ namespace pluginmgr
 
     void Shutdown()
     {
-        if (g_filter) { for (void* b : { g_btnReload, g_btnRefresh, g_btnFolder, g_btnSettings, g_btnWebsite, g_btnInstall, g_btnClose, g_dialog }) if (b) qt::RemoveFilter(b, g_filter); }
+        if (g_filter) { for (void* b : { g_btnReload, g_btnRefresh, g_btnFolder, g_btnSettings, g_btnOwnWindow, g_btnWebsite, g_btnInstall, g_btnClose, g_dialog }) if (b) qt::RemoveFilter(b, g_filter); }
         if (g_dialog) qt::SetVisible(g_dialog, false);
         g_root = nullptr; g_dialog = nullptr;
     }

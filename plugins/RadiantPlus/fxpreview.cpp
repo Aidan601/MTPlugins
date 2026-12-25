@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -54,6 +56,11 @@ namespace
     const uintptr_t kFxSetCamera     = 0x1401613A0;  // (int client, int which, const float* view): the camera a step culls spawns against, +148 = plane count
     const uintptr_t kFxDrawSprites   = 0x1400FB5D0;  // (sys, effect, ...10 args): FX_Draw's per-effect sprites, called before kFxDrawEffect
     const uintptr_t kFxDrawEffect    = 0x1400FB8C0;  // (sys, effect, ...12 args): FX_Draw's per-effect draw, effect +92 origin, +160 def handle
+    const uintptr_t kSunShadows      = 0x141261420;  // (ctx, splits, params, u8, u8, fn): sun shadow maps, three walks over every map record
+    const uintptr_t kSunShadowsNone  = 0x141261750;  // (ctx, splits, params): the renderer's own path without sun shadows
+    const uintptr_t kRecordVisPass   = 0x140243000;  // (cam, int, int, u8, fn): the map records' visibility pass
+    const uintptr_t kSunTreeCopy     = 0x141261B40;  // (light state sun data): copies the sun volume's settings and shadow tree into the renderer
+    const uintptr_t kOcclusionSet    = 0x1410F3D90;  // (culler, shared_ptr* raster, u8 clear): the frame's occlusion buffer, null = no occlusion
     const uintptr_t kDebugLists      = 0x1403A91A0;  // (a, b, c): Cam_Draw's two persistent primitive lists (0x14448FC80, 0x14448FCD0)
     const uintptr_t kCachedLines     = 0x140B59CC0;  // (cam + 0xEF8): Cam_Draw's pre-built line sets, editor view only
     const uintptr_t kRenderOption    = 0x1409BBAC0;  // (int bit) -> bool, bit 1 = Fx > Fx Rendering Enabled
@@ -591,6 +598,42 @@ namespace
         if (g_thumbFrame && g_skipOutdoor && GetCurrentThreadId() == g_thumbThread) { ++g_outdoorSkips; return 0.0; }
         return g_origOutdoorUpdate(scene, index, flag);
     }
+    // hidden frames show no map, so they build no sun shadow maps and skip the records' visibility pass
+    bool g_skipSun = true;              // "fxpreview dbg sunpass 1" lets hidden frames draw them
+    bool g_skipVis = true;              // "fxpreview dbg vispass 1" lets hidden frames run it
+    unsigned g_sunSkips = 0;
+    typedef __int64 (*SunShadowsFn)(__int64 ctx, __int64 splits, __int64 params, char a4, char a5, __int64 a6);
+    typedef __int64 (*SunShadowsNoneFn)(__int64 ctx, __int64 splits, __int64 params);
+    typedef void* (*RecordVisFn)(__int64 cam, int a2, int a3, char a4, __int64 a5);
+    SunShadowsFn g_origSunShadows = nullptr;
+    SunShadowsNoneFn g_sunShadowsNone = nullptr;
+    RecordVisFn g_origRecordVis = nullptr;
+    __int64 hk_SunShadows(__int64 ctx, __int64 splits, __int64 params, char a4, char a5, __int64 a6)
+    {
+        if (g_thumbFrame && g_skipSun && g_sunShadowsNone && GetCurrentThreadId() == g_thumbThread) { ++g_sunSkips; return g_sunShadowsNone(ctx, splits, params); }
+        return g_origSunShadows(ctx, splits, params, a4, a5, a6);
+    }
+    void* hk_RecordVis(__int64 cam, int a2, int a3, char a4, __int64 a5)
+    {
+        if (g_thumbFrame && g_skipVis && GetCurrentThreadId() == g_thumbThread) return nullptr;
+        return g_origRecordVis(cam, a2, a3, a4, a5);
+    }
+    // the user's frames copy the same sun data themselves, hidden frames keep the last copy
+    typedef __int64 (*SunTreeCopyFn)(__int64 data);
+    SunTreeCopyFn g_origSunTreeCopy = nullptr;
+    __int64 hk_SunTreeCopy(__int64 data)
+    {
+        if (g_thumbFrame && g_skipSun && GetCurrentThreadId() == g_thumbThread) return 0;
+        return g_origSunTreeCopy(data);
+    }
+    // hidden frames have no occluders: Radiant's own path without the software occlusion buffer
+    typedef void* (*OcclusionSetFn)(__int64 culler, void** raster, char clear);
+    OcclusionSetFn g_origOcclusionSet = nullptr;
+    void* hk_OcclusionSet(__int64 culler, void** raster, char clear)
+    {
+        if (g_thumbFrame && g_skipVis && GetCurrentThreadId() == g_thumbThread) { void* none[2] = { nullptr, nullptr }; return g_origOcclusionSet(culler, none, 0); }
+        return g_origOcclusionSet(culler, raster, clear);
+    }
     // hidden frames leave out the map's helper lines: target links (persistent lists) and the editor view's cached lines
     typedef __int64 (*DebugListsFn)(__int64 a, __int64 b, __int64 c);
     DebugListsFn g_origDebugLists = nullptr;
@@ -1076,10 +1119,9 @@ namespace
     // a vehicle), so only a click or the FX Browser loads it.
     std::map<std::string, bool> g_usesModels;
     std::set<int> g_modelSkipped;       // thumbnails left out for that, made once the effect was previewed
-    bool UsesModels(const std::string& name)
+    // reads the .efx, any thread
+    bool ReadUsesModels(const std::string& name)
     {
-        const auto it = g_usesModels.find(name);
-        if (it != g_usesModels.end()) return it->second;
         bool uses = false;
         HANDLE f = CreateFileW((g_fxRoot + L"\\" + Wide(name) + L".efx").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (f != INVALID_HANDLE_VALUE)
@@ -1106,8 +1148,67 @@ namespace
                 uses = q + 1 < text.size() && text[q] == '"' && text[q + 1] != '"';
             }
         }
-        g_usesModels[name] = uses;
         return uses;
+    }
+    bool UsesModels(const std::string& name)
+    {
+        const auto it = g_usesModels.find(name);
+        if (it != g_usesModels.end()) return it->second;
+        return g_usesModels[name] = ReadUsesModels(name);
+    }
+    // The queue's .efx files are read on a scout thread first, which also leaves them in the file cache for the parser
+    std::mutex g_scoutMx;
+    std::condition_variable g_scoutCv;
+    std::vector<std::string> g_scoutJobs;
+    std::vector<std::pair<std::string, bool>> g_scoutDone;
+    std::thread g_scout;
+    bool g_scoutStop = false;
+    struct ScoutExitGuard { ~ScoutExitGuard() { if (g_scout.joinable()) g_scout.detach(); } } g_scoutExitGuard;   // see SaverExitGuard
+    std::set<std::string> g_scouting;   // names on the thread (main thread)
+    void ScoutLoop()
+    {
+        for (;;)
+        {
+            std::string name;
+            {
+                std::unique_lock<std::mutex> lock(g_scoutMx);
+                g_scoutCv.wait(lock, [] { return g_scoutStop || !g_scoutJobs.empty(); });
+                if (g_scoutStop) return;
+                name = std::move(g_scoutJobs.front());
+                g_scoutJobs.erase(g_scoutJobs.begin());
+            }
+            bool uses = false;
+            try { uses = ReadUsesModels(name); } catch (...) {}
+            std::lock_guard<std::mutex> lock(g_scoutMx);
+            g_scoutDone.emplace_back(std::move(name), uses);
+        }
+    }
+    // True when UsesModels answers from memory, else the name goes to the scout thread
+    bool Scouted(const std::string& name)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_scoutMx);
+            for (auto& d : g_scoutDone) { g_scouting.erase(d.first); g_usesModels[d.first] = d.second; }
+            g_scoutDone.clear();
+        }
+        if (g_usesModels.count(name)) return true;
+        if (!g_scouting.insert(name).second) return false;
+        {
+            std::lock_guard<std::mutex> lock(g_scoutMx);
+            g_scoutJobs.push_back(name);
+            g_scoutStop = false;
+        }
+        if (!g_scout.joinable()) g_scout = std::thread(ScoutLoop);
+        g_scoutCv.notify_one();
+        return false;
+    }
+    void StopScout()
+    {
+        { std::lock_guard<std::mutex> lock(g_scoutMx); g_scoutStop = true; g_scoutJobs.clear(); }
+        g_scoutCv.notify_one();
+        if (g_scout.joinable()) g_scout.join();
+        g_scoutDone.clear();
+        g_scouting.clear();
     }
     bool NeedsModels(const std::string& name)
     {
@@ -1179,9 +1280,11 @@ namespace
     }
     bool g_scrub = false;               // a short effect: each box frame respawns it at a slowly rising age
     uint64_t g_scrubStartUs = 0;
+    bool g_replay = false;              // the box loops its take, no effect is live
     void Kill()
     {
         Dispose(g_effect);
+        g_replay = false;
         g_scrub = false;
         g_stageBox = 0;
         Restage();                      // a thumbnail job keeps its def staged
@@ -1292,6 +1395,10 @@ namespace
     bool g_gpuShrink = true;            // "fxpreview dbg gpushrink 0|1"
     struct StageTex { ID3D11Texture2D* tex; int w, h; DXGI_FORMAT fmt; };
     StageTex g_lookStage = {};
+    StageTex g_lookSlots[6] = {};       // a job's measuring looks, mapped on a later slice
+    int g_lookSlot = -1;                // the slot the next hidden look goes to, -1 = read back at once
+    bool g_lookPending = false;         // the last look went to its slot
+    bool g_asyncLooks = true;           // "fxpreview dbg asynclooks 0|1"
     void ReleaseMip(MipTex& m) { if (m.srv) m.srv->Release(); if (m.tex) m.tex->Release(); m = MipTex(); }
     DXGI_FORMAT TypedFormat(DXGI_FORMAT f)
     {
@@ -1323,14 +1430,36 @@ namespace
         ctx->GenerateMips(m.srv);
         return true;
     }
-    void ReleaseLookTex() { ReleaseMip(g_mipLook); if (g_lookStage.tex) g_lookStage.tex->Release(); g_lookStage = StageTex(); }
+    void ReleaseLookTex() { ReleaseMip(g_mipLook); if (g_lookStage.tex) g_lookStage.tex->Release(); g_lookStage = StageTex(); for (StageTex& t : g_lookSlots) { if (t.tex) t.tex->Release(); t = StageTex(); } }
+
+    // A half-size look's pixels as BGRA rows: 1 = read, 0 = the GPU is not done with it, -1 = failed
+    int MapLook(const StageTex& t, std::vector<unsigned char>& bgra, bool wait)
+    {
+        ID3D11DeviceContext* ctx = *rt.dxContext;
+        if (!ctx || !t.tex) return -1;
+        D3D11_MAPPED_SUBRESOURCE map = {};
+        const HRESULT hr = ctx->Map(t.tex, 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return 0;
+        if (FAILED(hr)) return -1;
+        const bool isBgra = t.fmt == DXGI_FORMAT_B8G8R8A8_UNORM || t.fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        bgra.resize(size_t(t.w) * t.h * 4);
+        for (int y = 0; y < t.h; ++y)
+        {
+            const unsigned char* src = static_cast<const unsigned char*>(map.pData) + size_t(y) * map.RowPitch;
+            unsigned char* dst = bgra.data() + size_t(y) * t.w * 4;
+            if (isBgra) memcpy(dst, src, size_t(t.w) * 4);
+            else for (int x = 0; x < t.w; ++x) { dst[x * 4] = src[x * 4 + 2]; dst[x * 4 + 1] = src[x * 4 + 1]; dst[x * 4 + 2] = src[x * 4]; dst[x * 4 + 3] = 255; }
+        }
+        ctx->Unmap(t.tex, 0);
+        return 1;
+    }
 
     // Reads the camera view's back buffer as BGRA rows, at half size when `half` and the GPU can make mips (g_readHalf
     // says which). False when the format is not 8-bit RGBA/BGRA.
     bool g_readHalf = false;
     bool ReadBackBuffer(std::vector<unsigned char>& bgra, int& w, int& h, bool half = false)
     {
-        g_readHalf = false;
+        g_readHalf = g_lookPending = false;
         IDXGISwapChain* sc = *rt.swapChain0;
         ID3D11Device* dev = *rt.dxDevice;
         ID3D11DeviceContext* ctx = *rt.dxContext;
@@ -1345,35 +1474,24 @@ namespace
         const D3D11_BOX even = { 0, 0, 0, desc.Width & ~1u, desc.Height & ~1u, 1 };
         if ((rgba || isBgra) && half && g_gpuShrink && desc.SampleDesc.Count == 1 && desc.Width >= 32 && desc.Height >= 32 && MipDown(g_mipLook, back, desc.Format, even, 2))
         {
+            StageTex& ls = g_lookSlot >= 0 ? g_lookSlots[g_lookSlot] : g_lookStage;
             const int hw = int(even.right / 2), hh = int(even.bottom / 2);
-            if (!g_lookStage.tex || g_lookStage.w != hw || g_lookStage.h != hh || g_lookStage.fmt != g_mipLook.fmt)
+            if (!ls.tex || ls.w != hw || ls.h != hh || ls.fmt != g_mipLook.fmt)
             {
-                if (g_lookStage.tex) g_lookStage.tex->Release();
-                g_lookStage = StageTex();
+                if (ls.tex) ls.tex->Release();
+                ls = StageTex();
                 D3D11_TEXTURE2D_DESC st = {};
                 st.Width = UINT(hw); st.Height = UINT(hh); st.MipLevels = 1; st.ArraySize = 1; st.Format = g_mipLook.fmt;
                 st.SampleDesc.Count = 1; st.Usage = D3D11_USAGE_STAGING; st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                if (SUCCEEDED(dev->CreateTexture2D(&st, nullptr, &g_lookStage.tex)) && g_lookStage.tex) { g_lookStage.w = hw; g_lookStage.h = hh; g_lookStage.fmt = g_mipLook.fmt; }
-                else g_lookStage = StageTex();
+                if (SUCCEEDED(dev->CreateTexture2D(&st, nullptr, &ls.tex)) && ls.tex) { ls.w = hw; ls.h = hh; ls.fmt = g_mipLook.fmt; }
+                else ls = StageTex();
             }
-            if (g_lookStage.tex)
+            if (ls.tex)
             {
-                ctx->CopySubresourceRegion(g_lookStage.tex, 0, 0, 0, 0, g_mipLook.tex, D3D11CalcSubresource(1, 0, 2), nullptr);
-                D3D11_MAPPED_SUBRESOURCE map = {};
-                if (SUCCEEDED(ctx->Map(g_lookStage.tex, 0, D3D11_MAP_READ, 0, &map)))
-                {
-                    w = hw; h = hh;
-                    bgra.resize(size_t(w) * h * 4);
-                    for (int y = 0; y < h; ++y)
-                    {
-                        const unsigned char* src = static_cast<const unsigned char*>(map.pData) + size_t(y) * map.RowPitch;
-                        unsigned char* dst = bgra.data() + size_t(y) * w * 4;
-                        if (isBgra) memcpy(dst, src, size_t(w) * 4);
-                        else for (int x = 0; x < w; ++x) { dst[x * 4] = src[x * 4 + 2]; dst[x * 4 + 1] = src[x * 4 + 1]; dst[x * 4 + 2] = src[x * 4]; dst[x * 4 + 3] = 255; }
-                    }
-                    ctx->Unmap(g_lookStage.tex, 0);
-                    ok = g_readHalf = true;
-                }
+                ctx->CopySubresourceRegion(ls.tex, 0, 0, 0, 0, g_mipLook.tex, D3D11CalcSubresource(1, 0, 2), nullptr);
+                w = hw; h = hh;
+                if (g_lookSlot >= 0) ok = g_readHalf = g_lookPending = true;
+                else ok = g_readHalf = MapLook(ls, bgra, true) == 1;
             }
         }
         if (!ok && (rgba || isBgra))
@@ -1529,7 +1647,7 @@ namespace
     bool CopyBoxRegion(const BoxView& view);
     bool g_stripOn = false;             // hidden frames copy into the next filmstrip slice, not the box's slots
     bool CopyStripRegion();
-    // 0 = not drawn, 1 = the frame's pixels in `out`, 2 = box mode: the crop is on its way to a staging texture
+    // 0 = not drawn, 1 = the frame's pixels in `out`, 2 = the pixels are on their way to a staging texture (box, strip, async look)
     bool g_halfLooks = false;           // set by Looks: its frames are read back at half size
     bool g_dbgNoDraw = false, g_dbgNoUpkeep = false;
     int HiddenFrame(std::vector<unsigned char>& out, int& w, int& h, const BoxView* box = nullptr)
@@ -1556,7 +1674,7 @@ namespace
             if (!g_dbgNoDraw) { IconMapScope iconMap; rt.camDraw(cam); }
             rt.endFrame();
             if (box && (g_stripOn ? CopyStripRegion() : CopyBoxRegion(*box))) ok = 2;
-            else ok = ReadBackBuffer(out, w, h, g_halfLooks) ? 1 : 0;
+            else ok = !ReadBackBuffer(out, w, h, g_halfLooks) ? 0 : g_lookPending ? 2 : 1;
             const size_t left = g_exposureGuard ? DropReadbacks(static_cast<char*>(cam), ok != 2) : 0;
             ++g_hiddenSince;
             g_discardLeft = int(left) + g_discardAfter;     // the user's frames drop what is left, then their next few
@@ -1977,10 +2095,90 @@ namespace
     std::string g_seq;
     std::vector<unsigned char> g_shownImg;  // the last box image as shown ("fxpreview dbg shown <file>")
     int g_shownSize = 0;
-    void ShowBox(const unsigned char* square, int side, const BoxView& view, int fw, int fh, int x0, int y0)
+    // The box image is composed on its own thread (shrink, grid, axes), the main thread only makes the pixmap.
+    // One job and one result at most: a newer frame replaces one that is still waiting.
+    typedef std::shared_ptr<std::vector<unsigned char>> Pixels;
+    struct ComposeJob { Pixels square; int side = 0, fw = 0, fh = 0, x0 = 0, y0 = 0, size = 0, ms = -1; BoxView view = {}; bool grid = false; };
+    std::mutex g_composeMx;
+    std::condition_variable g_composeCv;
+    ComposeJob g_composeJob;            // square null = none
+    std::vector<unsigned char> g_composed;
+    int g_composedSize = 0;             // 0 = no result waiting
+    int g_composedMs = -1;              // the frame's age in the effect's life
+    int g_frameMs = -1;                 // the age the next box frame is drawn at
+    bool RecordFrame(std::vector<unsigned char>& img, int size, int ms);
+    void KeepFrame(void* pixmap, int ms);
+    std::thread g_composer;
+    bool g_composerStop = false;
+    unsigned g_composeGen = 0;          // a job from before the last DropInFlight has an older one, its result is dropped
+    struct ComposerExitGuard { ~ComposerExitGuard() { if (g_composer.joinable()) g_composer.detach(); } } g_composerExitGuard;   // see SaverExitGuard
+    void ComposerLoop()
+    {
+        for (;;)
+        {
+            ComposeJob j;
+            unsigned gen = 0;
+            {
+                std::unique_lock<std::mutex> lock(g_composeMx);
+                g_composeCv.wait(lock, [] { return g_composerStop || g_composeJob.square; });
+                if (g_composerStop) return;
+                std::swap(j, g_composeJob);
+                gen = g_composeGen;
+            }
+            try
+            {
+                std::vector<unsigned char> img(size_t(j.size) * j.size * 4);
+                BoxImage(j.square->data(), j.side, j.view, j.fw, j.fh, j.x0, j.y0, j.size, j.grid, j.grid, img.data());
+                std::lock_guard<std::mutex> lock(g_composeMx);
+                if (gen != g_composeGen) continue;
+                g_composed.swap(img);
+                g_composedSize = j.size;
+                g_composedMs = j.ms;
+            }
+            catch (...) {}
+        }
+    }
+    void StopComposer()
+    {
+        { std::lock_guard<std::mutex> lock(g_composeMx); g_composerStop = true; g_composeJob = ComposeJob(); g_composedSize = 0; }
+        g_composeCv.notify_one();
+        if (g_composer.joinable()) g_composer.join();
+    }
+    // the composed image, when one is ready, into the box
+    void PresentBox()
+    {
+        std::vector<unsigned char> img;
+        int size = 0, ms = -1;
+        {
+            std::lock_guard<std::mutex> lock(g_composeMx);
+            if (!g_composedSize) return;
+            ms = g_composedMs;
+            img.swap(g_composed);
+            size = g_composedSize;
+            g_composedSize = 0;
+        }
+        if (!g_box) return;
+        const uint64_t t0 = NowUs();
+        const bool keep = RecordFrame(img, size, ms);
+        // fromImage shares an RGB32 image's pixels, so the pixmap gets a deep copy, not our buffer
+        alignas(16) char qimg[64], owned[64], pix[64];
+        qt.imageCtor(qimg, img.data(), size, size, size * 4, 4 /* RGB32 */, nullptr, nullptr);
+        qt.imageCopy(qimg, owned, 0, 0, size, size);
+        qt.pixmapFromImage(pix, owned, 0);
+        qt.labelSetPixmap(g_box, pix);
+        if (keep) KeepFrame(pix, ms);       // the take owns the pixmap now
+        else qt.pixmapDtor(pix);
+        qt.imageDtor(owned);
+        qt.imageDtor(qimg);
+        g_shownImg.swap(img); g_shownSize = size;
+        ++g_boxShown;
+        ++g_fpsFrames;
+        g_showUs += NowUs() - t0;
+    }
+    void ShowBox(const Pixels& pixels, int side, const BoxView& view, int fw, int fh, int x0, int y0, int ms)
     {
         if (!g_box || side <= 0) return;
-        const uint64_t t0 = NowUs();
+        const unsigned char* square = pixels->data();
         int lit = 0;
         for (int y = 0; y < side && lit < 3; y += 4)
             for (int x = 0; x < side && lit < 3; x += 4)
@@ -2001,21 +2199,15 @@ namespace
         }
         int size = std::min(qt.widgetHeight(g_box), qt.widgetWidth(g_box));
         if (size < 64) size = 64;
-        std::vector<unsigned char> img(size_t(size) * size * 4);
-        BoxImage(square, side, view, fw, fh, x0, y0, size, g_showGrid, g_showGrid, img.data());
-        g_shownImg = img; g_shownSize = size;
-        // fromImage shares an RGB32 image's pixels, so the pixmap gets a deep copy, not our buffer
-        alignas(16) char qimg[64], owned[64], pix[64];
-        qt.imageCtor(qimg, img.data(), size, size, size * 4, 4 /* RGB32 */, nullptr, nullptr);
-        qt.imageCopy(qimg, owned, 0, 0, size, size);
-        qt.pixmapFromImage(pix, owned, 0);
-        qt.labelSetPixmap(g_box, pix);
-        qt.pixmapDtor(pix);
-        qt.imageDtor(owned);
-        qt.imageDtor(qimg);
-        ++g_boxShown;
-        ++g_fpsFrames;
-        g_showUs += NowUs() - t0;
+        ComposeJob j;
+        j.square = pixels; j.side = side; j.fw = fw; j.fh = fh; j.x0 = x0; j.y0 = y0; j.size = size; j.view = view; j.grid = g_showGrid; j.ms = ms;
+        {
+            std::lock_guard<std::mutex> lock(g_composeMx);
+            g_composeJob = std::move(j);
+            g_composerStop = false;
+        }
+        if (!g_composer.joinable()) g_composer = std::thread(ComposerLoop);
+        g_composeCv.notify_one();
     }
     int BoxSide(int w, int h) { return std::max(16, std::min(std::min(w, h), int(float(h) * kBoxCrop))); }
     // a whole frame read back (MSAA, the async path off): its centre square
@@ -2023,15 +2215,16 @@ namespace
     {
         if (w <= 0 || h <= 0) return;
         const int side = BoxSide(w, h), x0 = (w - side) / 2, y0 = (h - side) / 2;
-        std::vector<unsigned char> sq(size_t(side) * side * 4);
+        const Pixels px = std::make_shared<std::vector<unsigned char>>(size_t(side) * side * 4);
+        std::vector<unsigned char>& sq = *px;
         for (int y = 0; y < side; ++y) memcpy(&sq[size_t(y) * side * 4], &bgra[(size_t(y + y0) * w + x0) * 4], size_t(side) * 4);
-        ShowBox(sq.data(), side, view, w, h, x0, y0);
+        ShowBox(px, side, view, w, h, x0, y0, g_frameMs);
     }
 
     // ---- box readback: the crop square copied on the GPU, mapped on a later tick without waiting ----
-    struct BoxSlot { ID3D11Texture2D* tex; int side; DXGI_FORMAT fmt; bool pending; unsigned seq; BoxView view; int fw, fh, x0, y0; };
+    struct BoxSlot { ID3D11Texture2D* tex; int side; DXGI_FORMAT fmt; bool pending; unsigned seq; BoxView view; int fw, fh, x0, y0, ms; };
     BoxSlot g_slots[3] = {};
-    std::vector<unsigned char> g_lastSquare;    // "fxpreview dbg lastbox <png>"
+    Pixels g_lastSquare;                        // "fxpreview dbg lastbox <png>"
     int g_lastSide = 0;
     unsigned g_slotSeq = 0;
     bool IsBgra(DXGI_FORMAT f) { return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_TYPELESS; }
@@ -2051,7 +2244,8 @@ namespace
     {
         ID3D11DeviceContext* ctx = *rt.dxContext;
         if (!ctx) return false;
-        std::vector<unsigned char> sq;
+        Pixels px = std::make_shared<std::vector<unsigned char>>();
+        std::vector<unsigned char>& sq = *px;
         BoxSlot shown = {};
         bool got = false;
         while (BoxSlot* s = OldestPending())
@@ -2075,7 +2269,7 @@ namespace
             shown = *s;
             got = true;
         }
-        if (got) { ShowBox(sq.data(), shown.side, shown.view, shown.fw, shown.fh, shown.x0, shown.y0); g_lastSquare.swap(sq); g_lastSide = shown.side; }
+        if (got) { ShowBox(px, shown.side, shown.view, shown.fw, shown.fh, shown.x0, shown.y0, shown.ms); g_lastSquare = px; g_lastSide = shown.side; }
         return got;
     }
     // right after a box frame's endFrame: the centre square of the back buffer into a free staging texture
@@ -2131,7 +2325,7 @@ namespace
                 const int x0 = (w - side) / 2, y0 = (h - side) / 2;
                 const D3D11_BOX src = { UINT(x0), UINT(y0), 0, UINT(x0 + side), UINT(y0 + side), 1 };
                 ctx->CopySubresourceRegion(slot->tex, 0, 0, 0, 0, from, 0, &src);
-                slot->pending = true; slot->seq = ++g_slotSeq; slot->view = view;
+                slot->pending = true; slot->seq = ++g_slotSeq; slot->view = view; slot->ms = g_frameMs;
                 slot->fw = w; slot->fh = h; slot->x0 = x0; slot->y0 = y0;
                 ok = true;
             }
@@ -2197,6 +2391,144 @@ namespace
     // ---- the preview box ----
     // Starts `name` far above the map, delayMs after now (negative = that far into its life), framed for the box.
     bool Looks(int def, std::vector<unsigned char>& best, int& bestW, int& bestH, Fit& fit, std::string& why);
+    // ---- the take: one pass of the effect's box images, looped from memory ----
+    // The first pass plays live and is recorded, the loops after it draw no hidden frames. An orbit, zoom, resize or seek
+    // goes back to live. An endless effect loops kTakeLoopMs, its last kTakeFadeMs blended into the frames before the loop.
+    const int kTakeWarmMs = 1500, kTakeFadeMs = 500, kTakeLoopMs = 4000;
+    const size_t kTakeMaxBytes = size_t(160) << 20;
+    struct PixBuf { alignas(16) char b[64]; };
+    struct TakeFrame { int ms; std::unique_ptr<PixBuf> pix; };
+    struct TakeKey { float v[8]; int size, grid; };
+    struct Take
+    {
+        std::vector<TakeFrame> frames;
+        std::vector<std::pair<int, std::vector<unsigned char>>> head;   // an endless effect's frames before the loop
+        TakeKey key = {};
+        int base = -1;                  // the age recording starts at, -1 = this pass is not recorded
+        int end = 0;                    // the replay's length from the first loop frame
+        int lastMs = -1, gapMs = 0;
+    };
+    Take g_take;
+    bool g_useTakes = true;             // "fxpreview dbg takes 0|1"
+    double g_replayMs = 0;
+    uint64_t g_replayUs = 0;
+    int g_replayShown = -1;
+    unsigned g_replays = 0;
+    int BoxSize() { return g_box ? std::max(64, std::min(qt.widgetHeight(g_box), qt.widgetWidth(g_box))) : 0; }
+    TakeKey KeyNow()
+    {
+        TakeKey k = {};
+        const float v[8] = { g_orbitYaw, g_orbitPitch, g_orbitZoom, g_pan[0], g_pan[1], g_pan[2], g_fixedEv, 0.0f };
+        memcpy(k.v, v, sizeof v);
+        k.size = BoxSize(); k.grid = g_showGrid ? 1 : 0;
+        return k;
+    }
+    void ClearTake()
+    {
+        for (TakeFrame& f : g_take.frames) if (f.pix) qt.pixmapDtor(f.pix->b);
+        g_take = Take();
+    }
+    // a pass begins at age `ms`: finite effects are recorded from 0 only
+    void ArmTake(int ms)
+    {
+        ClearTake();
+        if (!g_useTakes || !g_qtOk) return;
+        g_take.key = KeyNow();
+        if (g_lengthMs > 0) g_take.base = ms == 0 ? 0 : -1;
+        else g_take.base = std::max(kTakeWarmMs, ms);
+        const double span = g_lengthMs > 0 ? std::max(g_lengthMs, kMinCycleMs) : kTakeLoopMs;
+        g_take.gapMs = int(span * double(g_take.key.size) * g_take.key.size * 4.0 / double(kTakeMaxBytes));     // long effects keep fewer frames
+    }
+    int LoopStart() { return g_lengthMs > 0 ? 0 : g_take.base + kTakeFadeMs; }
+    // True when the image belongs to the take. An endless effect's head is kept as pixels, its tail is blended with it.
+    bool RecordFrame(std::vector<unsigned char>& img, int size, int ms)
+    {
+        Take& t = g_take;
+        if (t.base < 0 || g_replay || ms < t.base || size != t.key.size) return false;
+        if (t.lastMs >= 0 && ms - t.lastMs < std::max(1, t.gapMs)) return false;
+        const int start = LoopStart();
+        if (ms < start) { t.lastMs = ms; t.head.emplace_back(ms, img); return false; }
+        if (g_lengthMs > 0) return true;
+        const int into = ms - start;
+        if (into >= kTakeLoopMs) return false;
+        const int fade = into - (kTakeLoopMs - kTakeFadeMs);
+        if (fade > 0 && !t.head.empty())
+        {
+            const int want = ms - kTakeLoopMs;
+            const std::vector<unsigned char>* h = &t.head.front().second;
+            int best = INT_MAX;
+            for (const auto& f : t.head) if (abs(f.first - want) < best) { best = abs(f.first - want); h = &f.second; }
+            const int w = fade * 256 / kTakeFadeMs;
+            if (h->size() == img.size())
+                for (size_t i = 0; i < img.size(); ++i) img[i] = (unsigned char)((int(img[i]) * (256 - w) + int((*h)[i]) * w) >> 8);
+        }
+        return true;
+    }
+    void KeepFrame(void* pixmap, int ms)
+    {
+        TakeFrame f;
+        f.ms = ms - LoopStart();
+        f.pix.reset(new PixBuf);
+        memcpy(f.pix->b, pixmap, sizeof f.pix->b);      // moved bitwise, QPixmap holds no pointer to itself
+        g_take.lastMs = ms;
+        g_take.frames.push_back(std::move(f));
+    }
+    // frames still on their way to the box are dropped
+    void DropInFlight()
+    {
+        for (BoxSlot& s : g_slots) s.pending = false;
+        std::lock_guard<std::mutex> lock(g_composeMx);
+        g_composeJob = ComposeJob();
+        g_composedSize = 0;
+        ++g_composeGen;
+    }
+    // the pass ended after `elapsed` ms: loops from the take when it holds enough of it
+    bool BeginReplay(int elapsed)
+    {
+        const TakeKey now = KeyNow();
+        if (!g_useTakes || g_take.base < 0 || g_take.frames.size() < 4 || memcmp(&now, &g_take.key, sizeof now) != 0) return false;
+        Kill();
+        DropInFlight();
+        g_take.head.clear();
+        g_take.end = g_lengthMs > 0 ? std::max(elapsed, g_take.frames.back().ms + 1) : kTakeLoopMs;
+        g_replay = true;
+        g_replayMs = 0;
+        g_replayUs = NowUs();
+        g_replayShown = -1;
+        ++g_replays;
+        return true;
+    }
+    bool Start(const std::string& name, int delayMs, std::string& why);
+    // One tick of the replay. False when the box goes back to live.
+    bool ReplayTick()
+    {
+        const TakeKey now = KeyNow();
+        const uint64_t us = NowUs(), dt = std::min<uint64_t>(us - g_replayUs, 100000);     // a hidden pane stands still
+        g_replayUs = us;
+        if (g_boxDirty || memcmp(&now, &g_take.key, sizeof now) != 0)
+        {
+            const int at = g_lengthMs > 0 ? int(g_replayMs) % std::max(1, g_take.end) : kTakeWarmMs;
+            std::string why;
+            g_replay = false;
+            Start(g_name, -at, why);
+            return false;
+        }
+        if (g_boxPaused) return true;
+        g_replayMs += double(dt) / 1000.0;
+        if (g_lengthMs > 0 && g_replayMs >= g_take.end)
+        {
+            if (!g_loop) { g_replay = false; return true; }         // the last frame stays in the box
+            g_replayMs = fmod(g_replayMs, double(g_take.end));
+        }
+        if (us < g_nextFrameUs) return true;
+        g_nextFrameUs = us + 1000000 / (g_boxFps ? g_boxFps : 30);
+        const int ms = int(g_replayMs) % std::max(1, g_take.end);
+        size_t i = 0;
+        while (i + 1 < g_take.frames.size() && g_take.frames[i + 1].ms <= ms) ++i;
+        if (int(i) != g_replayShown && g_box) { g_replayShown = int(i); qt.labelSetPixmap(g_box, g_take.frames[i].pix->b); ++g_fpsFrames; }
+        return true;
+    }
+
     bool Start(const std::string& name, int delayMs, std::string& why)
     {
         if (!g_ready) { why = "FX preview is unavailable"; return false; }
@@ -2239,6 +2571,8 @@ namespace
         g_name = name;
         g_startMs = BoxMs() + delayMs;
         g_lengthMs = EffectLengthMs(def);
+        DropInFlight();
+        ArmTake(-delayMs);
         g_scrub = g_lengthMs > 0 && g_lengthMs < kSlowBelowMs;
         g_scrubStartUs = NowUs();
         g_boxDirty = true;
@@ -2251,11 +2585,13 @@ namespace
     void Stop()
     {
         Kill();
+        DropInFlight();
+        ClearTake();
         g_halted = true;
         ClearGridSelection();           // nothing picked: the tick hides the box
     }
 
-    double ElapsedSeconds() { return g_effect ? double(BoxMs() - g_startMs) / 1000.0 : 0.0; }
+    double ElapsedSeconds() { return g_replay ? g_replayMs / 1000.0 : g_effect ? double(BoxMs() - g_startMs) / 1000.0 : 0.0; }
     // what the slider and the play button show: a thumbnail being filmed takes the box effect off the stage (it resumes at
     // the same age) and pauses the fx clock between its slices, neither is the user's
     double ShownElapsed();
@@ -2314,20 +2650,34 @@ namespace
     }
 
     // one simulation step and one box frame now, then the end-of-life handling (loop)
+    // A box frame's main-thread cost is at most one part in kBoxShare of the time, less while the user works
+    const uint64_t kBoxShare = 20, kBoxShareBusy = 30;
+    bool UserBusy(uint64_t now);
+    void LoopAgain(int elapsed)
+    {
+        std::string why;
+        if (!BeginReplay(elapsed) && !Start(g_name, 0, why)) g_loopRetryMs = GetTickCount64() + 2000;
+    }
     void BoxTick(uint64_t now)
     {
+        if (g_replay)
+        {
+            const uint64_t us = NowUs();
+            if (us - g_fpsSinceUs >= 1000000) { g_fpsNow = float(g_fpsFrames) * 1e6f / float(us - g_fpsSinceUs); g_fpsFrames = 0; g_fpsSinceUs = us; }
+            if (ReplayTick()) return;
+        }
+        PresentBox();
         if (OldestPending()) CollectBox(false);         // last tick's frame, when the GPU is done with it
         if (!g_effect && !g_boxDirty)
         {
             // Loop: the fx system can drop an effect before its computed life ends, it starts over all the same
             if (g_loop && !g_halted && !g_name.empty() && !g_boxPaused && now >= g_loopRetryMs)
             {
-                std::string why;
-                if (!Start(g_name, 0, why)) g_loopRetryMs = now + 2000;
+                LoopAgain(g_take.frames.empty() ? 0 : g_take.frames.back().ms + 1);
             }
             return;
         }
-        const uint64_t us = NowUs(), interval = std::max<uint64_t>(1000000 / (g_boxFps ? g_boxFps : 30), g_boxFrameUs * 3);
+        const uint64_t us = NowUs(), interval = std::max<uint64_t>(1000000 / (g_boxFps ? g_boxFps : 30), g_boxFrameUs * (UserBusy(now) ? kBoxShareBusy : kBoxShare));
         if (us < g_nextFrameUs) return;
         g_nextFrameUs = us - g_nextFrameUs < interval ? g_nextFrameUs + interval : us + interval;   // steady cadence, no catch-up bursts
         if (us - g_fpsSinceUs >= 1000000) { g_fpsNow = g_fpsSinceUs ? float(g_fpsFrames) * 1e6f / float(us - g_fpsSinceUs) : 0.0f; g_fpsFrames = 0; g_fpsSinceUs = us; }
@@ -2337,6 +2687,11 @@ namespace
         static uint64_t lastFrameUs = 0;
         if (g_boxPaused && lastFrameUs) g_scrubStartUs += us - lastFrameUs;     // a paused scrub keeps its age
         lastFrameUs = us;
+        if (alive)                      // the view changed: this pass is not the take any more, an endless one starts over from here
+        {
+            const TakeKey key = KeyNow();
+            if (memcmp(&key, &g_take.key, sizeof key) != 0) ArmTake(std::max(1, BoxMs() - g_startMs));
+        }
         if (alive || g_boxDirty)
         {
             OwnClock own(&g_boxClock, g_boxPaused);
@@ -2358,25 +2713,27 @@ namespace
             std::vector<unsigned char> pixels;
             int w = 0, h = 0;
             const uint64_t t0 = NowUs();
+            g_frameMs = alive && !g_boxPaused ? BoxMs() - g_startMs : -1;
             const int got = HiddenFrame(pixels, w, h, &bv);
             if (got == 1) ShowFrame(pixels, w, h, bv);
-            if (got) { ++g_boxFrames; const uint64_t cost = NowUs() - t0; g_boxUs += cost; g_boxFrameUs = g_boxFrameUs ? (g_boxFrameUs * 3 + cost) / 4 : cost; }
+            if (got) { ++g_boxFrames; g_boxUs += NowUs() - t0; }
             else ++g_boxMisses;
             g_boxDirty = false;
         }
         if (alive || g_boxDirty) RestoreUserSteps();
+        const uint64_t cost = NowUs() - us;
+        g_boxFrameUs = g_boxFrameUs ? (g_boxFrameUs * 3 + cost) / 4 : cost;
         if (!alive || g_boxPaused) return;
         const int elapsed = BoxMs() - g_startMs;
         // Loop: an effect whose life runs on after it is gone (a blast with 20 s of unseen smoke) starts over once the box is empty
         if (g_loop && g_everLit && elapsed >= kMinCycleMs && NowUs() - g_lastLitUs > 1500000)
         {
-            std::string why;
-            Start(g_name, 0, why);
+            LoopAgain(elapsed);
             return;
         }
+        if (g_lengthMs <= 0 && g_take.base >= 0 && elapsed >= LoopStart() + kTakeLoopMs) { BeginReplay(elapsed); return; }
         if (g_lengthMs <= 0 || elapsed < std::max(g_lengthMs, kMinCycleMs)) return;   // endless effects play until Stop or the next pick
-        std::string why;
-        if (g_loop) Start(g_name, 0, why);
+        if (g_loop) LoopAgain(elapsed);
         else Kill();                                            // the last frame stays in the box
     }
 
@@ -2390,10 +2747,55 @@ namespace
         size_t scores[6] = { 0, 0, 0, 0, 0, 0 }, top = 0;
         bool halves[6] = {};
         int looks = 3, done = 0, w = 0, h = 0;
+        int read = 0;                   // looks whose pixels were read and scored
     };
     static const int kLookAt[6] = { int(kThumbSeconds * 350), int(kThumbSeconds * 1000), int(kThumbSeconds * 1800), 15, 60, 150 };
     struct HalfLooks { HalfLooks() { g_halfLooks = true; } ~HalfLooks() { g_halfLooks = false; } };
-    bool LookOnce(int def, LookSet& L, std::string& why)
+    // ---- stray pixels: what a look at the empty stage shows, painted out of the measuring looks ----
+    const uint64_t kStrayCheckMs = 60000;
+    std::vector<size_t> g_stray;            // pixel indices of a g_strayW x g_strayH look
+    int g_strayW = 0, g_strayH = 0;
+    uint64_t g_strayAtMs = 0;               // the last check, 0 = check at the next look
+    // under the stage camera, before the look's effect is spawned
+    void CheckStage()
+    {
+        const uint64_t now = GetTickCount64();
+        if (g_strayAtMs && now - g_strayAtMs < kStrayCheckMs) return;
+        std::vector<unsigned char> px;
+        int w = 0, h = 0;
+        if (HiddenFrame(px, w, h) != 1 || w < 3 || h < 3) return;
+        g_strayAtMs = now;
+        const bool had = !g_stray.empty();
+        std::vector<char> mask(size_t(w) * h, 0);
+        size_t found = 0;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+            {
+                const unsigned char* c = &px[(size_t(y) * w + x) * 4];
+                if (abs(int(c[0]) - 46) + abs(int(c[1]) - 46) + abs(int(c[2]) - 46) <= 40) continue;
+                ++found;
+                for (int j = std::max(0, y - 1); j <= std::min(h - 1, y + 1); ++j)
+                    for (int i = std::max(0, x - 1); i <= std::min(w - 1, x + 1); ++i) mask[size_t(j) * w + i] = 1;
+            }
+        g_stray.clear();
+        g_strayW = w; g_strayH = h;
+        const bool fits = found <= mask.size() / 50;       // more than that would hide the effect as well
+        if (fits) for (size_t k = 0; k < mask.size(); ++k) if (mask[k]) g_stray.push_back(k);
+        if (found && !had) rp::Log("fxpreview: %zu stray pixels on the empty stage (%dx%d look)%s", found, w, h, fits ? ", left out of the fits" : ", too many to leave out");
+    }
+    void ScoreLook(LookSet& L)
+    {
+        const int i = L.read++;
+        std::vector<unsigned char>& px = L.frames[i];
+        if (L.w == g_strayW && L.h == g_strayH && px.size() == size_t(L.w) * L.h * 4)
+            for (size_t k : g_stray) px[k * 4] = px[k * 4 + 1] = px[k * 4 + 2] = 46;
+        for (size_t p = 0; p + 3 < px.size(); p += L.halves[i] ? 4 : 16)    // pixels that are not the plain background
+            if (abs(int(px[p]) - 46) + abs(int(px[p + 1]) - 46) + abs(int(px[p + 2]) - 46) > 40) ++L.scores[i];
+        if (L.scores[i] > L.top) L.top = L.scores[i];
+        if (L.read == 3 && L.top < 8) L.looks = 6;
+    }
+    // async: the look's pixels wait in its slot for CollectLooks
+    bool LookOnce(int def, LookSet& L, std::string& why, bool async = false)
     {
         static const float axis[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
         float camAt[3];
@@ -2402,21 +2804,31 @@ namespace
         StageView view(camAt);
         StepFx(0.0);                        // the fx system's camera becomes the stage before the spawn
         HalfLooks half;
+        CheckStage();
         const int i = L.done;
         unsigned e = SpawnUnculled(def, kStage, axis, -kLookAt[i]);     // that far into its life: the step emits the backlog
         if (!e) { why = "the fx system refused the effect"; return false; }
         StepFx(0.001);
-        const bool got = HiddenFrame(L.frames[i], L.w, L.h);
+        g_lookSlot = async && g_asyncLooks ? i : -1;
+        const int got = HiddenFrame(L.frames[i], L.w, L.h);
+        g_lookSlot = -1;
         L.halves[i] = g_readHalf;
         Dispose(e);
         if (!got) { why = "hidden frame failed"; return false; }
-        const std::vector<unsigned char>& px = L.frames[i];
-        for (size_t p = 0; p + 3 < px.size(); p += L.halves[i] ? 4 : 16)    // pixels that are not the plain background
-            if (abs(int(px[p]) - 46) + abs(int(px[p + 1]) - 46) + abs(int(px[p + 2]) - 46) > 40) ++L.scores[i];
-        if (L.scores[i] > L.top) L.top = L.scores[i];
         ++L.done;
-        if (L.done == 3 && L.top < 8) L.looks = 6;
+        if (got == 1) ScoreLook(L);
         return true;
+    }
+    // Reads and scores the pending looks: 1 = all, 0 = the GPU is behind, -1 = failed
+    int CollectLooks(LookSet& L, bool wait)
+    {
+        while (L.read < L.done)
+        {
+            const int r = MapLook(g_lookSlots[L.read], L.frames[L.read], wait);
+            if (r != 1) return r;
+            ScoreLook(L);
+        }
+        return 1;
     }
     // the pick among the looks, its fit, and a closer look for a small effect (its fit kept in kMeasureDist terms)
     bool LooksFinish(int def, LookSet& L, std::vector<unsigned char>& best, int& bestW, int& bestH, Fit& fit, std::string& why)
@@ -2689,10 +3101,16 @@ namespace
                 {
                     while (!failed && j.looks.done < j.looks.looks)
                     {
-                        if (!LookOnce(j.def, j.looks, j.why)) failed = true;
+                        if (!LookOnce(j.def, j.looks, j.why, true)) failed = true;
                         else if (j.looks.done < j.looks.looks && spent()) break;     // the next look on the next tick
                     }
                     if (!failed && j.looks.done >= j.looks.looks)
+                    {
+                        const int got = CollectLooks(j.looks, budgetUs == ~0ull);
+                        if (got < 0) { j.why = "a look could not be read back"; failed = true; }
+                        else if (got == 0) ++g_stripWaits;
+                    }
+                    if (!failed && j.looks.done >= j.looks.looks && j.looks.read == j.looks.done)
                     {
                         std::vector<unsigned char> best;
                         int w = 0, h = 0;
@@ -3190,6 +3608,7 @@ namespace
     }
 
     // the rows only get text here, icons follow as rows come on screen (the Tick)
+    int g_aheadRow = -1;                // the last row on show when the rows after it were queued (QueueAhead)
     void FillGrid(const std::vector<int>& rows, const std::string& title)
     {
         const ModToolsUiApi* ui = rp::host->ui;
@@ -3197,6 +3616,7 @@ namespace
         g_rowState.assign(g_rows.size(), 0);
         g_tiledRows.clear();
         for (auto& kv : g_anims) kv.second.row = -1;
+        g_aheadRow = -1;
         ui->ListClear(g_grid);
         for (size_t i = 0; i < g_rows.size(); ++i)
         {
@@ -3524,7 +3944,42 @@ namespace
         return last != 0 && now - last < kBusyMs;
     }
     uint64_t g_lastWorkUs = 0;          // the end of the last job slice (NowUs)
+    uint64_t g_idleSliceUs = 25000;     // a slice once the user has done nothing for kIdleMs ("fxpreview dbg idleslice <ms>")
+    const uint64_t kIdleMs = 1000;
+    bool UserIdle(uint64_t now) { return now - std::max(g_lastCamMoveMs, std::max(g_lastInputMs, g_lastScrollMs)) >= kIdleMs; }
     uint64_t g_idleGapUs = 3000;        // "fxpreview dbg idlegap <ms>"
+    // With the rows on show done and the user idle, the next kAheadScreens screens are made ahead of the scroll
+    bool g_ahead = true;                // "fxpreview dbg ahead 0|1"
+    const size_t kAheadScreens = 2;
+    bool BoxPlaying() { return (g_effect != 0 || g_replay) && !g_boxPaused; }
+    bool RowsWaiting()
+    {
+        for (int r : g_onScreen) if (size_t(r) < g_rowState.size() && g_rowState[size_t(r)] == 2) return true;
+        return false;
+    }
+    // while a preview plays only the rows on show are made
+    bool QueueWaits()
+    {
+        return BoxPlaying() && !g_job.active && !RowsWaiting();
+    }
+    const uint64_t kAheadSliceUs = 6000;
+    uint64_t SliceUs(uint64_t now)
+    {
+        if (!g_paceThumbs) return 80000;
+        if (!RowsWaiting()) return kAheadSliceUs;           // nobody sees these tiles yet
+        return UserIdle(now) && !BoxPlaying() ? std::max(g_idleSliceUs, g_jobSliceUs) : g_jobSliceUs;
+    }
+    void QueueAhead(uint64_t now)
+    {
+        if (!g_ahead || BoxPlaying() || !g_queue.empty() || g_job.active || g_onScreen.empty() || !UserIdle(now)) return;
+        const int last = g_onScreen.back();
+        if (last == g_aheadRow) return;
+        for (int r : g_onScreen) if (size_t(r) < g_rowState.size() && !g_rowState[size_t(r)]) return;
+        g_aheadRow = last;
+        std::vector<int> next;
+        for (size_t r = size_t(last) + 1; r < g_rows.size() && next.size() < g_onScreen.size() * kAheadScreens; ++r) next.push_back(g_rows[r]);
+        Enqueue(next);
+    }
     void FinishThumb(int idx, bool ok, const std::string& why)
     {
         const Entry& e = g_all[size_t(idx)];
@@ -3548,8 +4003,12 @@ namespace
         if (!g_batchBeganUs) { g_batchBeganUs = NowUs(); g_batchStrips = 0; }
         while (!g_job.active && !g_queue.empty())
         {
-            const int idx = g_queue.front();
-            g_queue.erase(g_queue.begin());
+            size_t at = g_queue.size();
+            for (size_t i = 0; i < g_queue.size() && i < 32; ++i)
+                if (Scouted(FullName(g_all[size_t(g_queue[i])])) && at == g_queue.size()) at = i;
+            if (at == g_queue.size()) return;           // the scout thread has not read any of them yet
+            const int idx = g_queue[at];
+            g_queue.erase(g_queue.begin() + ptrdiff_t(at));
             const Entry& e = g_all[size_t(idx)];
             std::string why;
             if (NeedsModels(FullName(e))) { g_modelSkipped.insert(idx); FinishThumb(idx, false, std::string()); }
@@ -3672,6 +4131,7 @@ namespace
         AbortJob(false);
         ScanTree();
         ForgetDefs();
+        g_boxDirty = g_boxDirty || g_replay;        // the take shows the old file, live again
         FreeAnims();
         g_failed.clear();
         g_modelSkipped.clear();
@@ -3686,7 +4146,7 @@ namespace
         g_loop = v != 0;
         rp::host->ConfigSet(rp::self, "fxpreview", "loop", g_loop ? "1" : "0");
         std::string why;
-        if (g_loop && !g_effect && !g_name.empty()) Start(g_name, 0, why);    // it already ended: play it again
+        if (g_loop && !g_effect && !g_replay && !g_name.empty()) Start(g_name, 0, why);    // it already ended: play it again
     }
     // ---- the Options menu ----
     void* g_gridAction = nullptr;
@@ -3856,7 +4316,7 @@ namespace
     {
         if (row < 0 || size_t(row) >= g_rows.size()) return;
         const std::string name = FullName(g_all[size_t(g_rows[size_t(row)])]);
-        if (name == g_name && g_effect) return;     // the press already started it
+        if (name == g_name && (g_effect || g_replay)) return;     // the press already started it
         Preview(name);
     }
 
@@ -4490,6 +4950,15 @@ void Setup()
         if (!rp::host->Detour || !rp::host->Detour(rp::self, lines, reinterpret_cast<void*>(&hk_CachedLines), reinterpret_cast<void**>(&g_origCachedLines))) g_origCachedLines = nullptr;
     if (void* outdoor = At<void*>(kOutdoorUpdate))
         if (!rp::host->Detour || !rp::host->Detour(rp::self, outdoor, reinterpret_cast<void*>(&hk_OutdoorUpdate), reinterpret_cast<void**>(&g_origOutdoorUpdate))) g_origOutdoorUpdate = nullptr;
+    g_sunShadowsNone = At<SunShadowsNoneFn>(kSunShadowsNone);
+    if (void* sun = At<void*>(kSunShadows))
+        if (!rp::host->Detour || !rp::host->Detour(rp::self, sun, reinterpret_cast<void*>(&hk_SunShadows), reinterpret_cast<void**>(&g_origSunShadows))) g_origSunShadows = nullptr;
+    if (void* vis = At<void*>(kRecordVisPass))
+        if (!rp::host->Detour || !rp::host->Detour(rp::self, vis, reinterpret_cast<void*>(&hk_RecordVis), reinterpret_cast<void**>(&g_origRecordVis))) g_origRecordVis = nullptr;
+    if (void* tree = At<void*>(kSunTreeCopy))
+        if (!rp::host->Detour || !rp::host->Detour(rp::self, tree, reinterpret_cast<void*>(&hk_SunTreeCopy), reinterpret_cast<void**>(&g_origSunTreeCopy))) g_origSunTreeCopy = nullptr;
+    if (void* occ = At<void*>(kOcclusionSet))
+        if (!rp::host->Detour || !rp::host->Detour(rp::self, occ, reinterpret_cast<void*>(&hk_OcclusionSet), reinterpret_cast<void**>(&g_origOcclusionSet))) g_origOcclusionSet = nullptr;
     if (void* fb = At<void*>(kFxDrawBegin))
         if (!rp::host->Detour || !rp::host->Detour(rp::self, fb, reinterpret_cast<void*>(&hk_FxBegin), reinterpret_cast<void**>(&g_origFxBegin))) g_origFxBegin = nullptr;
     if (void* fe = At<void*>(kFxDrawEnd))
@@ -4563,12 +5032,13 @@ void Tick()
         CollectCuts();
         if (now >= g_nextVisibleMs) g_nextVisibleMs = now + (RefreshVisible() ? 15 : 200);
         AnimateGrid(now);
+        QueueAhead(now);
         // one slice after each of the user's frames (hidden frames back to back shift the user's next frame), back to back
         // with a short gap for Qt's events while the view is idle
-        if ((!g_queue.empty() || g_job.active) && !(g_idleOnly && g_paceThumbs && UserBusy(now)))
+        if ((!g_queue.empty() || g_job.active) && !QueueWaits() && !(g_idleOnly && g_paceThumbs && UserBusy(now)))
         {
             const uint64_t us = NowUs(), gap = us - g_lastUserUs > 250000 ? g_idleGapUs : 33000;
-            if (!g_paceThumbs || g_hiddenSince == 0 || us - g_lastWorkUs > gap) { WorkQueue(g_paceThumbs ? g_jobSliceUs : 80000); g_lastWorkUs = NowUs(); }
+            if (!g_paceThumbs || g_hiddenSince == 0 || us - g_lastWorkUs > gap) { WorkQueue(SliceUs(now)); g_lastWorkUs = NowUs(); }
         }
         if (g_search && now >= g_nextTypedMs)      // the filter follows typing after a short pause
         {
@@ -4589,7 +5059,7 @@ void Tick()
         if (g_effect && !rt.effectPtr(0, g_effect)) g_effect = 0;
     }
     if (now < g_nextLabelMs) return;
-    g_nextLabelMs = now + 50;
+    g_nextLabelMs = now + 100;
     if (!rp::host->ui) return;
     char buf[64];
     if (g_lengthMs > 0) snprintf(buf, sizeof buf, "%.2f / %.2f s", ShownElapsed(), g_lengthMs / 1000.0);
@@ -4625,6 +5095,9 @@ void Shutdown()
     ReleaseSlots();
     ReleaseStrip();
     StopSaver();
+    StopScout();
+    StopComposer();
+    if (g_qtOk) ClearTake();
     if (g_qtOk) { StopCutter(); FreeAnims(); FreeAnim(g_placeholder); Detach(); }
     if (g_wheelHook) { UnhookWindowsHookEx(g_wheelHook); g_wheelHook = nullptr; }
 }
@@ -4810,11 +5283,22 @@ bool Command(const std::string& command, std::string& reply)
         if (arg.compare(4, 9, "lockbyte ") == 0) { if (char* lock = At<char*>(kLockSunVolume)) *lock = arg.back() == '1'; }
         if (arg.find("cull") != std::string::npos) g_noCull = arg.back() == '0';
         if (arg == "dbg stripes") g_fakeStripes = true;
-        if (arg == "dbg forgetfits") g_fits.clear();
+        if (arg == "dbg forgetfits") { g_fits.clear(); g_strayAtMs = 0; }
         if (arg.compare(4, 8, "mapdraw ") == 0) g_skipMapDraws = arg.back() == '0';
         if (arg.compare(4, 6, "mapfx ") == 0) g_skipMapFx = arg.back() == '0';
         if (arg.compare(4, 8, "outdoor ") == 0) g_skipOutdoor = arg.back() == '0';
         if (arg.compare(4, 10, "maplights ") == 0) g_lightCull = arg.back() == '0';
+        if (arg.compare(4, 8, "sunpass ") == 0) g_skipSun = arg.back() == '0';
+        if (arg.compare(4, 6, "takes ") == 0) { g_useTakes = arg.back() == '1'; g_boxDirty = true; }
+        if (arg == "dbg take")
+        {
+            reply = "fxpreview: take " + std::to_string(g_take.frames.size()) + " frames, base " + std::to_string(g_take.base) + ", length " + std::to_string(g_take.end) + " ms, replaying " + std::to_string(g_replay ? 1 : 0) + ", replays " + std::to_string(g_replays) + ", box " + std::to_string(g_fpsNow) + " fps\n";
+            return true;
+        }
+        if (arg.compare(4, 6, "ahead ") == 0) { g_ahead = arg.back() == '1'; g_aheadRow = -1; }
+        if (arg.compare(4, 11, "asynclooks ") == 0) g_asyncLooks = arg.back() == '1';
+        if (arg.compare(4, 9, "idleslice ") == 0) g_idleSliceUs = uint64_t(std::max(1, atoi(arg.c_str() + 14))) * 1000;
+        if (arg.compare(4, 8, "vispass ") == 0) g_skipVis = arg.back() == '0';
         if (arg.compare(4, 7, "nodraw ") == 0) g_dbgNoDraw = arg.back() == '1';
         if (arg.compare(4, 5, "ropt ") == 0)      // "dbg ropt <index> <0|1>": a View > Render Flags option by its index
         {
@@ -4848,7 +5332,7 @@ bool Command(const std::string& command, std::string& reply)
                 HiddenFrame(px, w, h);
             }
             else if (arg.compare(4, 6, "shown ") == 0) { px = g_shownImg; w = h = g_shownSize; }
-            else { px = g_lastSquare; w = h = g_lastSide; }
+            else { if (g_lastSquare) px = *g_lastSquare; w = h = g_lastSide; }
             if (frame && w > 0)      // where the projection puts the stage origin and the pivot in this frame
             {
                 BoxView bv = MakeBoxView(FitOf(g_name));
@@ -4979,7 +5463,7 @@ bool Command(const std::string& command, std::string& reply)
         const std::string name = CleanName(arg.substr(5));
         for (size_t r = 0; r < g_rows.size() && qt.setCurrentItem; ++r)     // as a click would: the tile selected
             if (FullName(g_all[size_t(g_rows[r])]) == name) { if (void* it = qt.item(g_grid, int(r))) qt.setCurrentItem(g_grid, it); break; }
-        reply = (name == g_name && g_effect) || Preview(name) ? Status() : "fxpreview: " + g_lastStatus + "\n";
+        reply = (name == g_name && (g_effect || g_replay)) || Preview(name) ? Status() : "fxpreview: " + g_lastStatus + "\n";
         return true;
     }
     reply = "fxpreview: status | play <dir/name> | seek <ms> | stop | pause | loop | playall | refresh | all | search <words> | place <dir/name> | thumb <dir/name> [out.jpg] | makeall | animate 0|1\n";

@@ -9,14 +9,20 @@
 #include "ape.h"
 #include "hostapi.h"
 #include "plugins.h"
+#include "festive.h"
 #include "hooks.h"
 #include "render.h"
+#include "dof.h"
+#include "canvas.h"
+#include "theme.h"
 #include "mainthread.h"
 #include "dock.h"
 #include "qt.h"
 #include "ui.h"
 #include "radiant_addrs.h"
 #include "config.h"
+#include "settings.h"
+#include "pluginmgr.h"
 #include "log.h"
 
 // MAP (grep the names, line numbers drift):
@@ -24,11 +30,12 @@
 //                               (callbacks run through plugins::Call), FilterCb + FilterThunk (event filters)
 //   ModToolsHostApi entries (one plain function per table slot, in table order):
 //     where things are ........ PluginDir, PluginsRoot, RadiantRoot
-//     log + config ............ Log, LogW, ConfigGet, ConfigGetInt, ConfigSet
+//     log + config ............ Log, LogW, ConfigGet, ConfigGetInt, ConfigSet (registered defaults from settings.cpp)
 //     threads ................. PostToMainThread (mt::PostTagged), IsMainThread, MainWindow
 //     map ..................... CurrentMapPath, PrefabDepth, IsMapModified, ReloadMap, IsReloading, BeginOwnWrite,
 //                               EndOwnWrite, OwnWriteRecent, InhibitReloadPrompts, ReloadPromptsInhibited
-//     camera .................. GetCamera, SetCamera, GameView, SetGameView, LastCamParams, CamWindow, H_XYWindow
+//     camera .................. GetCamera, SetCamera, GameView, SetGameView, LastCamParams, CamWindow, H_XYWindow,
+//                               H_SetCameraLutPreview, H_SetCameraDofPreview (dof.cpp)
 //     patch vertices .......... H_PatchGrid, H_PatchSetGrid, H_PatchSelectVerts, H_PatchWeldVerts, H_DragMode
 //     objects ................. ForEachEntity, ForEachEntityBrush, EntityGuid, BrushGuid, BrushOwner, WorldEntity,
 //                               GetSelection, WriteEntityText, FreeString, ImportMapText, DeleteBrushes,
@@ -48,7 +55,9 @@
 //                               A_GdtDbPath, A_AssetTypes, A_ApeAddress, A_FindAssets, A_AssetTypeNames,
 //                               A_AssetInfo, A_TypeProperties, A_OutputText, A_Properties, A_SetProperty,
 //                               A_OpenAsset (see ape.cpp)
-//   ModToolsUiApi (W_*) ........ plain wrappers over qt::* (W_Widget ... W_SetEchoMode, panel widgets W_Slider ... W_WidgetNumber, W_SetActionChecked), tables g_api, g_ui, g_ape
+//   ModToolsUiApi (W_*) ........ plain wrappers over qt::* (W_Widget ... W_SetEchoMode, panel widgets W_Slider ... W_WidgetNumber, W_SetActionChecked, W_PlainText), tables g_api, g_ui, g_ape
+//   canvas widgets ............. H_CreateCanvas, H_Canvas* (canvas.cpp)
+//   settings ................... H_RegisterSettings, H_ShowSettings (settings.cpp)
 //   OnChanged ................. value-change signals by widget class (ValueCb, FireValue)
 //   namespace hostapi ......... Table (fills g_api.ui, g_api.ape), ReleasePanes, ReleaseDialogs, ReleaseMenus (unload)
 
@@ -115,12 +124,16 @@ namespace
     void LogW(ModToolsPlugin* p, const wchar_t* fmt, ...) { va_list ap; va_start(ap, fmt); rtclog::VPrintfPrefixedW(p->prefix.c_str(), fmt, ap); va_end(ap); }
     size_t ConfigGet(ModToolsPlugin* p, const char* section, const char* key, const char* def, char* out, size_t cap)
     {
+        std::string reg;
+        if (settings::Default(p, section, key, reg)) def = reg.c_str();
         wchar_t buf[2048];
         GetPrivateProfileStringW(Widen(section).c_str(), Widen(key).c_str(), Widen(def ? def : "").c_str(), buf, 2048, p->iniPath.c_str());
         return CopyOut(Narrow(buf), out, cap);
     }
     int ConfigGetInt(ModToolsPlugin* p, const char* section, const char* key, int def)
     {
+        std::string reg; char* end = nullptr;
+        if (settings::Default(p, section, key, reg) && !reg.empty()) { long v = strtol(reg.c_str(), &end, 10); if (end && *end == 0) def = int(v); }
         return GetPrivateProfileIntW(Widen(section).c_str(), Widen(key).c_str(), def, p->iniPath.c_str());
     }
     void ConfigSet(ModToolsPlugin* p, const char* section, const char* key, const char* value)
@@ -410,7 +423,7 @@ namespace
 
     // ---- other plugins ----
     int PluginLoaded(ModToolsPlugin*, const char* name) { ModToolsPlugin* q = name ? plugins::Find(name) : nullptr; return q && q->state == ModToolsPlugin::Loaded ? 1 : 0; }
-    const char* Command(ModToolsPlugin*, const char* name, const char* cmd) { return name && cmd ? plugins::CommandTo(plugins::Find(name), cmd) : nullptr; }
+    const char* Command(ModToolsPlugin*, const char* name, const char* cmd) { if (name && !strcmp(name, "MTPlugins")) return festive::Preference(cmd); return name && cmd ? plugins::CommandTo(plugins::Find(name), cmd) : nullptr; }
 
     // ---- raw ----
     void* RadiantAddress(ModToolsPlugin*, uintptr_t ida) { return rt::VerifyBinary() ? reinterpret_cast<void*>(rt::Rva(ida)) : nullptr; }
@@ -472,6 +485,16 @@ namespace
     int H_CameraLutPreviewStatus(ModToolsPlugin* p)
     {
         return Ok(p) ? render::CameraLutPreviewStatus() : MODTOOLS_CAMERA_LUT_PREVIEW_OFF;
+    }
+    int H_SetCameraDofPreview(ModToolsPlugin* p, const ModToolsCameraDofPreview* request)
+    {
+        if (!p || !app::IsRadiant() || !rt::VerifyBinary() || !mt::IsMainThread()) return 0;
+        if (!Ok(p)) { dof::Forget(p); return 0; }
+        return dof::SetRequest(p, request);
+    }
+    int H_CameraDofPreviewStatus(ModToolsPlugin* p)
+    {
+        return Ok(p) && mt::IsMainThread() ? dof::Status(p) : MODTOOLS_CAMERA_DOF_OFF;
     }
     int  H_MoveBrush(ModToolsPlugin* p, ModToolsBrush b, const float delta[3])
     {
@@ -734,6 +757,17 @@ namespace
     ModToolsWidget W_ScrollArea(ModToolsWidget content, ModToolsWidget parent) { return qt::ScrollArea(content, parent); }
     void W_ClickButton(ModToolsWidget b) { if (b && qt::Bound() && qt::IsA(b, "QAbstractButton")) qt::Click(b); }
     void W_SetActionChecked(ModToolsWidget a, int checkable, int on) { if (a && qt::Bound()) qt::SetActionChecked(a, checkable != 0, on != 0); }
+    size_t W_PlainText(ModToolsWidget w, char* out, size_t cap)
+    {
+        std::string t;
+        if (w && qt::Bound())
+        {
+            if (qt::IsA(w, "QPlainTextEdit")) t = qt::PlainText(w);
+            else if (qt::IsA(w, "QTextEdit")) t = qt::TextEditText(w);
+            else if (qt::IsA(w, "QLineEdit")) t = qt::EditText(w);
+        }
+        return CopyOut(t, out, cap);
+    }
     ModToolsWidget W_Splitter(int horizontal, ModToolsWidget parent) { return qt::Splitter(horizontal != 0, parent); }
     void W_SplitterAdd(ModToolsWidget sp, ModToolsWidget w, int stretch) { qt::SplitterAdd(sp, w, stretch); }
     ModToolsWidget W_TreeWidget(int columns, ModToolsWidget parent) { return qt::TreeWidget(columns, parent); }
@@ -775,8 +809,9 @@ namespace
     }
     ModToolsWidget W_FindChild(ModToolsWidget parent, const char* cls, int index)
     {
-        if (!parent || !cls || index < 0 || !qt::Bound()) return nullptr;
-        return FindChildDepthFirst(parent, cls, index);
+        if (!cls || index < 0 || !qt::Bound()) return nullptr;
+        if (!parent) parent = dock::MainWindowWidget();
+        return parent ? FindChildDepthFirst(parent, cls, index) : nullptr;
     }
     double W_WidgetNumber(ModToolsWidget w, int* ok)
     {
@@ -792,6 +827,26 @@ namespace
         else have = false;
         if (ok) *ok = have ? 1 : 0;
         return have ? v : 0;
+    }
+
+    // ---- canvas widgets (canvas.cpp) ----
+    ModToolsWidget H_CreateCanvas(ModToolsPlugin* p, ModToolsWidget parent, ModToolsCanvasEventFn fn, void* user) { return Ok(p) ? canvas::Create(p, parent, fn, user) : nullptr; }
+    int H_CanvasGetMetrics(ModToolsPlugin* p, ModToolsWidget w, ModToolsCanvasMetrics* out) { return canvas::Metrics(p, w, out) ? 1 : 0; }
+    int H_CanvasSetPixels(ModToolsPlugin* p, ModToolsWidget w, const void* px, int width, int height, int stride, int format) { return canvas::SetPixels(p, w, px, width, height, stride, format) ? 1 : 0; }
+    int H_CanvasUpdate(ModToolsPlugin* p, ModToolsWidget w) { return canvas::Update(p, w) ? 1 : 0; }
+    int H_CanvasCancelDrag(ModToolsPlugin* p, ModToolsWidget w) { return canvas::CancelDrag(p, w) ? 1 : 0; }
+    int H_CanvasSetCursor(ModToolsPlugin* p, ModToolsWidget w, int shape) { return canvas::SetCursor(p, w, shape) ? 1 : 0; }
+    int H_RegisterSettings(ModToolsPlugin* p, const ModToolsSetting* list, size_t count) { return Ok(p) && mt::IsMainThread() ? settings::Register(p, list, count) : 0; }
+    int H_ShowSettings(ModToolsPlugin* p)
+    {
+        if (!Ok(p) || !mt::IsMainThread() || !settings::Has(p)) return 0;
+        pluginmgr::ShowPlugin(p->name);
+        return 1;
+    }
+    int H_ThemeColors(ModToolsPlugin*, ModToolsThemeColors* out)
+    {
+        if (!out || out->size < sizeof *out || !mt::IsMainThread()) return 0;
+        return theme::Colors(*out) ? 1 : 0;
     }
 
     ModToolsUiApi g_ui = {
@@ -811,11 +866,11 @@ namespace
         W_TreeWidget, W_TreeClear, W_TreeAdd, W_TreeRemove, W_TreeChildCount, W_TreeChild, W_TreeParent, W_TreeCurrent, W_TreeSetCurrent,
         W_TreeItemText, W_TreeSetItemText, W_TreeSetItemId, W_TreeItemId, W_TreeSetItemCheckable, W_TreeSetItemChecked, W_TreeItemChecked,
         W_TreeSetExpanded, W_TreeSetDragDrop, W_FindEditorWidget, W_FindChild, W_WidgetNumber, W_ScrollArea, W_ClickButton,
-        W_SetActionChecked,
+        W_SetActionChecked, W_PlainText,
     };
 
     ModToolsHostApi g_api = {
-        sizeof(ModToolsHostApi), MODTOOLS_PLUGIN_API_VERSION, (1u << 16) | (2u << 8) | 0u,   // 1.2.0
+        sizeof(ModToolsHostApi), MODTOOLS_PLUGIN_API_VERSION, (1u << 16) | (3u << 8) | 0u,   // 1.3.0
         PluginDir, PluginsRoot, RadiantRoot,
         Log, LogW,
         ConfigGet, ConfigGetInt, ConfigSet,
@@ -858,6 +913,11 @@ namespace
         H_CommitBrushGeometry,
         H_SetCameraLutPreview,
         H_CameraLutPreviewStatus,
+        H_SetCameraDofPreview,
+        H_CameraDofPreviewStatus,
+        H_CreateCanvas, H_CanvasGetMetrics, H_CanvasSetPixels, H_CanvasUpdate, H_CanvasCancelDrag, H_CanvasSetCursor,
+        H_ThemeColors,
+        H_RegisterSettings, H_ShowSettings,
     };
 }
 

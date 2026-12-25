@@ -1364,6 +1364,13 @@ void PauseSounds(bool paused)
     SyncSounds();
 }
 
+void RestartSounds()
+{
+    if (g_soundsPaused) return;
+    PauseSounds(true);
+    PauseSounds(false);
+}
+
 void SetAnchor(int anchor, const Xform& x) { g_anchors[AnchorIdx(anchor)] = x; }
 
 void SetCamera(const float origin[3], const float forward[3], const float right[3], const float up[3], float tanY, float tanX, void* hwnd)

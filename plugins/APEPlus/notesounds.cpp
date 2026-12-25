@@ -3,6 +3,7 @@
 #include "modtools_plugin.hpp"
 #include "notesounds.h"
 #include "notefx.h"
+#include "fxplayer.h"
 #include <windows.h>
 #include <xaudio2.h>
 #include <mfapi.h>
@@ -112,7 +113,10 @@ namespace
     }
 
     // ---- alias index: share\raw\sound\aliases\**.csv with share\raw\sound\templates ----
-    struct Alias { std::string fileSpec, secondary; float volMin = 92, volMax = 92, pitchMin = 0, pitchMax = 0; int startDelay = 0; bool looping = false; };
+    struct Alias { std::string fileSpec, secondary; float volMin = 92, volMax = 92, pitchMin = 0, pitchMax = 0; int startDelay = 0; bool looping = false; bool shipped = false; };
+
+    // the stock sounds APE+ ships for its player anims: plugins\APEPlus\sounds\aliases, files under sounds\assets
+    fs::path ShippedSounds() { return fs::path(rp::PluginDir()) / L"sounds"; }
 
     std::vector<std::string> CsvLine(const std::string& s)
     {
@@ -175,7 +179,7 @@ namespace
     {
         auto idx = std::make_shared<Index>();
         const fs::path sound = fs::path(Widen(g_root)) / L"share" / L"raw" / L"sound";
-        idx->stamp = TreeStamp(sound / L"aliases") ^ (TreeStamp(sound / L"templates") * 31);
+        idx->stamp = TreeStamp(sound / L"aliases") ^ (TreeStamp(sound / L"templates") * 31) ^ (TreeStamp(ShippedSounds() / L"aliases") * 131);
         std::unordered_map<std::string, Row> templates;
         std::error_code ec;
         for (fs::directory_iterator it(sound / L"templates", ec), end; it != end; it.increment(ec))
@@ -187,13 +191,18 @@ namespace
                 templates[Lower(Trim(c[0]))] = std::move(r);
             });
         }
-        for (fs::recursive_directory_iterator it(sound / L"aliases", fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec))
+        // the user's aliases first, the shipped ones only for names the user has none of
+        std::unordered_set<std::string> own;
+        auto load = [&](const fs::path& dir, bool shipped)
+        {
+        for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec))
         {
             if (ec) { ec.clear(); continue; }
             if (!it->is_regular_file(ec) || Lower(it->path().extension().string()) != ".csv") continue;
             ++idx->files;
             EachCsvRow(it->path(), [&](const std::vector<std::string>& h, const std::vector<std::string>& c)
             {
+                if (shipped && own.count(Lower(Trim(c[0])))) return;
                 const Row* tpl = nullptr;
                 auto cell = [&](const char* key) -> std::string
                 {
@@ -210,9 +219,14 @@ namespace
                 a.pitchMin = ToF(cell("pitchmin"), 0); a.pitchMax = ToF(cell("pitchmax"), a.pitchMin);
                 a.startDelay = int(ToF(cell("startdelay"), 0));
                 a.looping = Lower(Trim(cell("looping"))) == "looping";
+                a.shipped = shipped;
                 idx->aliases[Lower(Trim(c[0]))].push_back(std::move(a));
             });
         }
+        };
+        load(sound / L"aliases", false);
+        for (const auto& [name, list] : idx->aliases) own.insert(name);
+        load(ShippedSounds() / L"aliases", true);
         return idx;
     }
 
@@ -326,7 +340,7 @@ namespace
             if (cur)
             {
                 const fs::path sound = fs::path(Widen(g_root)) / L"share" / L"raw" / L"sound";
-                if ((TreeStamp(sound / L"aliases") ^ (TreeStamp(sound / L"templates") * 31)) == cur->stamp)
+                if ((TreeStamp(sound / L"aliases") ^ (TreeStamp(sound / L"templates") * 31) ^ (TreeStamp(ShippedSounds() / L"aliases") * 131)) == cur->stamp)
                 {
                     std::lock_guard<std::mutex> l(g_mutex); g_indexing = false; return;
                 }
@@ -455,11 +469,12 @@ namespace
 
     float Uniform(float a, float b) { if (b < a) std::swap(a, b); return a == b ? a : std::uniform_real_distribution<float>(a, b)(g_rng); }
 
-    // <root>\sound_assets\<FileSpec>, a folder gives one of its files
+    // <root>\sound_assets\<FileSpec> (shipped aliases: plugins\APEPlus\sounds\assets), a folder gives one of its files
+    fs::path SpecPath(const Alias& a) { return (a.shipped ? ShippedSounds() / L"assets" : fs::path(Widen(g_root)) / L"sound_assets") / Widen(a.fileSpec); }
     std::string FileOf(const Alias& a)
     {
         if (a.fileSpec.empty()) return {};
-        fs::path p = fs::path(Widen(g_root)) / L"sound_assets" / Widen(a.fileSpec);
+        fs::path p = SpecPath(a);
         std::error_code ec;
         if (fs::is_directory(p, ec))
         {
@@ -509,7 +524,7 @@ namespace
     // queues an alias: one of its rows at random, its Secondary too
     void Play(const std::string& alias, bool loop, int depth = 0, bool keep = false)
     {
-        if (alias.empty() || depth > 3) return;
+        if (!g_on || alias.empty() || depth > 3) return;
         std::string key = Lower(alias);
         if (loop) for (const Voice& v : g_voices) if (v.loop && v.alias == key) return;
         std::shared_ptr<Index> idx;
@@ -662,7 +677,7 @@ namespace
             for (const Alias& a : it->second)
             {
                 if (a.fileSpec.empty()) continue;
-                fs::path p = fs::path(Widen(g_root)) / L"sound_assets" / Widen(a.fileSpec);
+                fs::path p = SpecPath(a);
                 std::error_code ec;
                 if (!fs::is_directory(p, ec)) { std::string f = FileOf(a); if (!f.empty()) Post(Job{1, f}); }
             }
@@ -692,12 +707,11 @@ namespace
             note.alias = SoundAlias(note.action);
             if (!note.alias.empty()) { if (!g_exported) continue; note.exported = true; }
             else if (g_gdt && IsSoundAction(note.action)) note.alias = Trim(g_raw[i].p1);
-            else if (ba::notefx::Enabled() && ba::notefx::IsFxAction(note.action)) { note.alias = Trim(g_raw[i].p1); note.tag = Trim(g_raw[i].p2); note.fx = true; }
+            else if (ba::notefx::IsFxAction(note.action)) { note.alias = Trim(g_raw[i].p1); note.tag = Trim(g_raw[i].p2); note.fx = true; }
             if (!note.alias.empty()) g_notes.push_back(std::move(note));
         }
         rp::Log("notesounds: %s: %d notes, %zu with sound or fx", g_asset.c_str(), n, g_notes.size());
-        Post(Job{0});
-        Preload();
+        if (g_on) { Post(Job{0}); Preload(); }
     }
 
     void FireRange(double from, double to, bool inclusiveFrom)
@@ -734,7 +748,6 @@ void Tick()
         if (rebuilt) g_told.clear();
     }
     Pump();
-    if (!g_on) return;
     Live live;
     if (!ReadLive(live)) return;
     void* anim = live.hasAnim ? live.anim : nullptr;
@@ -775,6 +788,19 @@ void Tick()
     g_prev = pos;
 }
 
+bool On() { return g_on; }
+
+// the notes are followed while muted too: the fx notes run on them
+void SetOn(bool on)
+{
+    if (on == g_on) return;
+    g_on = on;
+    rp::ConfigSet("notesounds", "enabled", on ? "1" : "0");
+    if (!on) { StopAll(); return; }
+    if (g_anim) { Post(Job{0}); Preload(); }
+    ba::fxplayer::RestartSounds();
+}
+
 void PlayAlias(const std::string& alias, bool keep) { if (g_opts) Play(alias, false, 0, keep); }
 void PlayAliasLoop(const std::string& alias) { if (g_opts) Play(alias, true); }
 void StopAliasVoices(const std::string& alias) { StopAlias(alias); }
@@ -809,14 +835,13 @@ bool Command(const std::string& c, std::string& reply)
     char buf[512];
     if (arg == "on" || arg == "off")
     {
-        g_on = arg == "on"; rp::ConfigSet("notesounds", "enabled", g_on ? "1" : "0");
-        if (!g_on) StopAll();
-        g_anim = nullptr;
+        SetOn(arg == "on");
         reply = std::string("notesounds ") + (g_on ? "on" : "off");
         return true;
     }
     if (arg == "stop") { StopAll(); reply = "stopped"; return true; }
     if (arg == "reindex") { { std::lock_guard<std::mutex> l(g_mutex); g_index.reset(); } Post(Job{0}); reply = "rebuilding the alias index"; return true; }
+    if (arg.rfind("play ", 0) == 0 && !g_on) { reply = "sounds are off"; return true; }
     if (arg.rfind("play ", 0) == 0) { Play(Trim(arg.substr(5)), false); reply = "queued " + Trim(arg.substr(5)); return true; }
     if (arg == "dump")
     {

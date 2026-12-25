@@ -7,6 +7,9 @@ namespace ba::notefx
 // Reads [notefx] from APEPlus.ini and sets the fx player up. APE main thread, OnLoad, after weaponpreview::Install.
 void Install();
 bool Enabled();
+// The preview's fx switch ([notefx] enabled): note fx, muzzle flash and shell eject. SetOn saves it. APE main thread.
+bool On();
+void SetOn(bool on);
 // A fx note the sound scanner passed: the action, its fx path (relative to share\raw\fx) and the bone. APE main thread.
 void Fire(const std::string& action, const std::string& fx, const std::string& tag);
 // True for the note actions this module plays or stops.

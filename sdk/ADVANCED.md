@@ -178,6 +178,36 @@ For plugins that apply other people's edits or preview geometry, the host has a 
 - `CameraLutPreviewStatus`: WAITING until a matching texture is bound, MATCHED once found, ACTIVE while the camera draws with it, NO_MATCH after 60 camera frames without a candidate or 600 camera frames without a match, UNSUPPORTED for a texture format it cannot write. `enabled = 0` puts the original back.
 - The search looks at each texture the camera binds once, reads back only uncompressed ones of the preview's size, one per frame without waiting on the GPU, and stops after 600 camera frames. Pass `referenceRgb` again to search again (after building the LUT material, for example), or turn the preview off and on; updates with `previewRgb` alone while it is on never restart it.
 
+### Camera depth of field preview
+
+- `SetCameraDofPreview` (host API 1.3.0) blurs the 3D view like a BO3 XCam: `focalLength` is `flen` in mm, `focusDistance` is `fdist` in map units, `fStop` is `fstop`. The host copies the struct and draws the effect itself, your plugin needs no Direct3D.
+- Call it when a value changes, then `RequestRedraw(MODTOOLS_VIEW_3D)`. NULL or `enabled = 0` clears your request. Unloading or a crash clears it too.
+- The effect covers the finished scene only. Helper lines, grid, selection, HUD and `OnDraw` stay sharp, the 2D views are never touched.
+- The circle of confusion is the game's equation with the game's limits (nothing under 0.5 pixels, at most 23.875 pixels, at 1080 lines). The shape of the blur is an approximation.
+- It does not change the view's field of view. The blur is right inside the part of the view the lens would frame. In a wide view that is weak: `MODTOOLS_CAMERA_DOF_FULL_FRAME` shows it as strong as in a full-screen shot.
+- The game clamps the three values to the limits of the active camera lens. The preview does not.
+- One request is drawn at a time: the first plugin that asked. The others get BUSY and follow when it is cleared.
+- `CameraDofPreviewStatus`: WAITING until a camera frame used it, ACTIVE, UNSUPPORTED or FAILED (the view stays as it is, tried again only after a resize or a new request).
+- Sample: `example\CameraDofExample`.
+
+### Canvas: your own 2D widget
+
+- `CreateCanvas` (host API 1.3.0, check `rp::HasCanvas()`) gives a widget you draw yourself: graphs, curves, timelines, previews. It goes into a `VBox`/`HBox` like any widget and works in panes, floating panes and dialogs, in Radiant and APE.
+- Drawing: call `CanvasUpdate` when something changed. One PAINT event follows however often you called, and in it you hand over the raster with `CanvasSetPixels` (BGRA or RGBA, top row first, copied). SHOW, RESIZE and a theme change send a PAINT by themselves. A hidden or idle canvas costs nothing.
+- Coordinates are logical pixels from the top left. The raster is `width * devicePixelRatio` by `height * devicePixelRatio`. `CanvasGetMetrics` also gives `dpi` (96 = 100 %) for text and handle sizes.
+- Dragging: return 1 for PRESS and the drag is yours. Moves keep coming outside the widget, and it ends in exactly one final RELEASE (`buttons` 0) or one CANCEL. CANCEL comes on Escape, lost focus or window, hide, disable, unload and `CanvasCancelDrag`: put the old value back. Return 0 and the rest of that press is not reported.
+- Wheel: 120 per notch, `wheelY` above 0 is away from the user. Alt + wheel arrives in `wheelX`.
+- Keys come only while the canvas has focus (a click gives it). Return 1 for KEY_DOWN and the editor does not see the key, so your Delete never deletes the map selection. Return 0 and the editor's shortcut works as usual.
+- The widget belongs to its parent. After an unload no callback comes, and a crash in a callback disables your plugin only.
+- Limits: 8192 pixels a side, 7680 x 4320 in all. `CanvasSetPixels` takes about 0.1 ms for 800 x 400 and 6 ms for 3840 x 2160 (BGRA, RGBA is slower).
+- Sample: `example\CanvasExample`.
+
+### Theme colors
+
+- `ThemeColors` (check `rp::Has`) fills the colors of the look in effect as 0xRRGGBB: window, inputs, border, text, accent, selection. It follows every theme of the Preferences and the editors' own looks.
+- Ask in PAINT instead of keeping a copy. GDI wants the bytes the other way round: `RGB(c >> 16 & 255, c >> 8 & 255, c & 255)`.
+- Some themes keep `border` close to `base`. For thin lines mix `base` and `text`.
+
 ### Running on an older host
 
 A host function added after 1.0.0 is missing on a 1.0.0 host (`rp::Has` is false). When the plugin must still work there, keep a fallback built from 1.0.0 functions and `RadiantAddress`:

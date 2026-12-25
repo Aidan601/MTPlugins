@@ -90,6 +90,7 @@ namespace
     bool g_ready = false;
     bool g_on = true;                 // [xanimpreview] enabled
     bool g_attachAnim = true;         // [xanimpreview] attach_anim
+    bool g_attachStill = false;       // SetAttachStill: attached models take no anim
 
     // ---- useBones per anim object (converter, any thread) ----
     struct AnimInfo { bool fullOffsets; std::string name; };
@@ -170,6 +171,19 @@ namespace
         return r;
     }
 
+    struct Track { const float* q = nullptr; const float* v = nullptr; const float* w = nullptr; size_t nq = 0, nv = 0, nw = 0; };
+    Track TrackOf(const uint8_t* part)
+    {
+        Track t;
+        t.q = *reinterpret_cast<float* const*>(part + 32);
+        t.v = *reinterpret_cast<float* const*>(part + 56);
+        t.w = *reinterpret_cast<float* const*>(part + 80);
+        t.nq = t.q ? size_t(*reinterpret_cast<float* const*>(part + 40) - t.q) / 4 : 0;
+        t.nv = t.v ? size_t(*reinterpret_cast<float* const*>(part + 64) - t.v) / 3 : 0;
+        t.nw = t.w ? size_t(*reinterpret_cast<float* const*>(part + 88) - t.w) / 4 : 0;
+        return t;
+    }
+
     // ---- layers: a torso anim (pt_) over a base anim (pb_) for the bones it does not move ----
     struct Layer
     {
@@ -180,6 +194,7 @@ namespace
         std::vector<std::vector<float>> bufs;
         std::vector<int> map; int* mapVec[3] = {};
         void* headerPtr = nullptr;
+        int roots = 0;                       // torso roots placed by the base pose
     };
     std::unordered_map<std::string, Layer> g_layers;   // top anim name -> layer, main thread
     unsigned g_layerCalls = 0;
@@ -202,6 +217,53 @@ namespace
         memcpy(at, &b, 8); memcpy(at + 8, &e, 8); memcpy(at + 16, &e, 8);
     }
 
+    void Mul(const float* x, const float* y, float* r);
+    void Transpose(const float* x, float* r);
+    void QuatAxis(const float* q, float* m);
+    void AxisQuat(const float* m, float* q);
+
+    // A top part whose parent has no top part was converted with that parent at its bind pose. Each frame its rotation
+    // is redone against the parent as the combined anim poses it, so it keeps the model-space turn the torso anim gives it.
+    void RebaseRoots(Layer& L, uint8_t* const* bv, const std::vector<size_t>& roots, int frames)
+    {
+        const size_t nb = size_t(bv[1] - bv[0]) / kBoneSize;
+        std::vector<int> parent(nb), order;
+        std::vector<char> isRoot(nb, 0), done(nb, 0);
+        for (size_t r : roots) isRoot[r] = 1;
+        for (size_t i = 0; i < nb; ++i) parent[i] = *reinterpret_cast<const int*>(bv[0] + i * kBoneSize + kBoneParent);
+        for (size_t pass = 0; pass < 64 && order.size() < nb; ++pass)
+            for (size_t i = 0; i < nb; ++i)
+                if (!done[i] && (parent[i] < 0 || size_t(parent[i]) >= nb || done[size_t(parent[i])])) { done[i] = 1; order.push_back(int(i)); }
+        std::vector<float> bindMS(nb * 9), ms(nb * 9);
+        const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        auto parentOf = [&](std::vector<float>& m, int i) -> const float* { return parent[i] >= 0 && size_t(parent[i]) < nb ? &m[size_t(parent[i]) * 9] : id; };
+        for (int i : order)
+        {
+            float bl[9]; QuatAxis(reinterpret_cast<const float*>(bv[0] + size_t(i) * kBoneSize + 36), bl);
+            Mul(bl, parentOf(bindMS, i), &bindMS[size_t(i) * 9]);
+        }
+        for (int f = 0; f < frames; ++f)
+            for (int i : order)
+            {
+                float loc[9];
+                const int pi = L.map[size_t(i)];
+                const Track t = pi >= 0 ? TrackOf(L.parts.data() + size_t(pi) * kPartSize) : Track{};
+                if (isRoot[size_t(i)] && t.nq)
+                {
+                    float* q = const_cast<float*>(t.q) + std::min(size_t(f), t.nq - 1) * 4;
+                    float top[9], a[9], inv[9];
+                    QuatAxis(q, top);
+                    Mul(top, parentOf(bindMS, i), a);
+                    Transpose(parentOf(ms, i), inv);
+                    Mul(a, inv, loc);
+                    AxisQuat(loc, q);
+                }
+                else if (t.nq) QuatAxis(t.q + std::min(size_t(f), t.nq - 1) * 4, loc);
+                else QuatAxis(reinterpret_cast<const float*>(bv[0] + size_t(i) * kBoneSize + 36), loc);
+                Mul(loc, parentOf(ms, i), &ms[size_t(i) * 9]);
+            }
+    }
+
     bool BuildLayer(Layer& L, void* top, const int* topMap, uint8_t* const* bv)
     {
         const uint8_t* ta = static_cast<const uint8_t*>(top);
@@ -219,9 +281,10 @@ namespace
         L.map.assign(nb, -1);
         L.bufs.clear();
         L.bufs.reserve(nb * 3);
-        for (size_t i = 0; i < nb; ++i)
+        L.roots = 0;
+        // the base part of a bone, resampled to the top anim's frames at the base's own speed
+        auto basePart = [&](size_t i, std::vector<float>& Q, std::vector<float>& V, std::vector<float>& W) -> const uint8_t*
         {
-            if (topMap[i] >= 0) { L.map[i] = topMap[i]; continue; }
             size_t bn; const char* bname = NameAt(bv[0] + i * kBoneSize, bn);
             for (size_t k = 0; k < nbp; ++k)
             {
@@ -233,26 +296,59 @@ namespace
                 const float* w = *reinterpret_cast<float* const*>(part + 80);
                 const size_t nq = size_t(*reinterpret_cast<float* const*>(part + 40) - q) / 4, nv = size_t(*reinterpret_cast<float* const*>(part + 64) - v) / 3;
                 const size_t nw = w ? size_t(*reinterpret_cast<float* const*>(part + 88) - w) / 4 : 0;
-                if (!nq || !nv) break;
-                std::vector<float> Q(size_t(topFrames) * 4), V(size_t(topFrames) * 3), W(size_t(topFrames) * 4, 0.0f);
+                if (!nq || !nv) return nullptr;
+                Q.assign(size_t(topFrames) * 4, 0.0f); V.assign(size_t(topFrames) * 3, 0.0f); W.assign(size_t(topFrames) * 4, 0.0f);
                 for (int f = 0; f < topFrames; ++f)
                 {
-                    // the base keeps its own speed under the top anim
                     const double sec = topFps > 0 ? f / double(topFps) : 0.0;
                     const size_t bf = size_t(llround(sec * (baseFps > 0 ? baseFps : 30.0))) % size_t(baseFrames);
                     memcpy(&Q[size_t(f) * 4], q + std::min(bf, nq - 1) * 4, 16);
                     memcpy(&V[size_t(f) * 3], v + std::min(bf, nv - 1) * 3, 12);
                     if (nw) memcpy(&W[size_t(f) * 4], w + std::min(bf, nw - 1) * 4, 16);
                 }
-                std::vector<uint8_t> np(part, part + kPartSize);
-                L.bufs.push_back(std::move(Q)); PutVec(np.data() + 32, L.bufs.back().data(), L.bufs.back().size());
-                L.bufs.push_back(std::move(V)); PutVec(np.data() + 56, L.bufs.back().data(), L.bufs.back().size());
-                L.bufs.push_back(std::move(W)); PutVec(np.data() + 80, L.bufs.back().data(), L.bufs.back().size());
-                L.map[i] = int(L.parts.size() / kPartSize);
-                L.parts.insert(L.parts.end(), np.begin(), np.end());
-                break;
+                return part;
             }
+            return nullptr;
+        };
+        auto add = [&](size_t i, const uint8_t* part, std::vector<float>& Q, std::vector<float>& V, std::vector<float>& W)
+        {
+            std::vector<uint8_t> np(part, part + kPartSize);
+            L.bufs.push_back(std::move(Q)); PutVec(np.data() + 32, L.bufs.back().data(), L.bufs.back().size());
+            L.bufs.push_back(std::move(V)); PutVec(np.data() + 56, L.bufs.back().data(), L.bufs.back().size());
+            L.bufs.push_back(std::move(W)); PutVec(np.data() + 80, L.bufs.back().data(), L.bufs.back().size());
+            L.map[i] = int(L.parts.size() / kPartSize);
+            L.parts.insert(L.parts.end(), np.begin(), np.end());
+        };
+        std::vector<size_t> roots;
+        for (size_t i = 0; i < nb; ++i)
+        {
+            std::vector<float> Q, V, W;
+            if (topMap[i] < 0)
+            {
+                if (const uint8_t* part = basePart(i, Q, V, W)) add(i, part, Q, V, W);
+                continue;
+            }
+            L.map[i] = topMap[i];
+            // a torso root sits where the base pose puts it: the game lays torso anims on torso_stabilizer at the pelvis
+            const int parent = *reinterpret_cast<const int*>(bv[0] + i * kBoneSize + kBoneParent);
+            if (parent >= 0 && size_t(parent) < nb && topMap[parent] >= 0) continue;
+            if (!basePart(i, Q, V, W)) continue;
+            const uint8_t* top = tp[0] + size_t(topMap[i]) * kPartSize;
+            const float* tq = *reinterpret_cast<float* const*>(top + 32);
+            const float* tw = *reinterpret_cast<float* const*>(top + 80);
+            const size_t ntq = size_t(*reinterpret_cast<float* const*>(top + 40) - tq) / 4;
+            const size_t ntw = tw ? size_t(*reinterpret_cast<float* const*>(top + 88) - tw) / 4 : 0;
+            if (!ntq) continue;
+            for (int f = 0; f < topFrames; ++f)
+            {
+                memcpy(&Q[size_t(f) * 4], tq + std::min(size_t(f), ntq - 1) * 4, 16);
+                if (ntw) memcpy(&W[size_t(f) * 4], tw + std::min(size_t(f), ntw - 1) * 4, 16);
+            }
+            add(i, top, Q, V, W);
+            roots.push_back(i);
+            ++L.roots;
         }
+        RebaseRoots(L, bv, roots, topFrames);
         uint8_t* pb = L.parts.data(); uint8_t* pe = pb + L.parts.size();
         memcpy(L.header.data() + kAnimParts, &pb, 8); memcpy(L.header.data() + kAnimParts + 8, &pe, 8); memcpy(L.header.data() + kAnimParts + 16, &pe, 8);
         L.mapVec[0] = L.map.data(); L.mapVec[1] = L.map.data() + L.map.size(); L.mapVec[2] = L.mapVec[1];
@@ -286,21 +382,10 @@ namespace
         Overlaid built;                      // rebuilt on every pose call, an anim address can be freed and reused
         unsigned calls = 0, hits = 0;
         std::string note;                    // how the playing anim's bones under the ADS anims counted (status)
+        bool lerp = false;                   // the playing anim keeps 1 - the node weights on every bone (a pose crossfade)
     };
     AdsState g_ads;
 
-    struct Track { const float* q = nullptr; const float* v = nullptr; const float* w = nullptr; size_t nq = 0, nv = 0, nw = 0; };
-    Track TrackOf(const uint8_t* part)
-    {
-        Track t;
-        t.q = *reinterpret_cast<float* const*>(part + 32);
-        t.v = *reinterpret_cast<float* const*>(part + 56);
-        t.w = *reinterpret_cast<float* const*>(part + 80);
-        t.nq = t.q ? size_t(*reinterpret_cast<float* const*>(part + 40) - t.q) / 4 : 0;
-        t.nv = t.v ? size_t(*reinterpret_cast<float* const*>(part + 64) - t.v) / 3 : 0;
-        t.nw = t.w ? size_t(*reinterpret_cast<float* const*>(part + 88) - t.w) / 4 : 0;
-        return t;
-    }
 
     // the track at time 0 to 1 (first key to last), linear between keys
     void Sample(const Track& t, float time, float* q, float* v)
@@ -399,7 +484,7 @@ namespace
                 rooted = topMap[p] >= 0;
                 p = *reinterpret_cast<const int*>(bv[0] + size_t(p) * kBoneSize + kBoneParent);
             }
-            const bool joins = T.nq && T.nv && rooted;
+            const bool joins = T.nq && T.nv && (rooted || g_ads.lerp);
             if (note) *note += std::string(bname, bn) + (joins ? " in the playing anim (1:1 with ADS)" : tpart ? " a root of the playing anim, dropped by the converter (ADS alone)" : " not in the playing anim (ADS alone)")
                              + (fromExport ? ", ADS from the export; " : "; ");
             const size_t keys = std::max({frames + 1, T.nq, T.nv});
@@ -416,7 +501,7 @@ namespace
                     for (int c = 0; c < 3; ++c) v[c] += av[c] * w;
                     wsum += w;
                 };
-                if (joins) add(T.q + std::min(f, T.nq - 1) * 4, T.v + std::min(f, T.nv - 1) * 3, 1.0f);
+                if (joins) add(T.q + std::min(f, T.nq - 1) * 4, T.v + std::min(f, T.nv - 1) * 3, g_ads.lerp ? std::max(0.0f, 1.0f - nw[0] - nw[1]) : 1.0f);
                 for (int k = 0; k < 2; ++k) if (nw[k] > 0) add(nq[k], nv[k], nw[k]);
                 float len = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
                 len = len > 0 ? 1.0f / std::sqrt(len) : 1.0f;
@@ -537,6 +622,16 @@ namespace
         m[0] = 1 - (yy + zz); m[1] = xy + wz;       m[2] = xz - wy;
         m[3] = xy - wz;       m[4] = 1 - (xx + zz); m[5] = yz + wx;
         m[6] = xz + wy;       m[7] = yz - wx;       m[8] = 1 - (xx + yy);
+    }
+
+    // axis rows back to a quaternion (x, y, z, w), the inverse of QuatAxis
+    void AxisQuat(const float* m, float* q)
+    {
+        const float tr = m[0] + m[4] + m[8];
+        if (tr > 0) { const float s = std::sqrt(tr + 1.0f) * 2; q[3] = 0.25f * s; q[0] = (m[5] - m[7]) / s; q[1] = (m[6] - m[2]) / s; q[2] = (m[1] - m[3]) / s; }
+        else if (m[0] > m[4] && m[0] > m[8]) { const float s = std::sqrt(1.0f + m[0] - m[4] - m[8]) * 2; q[3] = (m[5] - m[7]) / s; q[0] = 0.25f * s; q[1] = (m[3] + m[1]) / s; q[2] = (m[6] + m[2]) / s; }
+        else if (m[4] > m[8]) { const float s = std::sqrt(1.0f + m[4] - m[0] - m[8]) * 2; q[3] = (m[6] - m[2]) / s; q[0] = (m[3] + m[1]) / s; q[1] = 0.25f * s; q[2] = (m[7] + m[5]) / s; }
+        else { const float s = std::sqrt(1.0f + m[8] - m[0] - m[4]) * 2; q[3] = (m[1] - m[3]) / s; q[0] = (m[6] + m[2]) / s; q[1] = (m[7] + m[5]) / s; q[2] = 0.25f * s; }
     }
 
     bool StrAt(const uint8_t* s, const char*& p, size_t& n)
@@ -844,7 +939,7 @@ namespace
         if (!a.note.empty()) Tell(a, a.note);
 
         void* anim = *reinterpret_cast<void**>(Inst(a.parent) + kInstAnim);
-        if (!g_attachAnim || !anim) return;
+        if (!g_attachAnim || g_attachStill || !anim) return;
         // the attached model's root follows the anim's bone of that name (a gun's tag_weapon in a viewmodel anim)
         // the anim's part of the child tag's name moves the attached model (the requested tag when the root stood in for it)
         if (a.animPart.empty() || PartIndex(anim, a.animPart) < 0) a.animPart = ctag;
@@ -1222,12 +1317,19 @@ bool SetAds(const std::string& up, float upWeight, float upTime, const AdsTracks
     }
     return any;
 }
+void SetAdsLerp(bool on) { g_ads.lerp = on; }
+
 void ClearAds()
 {
     for (AdsNode& N : g_ads.node) { if (N.ctrl) Release(N.ctrl); N = AdsNode{}; }
     g_ads.built = Overlaid{};
     g_ads.note.clear();
 }
+void SetAttachStill(bool still)
+{
+    g_attachStill = still;
+}
+
 void ClearLayers()
 {
     for (auto& [k, L] : g_layers) Release(L.baseCtrl);
@@ -1380,7 +1482,8 @@ bool Command(const std::string& command, std::string& reply)
         }
     reply += "entries in use " + std::to_string(inUse) + ", enabled " + std::to_string(enabled) + ", with a model " + std::to_string(withObj) + "\n";
     for (const auto& [k, L] : g_layers)
-        reply += "layer " + k + " over " + L.base + ": " + std::to_string(L.parts.size() / kPartSize) + " parts, " + std::to_string(std::count_if(L.map.begin(), L.map.end(), [](int v) { return v >= 0; })) + " bones moved\n";
+        reply += "layer " + k + " over " + L.base + ": " + std::to_string(L.parts.size() / kPartSize) + " parts, " + std::to_string(std::count_if(L.map.begin(), L.map.end(), [](int v) { return v >= 0; })) + " bones moved, "
+               + std::to_string(L.roots) + " torso roots at the base position\n";
     {
         char b[300]; snprintf(b, sizeof b, "ads up '%s' weight %.2f time %.2f, down '%s' weight %.2f time %.2f, %u pose calls, %u blended\n",
                               g_ads.node[0].name.c_str(), g_ads.node[0].weight, g_ads.node[0].time, g_ads.node[1].name.c_str(), g_ads.node[1].weight, g_ads.node[1].time, g_ads.calls, g_ads.hits);

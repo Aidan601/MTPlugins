@@ -3,6 +3,7 @@
 // +1648 voxel flags, +1672 reference radiance, +1696 positions, +1720 AO (6 per voxel, not grids), +1752 cube, +1784 quality.
 #include "bake_tracecache.h"
 #include "bake_lowrays.h"
+#include "../common/diskcap.h"
 #include <windows.h>
 #include <atomic>
 #include <algorithm>
@@ -538,6 +539,66 @@ struct Snapshot
 };
 
 uint64_t g_bytesSaved = 0, g_bytesLoaded = 0;
+
+const unsigned kUnusedDays = 30;
+std::mutex g_roomLock;
+uint64_t g_folderBytes = 0, g_bakeStart = 0;   // both under g_roomLock
+std::atomic<bool> g_full{false};               // no room left for this bake's files
+
+struct CacheFile { std::wstring name; uint64_t size, time; };
+
+// The cache files, longest unused first (a load stamps its file's write time)
+std::vector<CacheFile> ListCache(bool dropTemp)
+{
+    std::vector<CacheFile> files;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((g_dir + L"\\*.bth*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return files;
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const std::wstring name = fd.cFileName;
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, L".tmp") == 0)
+        {
+            if (dropTemp) DeleteFileW((g_dir + L"\\" + name).c_str());
+            continue;
+        }
+        files.push_back({name, (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow,
+                         (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(files.begin(), files.end(), [](const CacheFile& a, const CacheFile& b) { return a.time < b.time; });
+    return files;
+}
+
+// Reserves room for a file. Over the cap, files this bake has not used make way, but only when that is enough for the new one.
+// When the bake's own files fill the folder the rest is not saved: evicting those would leave the next bake with nothing to load.
+bool Reserve(uint64_t need)
+{
+    std::lock_guard<std::mutex> lk(g_roomLock);
+    const uint64_t cap = diskcap::CacheCap(g_dir, g_capMB << 20, g_folderBytes);
+    if (g_folderBytes + need > cap)
+    {
+        const std::vector<CacheFile> files = ListCache(false);
+        uint64_t evictable = 0;
+        for (const CacheFile& f : files) if (f.time < g_bakeStart) evictable += f.size;
+        if (g_folderBytes - std::min(g_folderBytes, evictable) + need > cap)
+        {
+            if (!evictable && g_folderBytes > cap - cap / 10 && !g_full.exchange(true))
+                Log("bake: trace cache: full at %llu MB, the rest of this bake is not saved", (unsigned long long)(g_folderBytes >> 20));
+            return false;
+        }
+        for (const CacheFile& f : files)
+        {
+            if (g_folderBytes + need <= cap - cap / 5 || f.time >= g_bakeStart) break;
+            if (DeleteFileW((g_dir + L"\\" + f.name).c_str())) g_folderBytes -= std::min(g_folderBytes, f.size);
+        }
+        if (g_folderBytes + need > cap) return false;
+    }
+    g_folderBytes += need;
+    return true;
+}
+void Release(uint64_t bytes) { std::lock_guard<std::mutex> lk(g_roomLock); g_folderBytes -= std::min(g_folderBytes, bytes); }
 std::mutex g_statLock;
 double g_msTraced = 0, g_msLoaded = 0;
 
@@ -586,16 +647,18 @@ bool Save(uint8_t* probe, uint64_t key, uint64_t outHash, const uint64_t parts[8
     std::memcpy(h.parts, parts, sizeof h.parts);
 
     CreateDirectoryW(g_dir.c_str(), nullptr);
+    const uint64_t bytes = sizeof h + payload.size();
+    if (!Reserve(bytes)) return false;
     const std::wstring path = FilePath(key), tmp = path + L".tmp";
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
+    if (f == INVALID_HANDLE_VALUE) { Release(bytes); return false; }
     DWORD w1 = 0, w2 = 0;
     const bool ok = WriteFile(f, &h, sizeof h, &w1, nullptr) && w1 == sizeof h &&
                     WriteFile(f, payload.data(), DWORD(payload.size()), &w2, nullptr) && w2 == payload.size();
     CloseHandle(f);
-    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(tmp.c_str()); return false; }
+    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(tmp.c_str()); Release(bytes); return false; }
     std::lock_guard<std::mutex> lk(g_statLock);
-    g_bytesSaved += sizeof h + payload.size();
+    g_bytesSaved += bytes;
     return true;
 }
 
@@ -898,7 +961,7 @@ int64_t __fastcall hk_TracePass(uint8_t* probe, uint8_t** scene, int quality, ch
                 out == snap.h.outHash ? "identical" : "differs", bad, snap.h.samples, (unsigned long long)s.flagsDiff, snap.h.voxels,
                 s.posMax, s.aoMean, (long long)s.storeCached, (long long)s.storeFresh);
         }
-        else if (Save(probe, key.value, out, parts, quality, grid != 0, sceneObj)) ++g_saved;
+        else if (!g_full && Save(probe, key.value, out, parts, quality, grid != 0, sceneObj)) ++g_saved;
     }
     catch (...) {}
     return r;
@@ -933,37 +996,25 @@ bool Install()
     return true;
 }
 
-// Keeps the cache folder under g_capMB: the files used longest ago go first (a load stamps its file's write time).
+// Bake module start: files unused for kUnusedDays go, then the longest unused until the folder is under its cap
 void Prune()
 {
-    struct F { std::wstring name; uint64_t size, time; };
-    std::vector<F> files;
-    uint64_t total = 0;
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((g_dir + L"\\*.bth*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do
+    std::lock_guard<std::mutex> lk(g_roomLock);
+    const std::vector<CacheFile> files = ListCache(true);
+    uint64_t total = 0, removed = 0, count = 0;
+    for (const CacheFile& f : files) total += f.size;
+    const uint64_t cap = diskcap::CacheCap(g_dir, g_capMB << 20, total), now = diskcap::Now();
+    const uint64_t target = total > cap ? cap - cap / 5 : total;
+    for (const CacheFile& f : files)
     {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        const uint64_t size = (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-        const uint64_t time = (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
-        const std::wstring name = fd.cFileName;
-        if (name.size() > 4 && name.compare(name.size() - 4, 4, L".tmp") == 0) { DeleteFileW((g_dir + L"\\" + name).c_str()); continue; }
-        files.push_back({name, size, time});
-        total += size;
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    const uint64_t cap = g_capMB << 20;
-    if (total <= cap) return;
-    std::sort(files.begin(), files.end(), [](const F& a, const F& b) { return a.time < b.time; });
-    uint64_t removed = 0, count = 0;
-    for (const F& f : files)
-    {
-        if (total <= cap - cap / 5) break;
+        const bool unused = f.time < now && now - f.time > diskcap::Days(kUnusedDays);
+        if (!unused && total <= target) break;
         if (DeleteFileW((g_dir + L"\\" + f.name).c_str())) { total -= f.size; removed += f.size; ++count; }
     }
-    Log("bake: trace cache: pruned %llu files (%.0f MB) to stay under %llu MB", (unsigned long long)count, double(removed) / 1048576.0,
-        (unsigned long long)g_capMB);
+    g_folderBytes = total;
+    g_bakeStart = now;
+    if (count) Log("bake: trace cache: pruned %llu files (%.0f MB), unused for %u days or over the %llu MB cap", (unsigned long long)count,
+                   double(removed) / 1048576.0, kUnusedDays, (unsigned long long)(cap >> 20));
 }
 }
 
@@ -992,7 +1043,8 @@ std::string Status()
 void ClearStats()
 {
     g_passes = 0; g_hits = 0; g_misses = 0; g_saved = 0; g_verified = 0; g_mismatches = 0; g_bypassed = 0; g_rejected = 0; g_restoreFailed = 0;
-    g_lowSkips = 0;
+    g_lowSkips = 0; g_full = false;
+    { std::lock_guard<std::mutex> room(g_roomLock); g_bakeStart = diskcap::Now(); }
     std::lock_guard<std::mutex> lk(g_statLock);
     g_msTraced = 0; g_msLoaded = 0; g_bytesSaved = 0; g_bytesLoaded = 0;
 }
@@ -1007,7 +1059,7 @@ void Setup(const br::bakeguide::Env& env, const std::wstring& cacheDir)
     const int floorMb = env.get ? atoi(env.get("trace_min_free_mb", "3072").c_str()) : 3072;
     g_floorBytes = uint64_t(floorMb < 0 ? 0 : floorMb) << 20;
     g_mode = mode && Install() ? mode : 0;
-    if (g_mode.load()) { try { Prune(); } catch (...) {} }
+    try { Prune(); } catch (...) {}
     Log("bake: %s", Status().c_str());
 }
 

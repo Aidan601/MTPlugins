@@ -1,4 +1,4 @@
-// MAP: wire validation/serialization, worker (host arbitration, pull transfers, save promotion), public lifecycle.
+// MAP: wire validation/serialization, worker (host arbitration, pull transfers, by-hash downloads: fetching/startFetch/install, save promotion), public lifecycle.
 #include "compat.h"
 #include "assets.h"
 #include "assetfiles.h"
@@ -7,6 +7,9 @@
 #include "mapsync.h"
 #include "presence.h"
 #include "net.h"
+#include "blobs.h"
+#include "xpress.h"
+#include "../common/diskcap.h"
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -15,10 +18,8 @@
 #include <fstream>
 #include <mutex>
 #include <thread>
-#include <compressapi.h>
 #include <commctrl.h>
 #include <shellapi.h>
-#pragma comment(lib, "cabinet.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
 
@@ -26,9 +27,11 @@ namespace
 {
     using namespace assetfiles;
     constexpr uint32_t Chunk = 256 * 1024;
+    constexpr uintptr_t kAddr_g_signatureDb = 0x145418E58;   // sqlite3*: Radiant's handle of ToolsGfx\filesignature.db (same value as src/radiant_addrs.h)
     constexpr size_t Window = 6;           // chunk requests in flight per file (1.5 MB)
     constexpr uint64_t LargeAsset = 100ull * 1024 * 1024;   // warn once about a source set this big
-    constexpr uint64_t CacheMax = 4ull * 1024 * 1024 * 1024; // received-file cache, oldest trimmed at session start
+    constexpr uint64_t CacheMax = 4ull * 1024 * 1024 * 1024; // received-file cache, oldest trimmed at load and session start
+    constexpr unsigned CacheDays = 30;                       // and files unused this long
     constexpr size_t MaxBundle = 512ull * 1024 * 1024;
     constexpr size_t GraphMax = 65536;     // assets one scan follows (map references, then their materials and images, stock ones included)
     constexpr size_t QueueMax = 65536;     // manifests waiting for a transfer
@@ -79,27 +82,7 @@ namespace
         return buf;
     }
     uint64_t TotalBytes(const Asset& a) { uint64_t n = 0; for (const auto& f : a.files) n += f.size; return n; }
-    // Chunk compression through Windows' XPRESS Huffman codec (cabinet.dll): 2 to 4 times smaller for uncompressed
-    // textures, no gain (sent raw) for LZ4 models or PNG
-    struct Codec
-    {
-        COMPRESSOR_HANDLE c = nullptr; DECOMPRESSOR_HANDLE d = nullptr;
-        ~Codec() { if (c) CloseCompressor(c); if (d) CloseDecompressor(d); }
-        bool Compress(const std::string& in, std::string& out)
-        {
-            if (in.empty() || (!c && !CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &c))) return false;
-            out.assign(in.size(), '\0'); SIZE_T n = 0;
-            if (!::Compress(c, in.data(), in.size(), &out[0], out.size(), &n) || n == 0 || n >= in.size()) { out.clear(); return false; }
-            out.resize(n); return true;
-        }
-        bool Decompress(const std::string& in, size_t rawSize, std::string& out)
-        {
-            if (!rawSize || in.empty() || (!d && !CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &d))) return false;
-            out.assign(rawSize, '\0'); SIZE_T n = 0;
-            return ::Decompress(d, in.data(), in.size(), &out[0], rawSize, &n) && n == rawSize;
-        }
-        bool SelfTest() { std::string z, back, sample(64 * 1024, 'a'); for (size_t i = 0; i < sample.size(); i += 7) sample[i] = char('b' + i % 20); return Compress(sample, z) && Decompress(z, sample.size(), back) && back == sample; }
-    };
+    using xpress::Codec;
     // Received-file cache: <hash>-<size> under %LOCALAPPDATA%\RadiantPlugins\TeamCreate\asset_cache (RTC_ASSET_CACHE
     // overrides the folder, empty disables)
     std::string CacheName(const File& f) { return f.hash + "-" + std::to_string(f.size); }
@@ -125,7 +108,9 @@ namespace
         struct Entry { fs::path path; fs::file_time_type time; uint64_t size; }; std::vector<Entry> entries; uint64_t total = 0;
         for (const auto& e : fs::directory_iterator(cache, ec)) { if (!e.is_regular_file(ec)) continue; uint64_t s = e.file_size(ec); entries.push_back({e.path(), e.last_write_time(ec), s}); total += s; }
         std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.time < b.time; });
-        for (const auto& e : entries) { if (total <= maxBytes) break; fs::remove(e.path, ec); total -= e.size; }
+        maxBytes = diskcap::CacheCap(cache.wstring(), maxBytes, total);
+        const auto expired = fs::file_time_type::clock::now() - std::chrono::hours(24 * CacheDays);
+        for (const auto& e : entries) { if (total <= maxBytes && e.time >= expired) break; if (fs::remove(e.path, ec)) total -= e.size; }
     }
     bool DataPath(const std::string& p, bool gdt = false)
     {
@@ -223,6 +208,8 @@ namespace
         std::set<uint32_t> pending; size_t received = 0; uint32_t next = 0;   // offsets requested and unanswered, chunks stored, next offset
         uint64_t transferred = 0, started = GetTickCount64(), asked = 0, progressed = GetTickCount64();
         size_t fromCache = 0, zipped = 0;                   // files from the cache, compressed chunks accepted
+        bool blob = false; size_t direct = 0; uint64_t sourcesAt = 0;   // fetched by hash (blobs.cpp): pieces over the direct link, when the sources were all in
+        std::vector<File> offeredConverted; bool previewed = false;     // every converted file the sender has, staged ahead of its source
         // Radiant's converted files, pulled after the sources (wire index 0x8000 | k), installed into share\assetconvert before the refresh
         std::vector<File> converted; size_t convertedInstalled = 0; bool convertedOnly = false;
         std::vector<File> convertedWritten;                 // written by this download (root-relative), so a discard removes them
@@ -303,6 +290,14 @@ namespace
             TrimCache(cache, CacheMax);
             Codec codec; const bool zip = codec.SelfTest();   // caps bit 0: sends and accepts compressed chunks
             std::set<uint32_t> zipPeers, seenCaps;            // peers with bit 0, peers whose caps arrived
+            // Caps bit 2: files travel by hash (blobs.cpp), several assets at once and on the direct link when there is one
+            struct BlobSession { bool on; ~BlobSession() { if (on) blobs::Stop(); } } blobSession{ rp::ConfigGetBool("assets", "by_hash", true) && blobs::Start(cache, g_host) };
+            const bool blobOn = blobSession.on; const uint8_t capBits = uint8_t((zip ? 1 : 0) | (blobOn ? 4 : 0));
+            std::set<uint32_t> blobPeers;
+            std::vector<std::unique_ptr<Download>> fetching;  // by-hash downloads under way
+            std::set<std::string> refetched;
+            constexpr size_t FetchAssets = 48; constexpr uint64_t FetchBytes = 96ull * 1024 * 1024;   // assets and bytes asked for ahead
+            auto keyOf = [](const File& f) { return blobs::Key{f.hash, f.size}; };
             std::map<std::string, Record> records;
             std::map<std::string, std::pair<uint32_t, Record>> waiting;
             std::unique_ptr<Download> download;
@@ -325,7 +320,7 @@ namespace
             // Manifests go out once per receiver and revision (0 = everyone): periodic re-sends filled the host's upload.
             // A receiver that dropped frames asks for a resend (caps bit 1).
             std::map<std::pair<uint32_t, std::string>, std::string> manifestSent;
-            std::map<uint32_t, uint64_t> resyncServed; uint64_t resyncAsked = 0; bool wasConnected = false;
+            std::map<uint32_t, uint64_t> resyncServed; uint64_t resyncAsked = 0; bool wasConnected = false, helloSent = false;
             auto offer = [&](const Record& r) -> const std::vector<File>&
             {
                 Offer& o = offered[r.asset.Id()];
@@ -357,7 +352,9 @@ namespace
                 sentManifest = record.signature;
                 if (force) convertedSent.erase({peer, record.asset.Id()});
                 net::Writer w; w.str(map); auto b = Encode(record.asset); w.buf.insert(w.buf.end(), b.begin(), b.end()); Send(peer, net::MSG_ASSET_MANIFEST, w);
+                if (blobOn) for (const auto& f : record.asset.files) { try { blobs::Provide(keyOf(f), source(record, f)); } catch (...) {} }
                 const auto& files = offer(record); if (files.empty()) return;
+                if (blobOn) for (const auto& f : files) { try { blobs::Provide(keyOf(f), Under(convertedCache.Root(), f.path)); } catch (...) {} }
                 net::Writer c; c.str(map); EncodeConverted(c, record.asset.Id(), record.signature, files);
                 std::string& sent = convertedSent[{peer, record.asset.Id()}], tag = Hash(std::string(c.buf.begin(), c.buf.end()));
                 if (sent != tag) { sent = tag; Send(peer, net::MSG_ASSET_CONVERTED, c); }
@@ -413,6 +410,7 @@ namespace
                 if (g_host) announce(record, 0, false);
                 std::string how = download->fromCache ? std::to_string(download->fromCache) + " file(s) from the cache" : "";
                 if (download->zipped) how += (how.empty() ? "" : ", ") + std::to_string(download->zipped) + " compressed chunk(s)";
+                if (download->direct) how += std::string(how.empty() ? "" : ", ") + "direct link";
                 if (download->convertedInstalled) how += (how.empty() ? "" : ", ") + std::to_string(download->convertedInstalled) + " converted file(s)";
                 Event("received " + record.asset.Id() + (how.empty() ? "" : " (" + how + ")") + "; " + std::to_string(store->Count()) + " temporary assets");
                 download.reset(); refresh = true; refreshAt = GetTickCount64() + 1500;
@@ -456,6 +454,88 @@ namespace
                     if (prepare()) { ask(); return; }
                     complete();
                 }
+            };
+            auto fetchBytes = [&]() { uint64_t n = 0; for (const auto& d : fetching) n += d->Total(); return n; };
+            auto startFetch = [&](std::unique_ptr<Download> d)
+            {
+                d->blob = true;
+                // converted files are asked for first
+                for (const auto& c : d->converted) blobs::Want(keyOf(c), d->peer, true);
+                if (!d->convertedOnly) for (const auto& f : d->record.asset.files) blobs::Want(keyOf(f), d->peer);
+                fetching.push_back(std::move(d));
+            };
+            auto forgetFetch = [&](const Download& d) { for (size_t i = 0; i < d.Count(); ++i) blobs::Forget(keyOf(d.At(i))); };
+            // Converted files that arrived go into Radiant's cache
+            auto installConverted = [&](Download& d)
+            {
+                for (const auto& f : d.converted)
+                {
+                    std::string bytes; std::error_code ec; fs::path p = Under(convertedCache.Root(), f.path);
+                    if (blobs::Query(keyOf(f)) != blobs::State::Done || fs::exists(p, ec) || !FromCache(cache, f, bytes)) continue;
+                    try { Write(p, bytes); ++d.convertedInstalled; d.convertedWritten.push_back({"share/assetconvert/" + f.path, f.hash, f.size}); }
+                    catch (const std::exception& e) { Note("could not install converted file " + f.path + ": " + e.what()); }
+                }
+            };
+            // An image whose converted files are all here is staged with an empty source file and a signature row naming
+            // the real file's hash: Radiant draws it from the converted files while the source is still on its way.
+            std::set<std::string> previewOnly;
+            const bool previewFirst = !g_host && rp::ConfigGetBool("assets", "preview_first", true);
+            constexpr uint64_t PreviewWorth = 1024 * 1024;   // smaller sources arrive soon enough
+            auto preview = [&](Download& d)
+            {
+                const Asset& a = d.record.asset; const std::string id = a.Id();
+                if (d.offeredConverted.empty()) return;   // the list may still come
+                d.previewed = true;
+                if (!previewFirst || a.block.type != "image" || a.files.size() != 1 || a.files[0].size < PreviewWorth || store->Has(id)) return;
+                const std::string name = fs::u8path(a.files[0].path).filename().u8string(); std::string hash;
+                for (const auto& c : d.offeredConverted) { std::string h = ImageKeyHash(c.path, name); if (h.empty() || (!hash.empty() && h != hash)) return; hash = h; }
+                std::error_code ec; installConverted(d);
+                for (const auto& c : d.offeredConverted) if (!fs::exists(Under(convertedCache.Root(), c.path), ec)) return;
+                if (!fs::is_regular_file(root / L"share" / L"assetconvert" / L"ToolsGfx" / L"filesignature.db", ec)) return;
+                try
+                {
+                    Asset placeholder = a; placeholder.files[0].size = 0; placeholder.files[0].hash = Hash(std::string());
+                    Asset local; std::string localGdt; if (resolver.Find(id, local)) localGdt = local.gdt;
+                    store->Stage(placeholder, {std::string()}, localGdt);
+                    store->NoteConverted(id, d.convertedWritten);
+                    previewOnly.insert(id);
+                    void* db = nullptr;
+                    if (rp::host->RadiantAddress) { void** p = static_cast<void**>(rp::host->RadiantAddress(rp::self, kAddr_g_signatureDb)); if (p) db = *p; }
+                    if (!WriteSignature(root, Under(root, "__streamed_assets/" + a.files[0].path), hash, db)) Note("no signature row for " + id + ": it shows once its source file is here");
+                    else Note("showing " + id + " from its converted files, " + Size(a.files[0].size) + " of source still on the way");
+                    refresh = true; refreshAt = GetTickCount64() + 1500;
+                }
+                catch (const std::exception& e) { Note("no early preview of " + id + ": " + e.what()); }
+            };
+            // Every file of a by-hash download is in the cache: stage it like a pulled one
+            auto install = [&](std::unique_ptr<Download> d)
+            {
+                std::unique_ptr<Download> held = std::move(download); download = std::move(d);
+                const std::string id = download->record.asset.Id(); const uint32_t peer = download->peer; const Record record = download->record;
+                bool lost = false;
+                try
+                {
+                    if (!download->convertedOnly) for (const auto& f : download->record.asset.files)
+                    {
+                        blobs::Detail detail; blobs::Query(keyOf(f), &detail);
+                        std::string bytes; if (!FromCache(cache, f, bytes)) { lost = true; throw std::runtime_error("a received file is not in the cache any more"); }
+                        if (detail.stored) ++download->fromCache;
+                        download->zipped += detail.packed; download->direct += detail.direct; download->transferred += f.size;
+                        download->bytes.push_back(std::move(bytes));
+                    }
+                    installConverted(*download);
+                    forgetFetch(*download);
+                    finish();
+                    previewOnly.erase(id);
+                }
+                catch (const std::exception& e)
+                {
+                    if (download) forgetFetch(*download);
+                    // a cache file that went bad is fetched once more
+                    if (lost && refetched.insert(id + " " + record.signature).second) waiting[id] = {peer, record};
+                    else Event(std::string("asset install failed: ") + e.what());
+                }
+                download = std::move(held);
             };
             std::set<std::string> missing;   // dependency ids reported as undefined on this PC (once per session)
             std::set<std::string> returnedNoted; uint64_t hiddenChecked = 0;   // hidden local entries found back in their GDT (once per asset)
@@ -508,8 +588,8 @@ namespace
                 if (map != lastMap)
                 {
                     // switching maps does not end the session's ownership of unsaved assets
-                    waiting.clear(); download.reset(); offered.clear(); offers.clear(); convertQueue.clear(); convertedSent.clear(); manifestSent.clear();
-                    lastMap = map; scanned = announced = 0;
+                    waiting.clear(); download.reset(); fetching.clear(); if (blobOn) blobs::Clear(); offered.clear(); offers.clear(); convertQueue.clear(); convertedSent.clear(); manifestSent.clear();
+                    lastMap = map; scanned = announced = 0; helloSent = false;
                 }
                 for (const auto& saved : saves)
                 {
@@ -524,6 +604,8 @@ namespace
                     for (const auto& id : store->HiddenReturned()) if (returnedNoted.insert(id).second)
                         Event("your GDT defines " + id + " again while the streamed one is active (saved from APE?): the asset database sees two until the session ends; yours stays as it is");
                 }
+                // caps go out before the first manifests of a link
+                if (!g_stop && net::IsConnected() && !map.empty() && !helloSent) { helloSent = true; net::Writer w; w.str(map); w.u8(capBits); Send(0, net::MSG_ASSET_CAPS, w); }
                 if (!g_stop && net::IsConnected() && !map.empty() && GetTickCount64() - scanned >= 5000)
                 { scanned = GetTickCount64(); scan(); }
                 for (const auto& message : incoming)
@@ -541,6 +623,7 @@ namespace
                             if (g_host && current != records.end()) { if (current->second.signature != candidate.signature) announce(current->second, message.from, true); continue; }
                             if (current != records.end() && current->second.signature == candidate.signature) continue;
                             if (download && download->record.asset.Id() == id && download->record.signature == candidate.signature) continue;
+                            if (std::any_of(fetching.begin(), fetching.end(), [&](const std::unique_ptr<Download>& d) { return d->record.asset.Id() == id && d->record.signature == candidate.signature; })) continue;
                             // a full queue drops the manifest, the sender repeats it within 15 minutes
                             if (waiting.size() >= QueueMax) { if (missing.insert("queue limit").second) Event("asset queue full (" + std::to_string(QueueMax) + "): later assets wait for the sender's next announce"); continue; }
                             // this PC's own copy is compared when the asset is picked (hashing its files): the inbox drains at network speed
@@ -559,6 +642,8 @@ namespace
                             // already pulling this asset's converted files: keep that list
                             if (sameRevision && download->index >= download->Sources()) continue;
                             o.peer = message.from; o.signature = signature; o.files = files;
+                            for (auto& d : fetching) if (!d->sourcesAt && !d->convertedOnly && d->converted.empty() && d->peer == message.from && d->record.asset.Id() == id && d->record.signature == signature)
+                            { d->converted = absent(files); d->offeredConverted = files; for (const auto& c : d->converted) blobs::Want(keyOf(c), d->peer, true); }
                             if (sameRevision) download->converted = absent(files);
                             else if (record != records.end() && record->second.signature == signature && !absent(files).empty()) convertQueue.insert(id);
                         }
@@ -567,8 +652,14 @@ namespace
                             if (!g_host && message.from != net::kHostPeerId) continue;
                             uint8_t caps = r.u8(); if (!r.ok) continue;
                             if (caps & 1) zipPeers.insert(message.from); else zipPeers.erase(message.from);
+                            if (caps & 4) blobPeers.insert(message.from); else blobPeers.erase(message.from);
                             // a peer's first caps is its hello: give it every manifest now, not at the next 10 s announce
-                            if (g_host && seenCaps.insert(message.from).second) for (const auto& record : records) announce(record.second, message.from, true);
+                            if (g_host && seenCaps.insert(message.from).second)
+                            {
+                                // our caps first: the peer picks how to fetch when the manifests arrive
+                                { net::Writer w; w.str(map); w.u8(capBits); Send(message.from, net::MSG_ASSET_CAPS, w); }
+                                for (const auto& record : records) announce(record.second, message.from, true);
+                            }
                             // bit 1: the peer dropped frames and asks for everything again (at most every 30 s per peer)
                             else if ((caps & 2) && GetTickCount64() - resyncServed[message.from] >= 30000)
                             {
@@ -635,11 +726,14 @@ namespace
                     catch (const std::exception& e) { Event(std::string("asset transfer rejected: ") + e.what()); download.reset(); }
                 }
                 // Picks run for at most half a second per pass so chunk requests from peers keep being answered
-                for (uint64_t picking = GetTickCount64(); !g_stop && !download && !waiting.empty() && GetTickCount64() - picking < 500;)
+                for (uint64_t picking = GetTickCount64(); !g_stop && !waiting.empty() && GetTickCount64() - picking < 500;)
                 {
                     // Smallest first: definitions and small models arrive before a big texture.
                     auto it = waiting.begin();
                     for (auto w = waiting.begin(); w != waiting.end(); ++w) if (TotalBytes(w->second.second.asset) < TotalBytes(it->second.second.asset)) it = w;
+                    // By hash several assets are under way at once, up to a count and a byte budget. The old pull takes one at a time
+                    const bool byHash = blobOn && blobPeers.count(it->second.first) != 0;
+                    if (byHash ? fetching.size() >= FetchAssets || (!fetching.empty() && fetchBytes() + TotalBytes(it->second.second.asset) > FetchBytes) : bool(download)) break;
                     uint32_t from = it->second.first; Record candidate = it->second.second; waiting.erase(it);
                     const std::string id = candidate.asset.Id();
                     try
@@ -655,23 +749,47 @@ namespace
                     }
                     catch (const std::exception& e) { if (missing.insert(id + " cmp " + e.what()).second) Event("cannot compare " + id + " with this PC's copy: " + e.what()); continue; }
                     auto current = records.find(id); if (current != records.end() && current->second.signature == candidate.signature) continue;
-                    download.reset(new Download); download->peer = from; download->record = candidate;
+                    std::unique_ptr<Download> d(new Download); d->peer = from; d->record = candidate;
                     auto o = offers.find(id);
-                    if (o != offers.end() && o->second.peer == download->peer && o->second.signature == download->record.signature) download->converted = absent(o->second.files);
+                    if (o != offers.end() && o->second.peer == d->peer && o->second.signature == d->record.signature) { d->converted = absent(o->second.files); d->offeredConverted = o->second.files; }
+                    if (byHash) { startFetch(std::move(d)); continue; }
+                    download = std::move(d);
                     try { pump(); }
                     catch (const std::exception& e) { Event(std::string("asset install failed: ") + e.what()); download.reset(); }
                 }
                 // converted files offered for an asset this PC already has
-                while (!g_stop && !download && waiting.empty() && !convertQueue.empty())
+                while (!g_stop && !download && waiting.empty() && !convertQueue.empty() && fetching.size() < FetchAssets)
                 {
                     std::string id = *convertQueue.begin(); convertQueue.erase(convertQueue.begin());
                     auto o = offers.find(id); auto record = records.find(id);
                     if (o == offers.end() || record == records.end() || record->second.signature != o->second.signature) continue;
                     auto files = absent(o->second.files); if (files.empty()) continue;
-                    download.reset(new Download); download->peer = o->second.peer; download->record = record->second;
-                    download->index = download->Sources(); download->converted = std::move(files); download->convertedOnly = true;
+                    if (std::any_of(fetching.begin(), fetching.end(), [&](const std::unique_ptr<Download>& d) { return d->convertedOnly && d->record.asset.Id() == id; })) continue;
+                    std::unique_ptr<Download> d(new Download); d->peer = o->second.peer; d->record = record->second;
+                    d->index = d->Sources(); d->converted = std::move(files); d->convertedOnly = true;
+                    if (blobOn && blobPeers.count(d->peer)) { startFetch(std::move(d)); continue; }
+                    download = std::move(d);
                     try { pump(); }
                     catch (const std::exception& e) { Note(std::string("converted file install failed: ") + e.what()); download.reset(); }
+                }
+                // By-hash downloads: stage the ones whose files are all in, for at most half a second per pass
+                for (uint64_t since = GetTickCount64(), i = 0; i < fetching.size() && !g_stop && GetTickCount64() - since < 500;)
+                {
+                    Download& d = *fetching[i]; bool failed = false, sources = true, converted = true;
+                    if (!d.convertedOnly) for (const auto& f : d.record.asset.files)
+                    {
+                        auto s = blobs::Query(keyOf(f));
+                        if (s == blobs::State::None) blobs::Want(keyOf(f), d.peer);   // forgotten by an asset sharing the file
+                        if (s == blobs::State::Failed) failed = true; else if (s != blobs::State::Done) sources = false;
+                    }
+                    for (const auto& f : d.converted) if (blobs::Query(keyOf(f)) == blobs::State::Fetching) converted = false;
+                    if (failed) { Event("asset transfer failed: " + d.record.asset.Id()); forgetFetch(d); fetching.erase(fetching.begin() + i); continue; }
+                    if (!sources) { if (converted && !d.previewed && !d.convertedOnly) preview(d); ++i; continue; }
+                    if (!d.sourcesAt) d.sourcesAt = GetTickCount64();
+                    // converted files are an extra: a missing one must not cost the asset
+                    if (!converted && GetTickCount64() - d.sourcesAt < 8000) { ++i; continue; }
+                    auto done = std::move(fetching[i]); fetching.erase(fetching.begin() + i);
+                    install(std::move(done));
                 }
                 if (!g_stop && download && download->index >= download->Sources() && GetTickCount64() - download->progressed > 8000)
                 {
@@ -694,6 +812,14 @@ namespace
                         line = "receiving " + download->record.asset.Id() + ": " + Size(done) + " of " + Size(total) + " (" + pct + ", " + Size(uint64_t(double(done) / secs)) + "/s)";
                         if (!waiting.empty()) line += ", " + std::to_string(waiting.size()) + " queued";
                     }
+                    else if (!fetching.empty())
+                    {
+                        auto p = blobs::Status();
+                        line = "receiving " + (fetching.size() == 1 ? fetching.front()->record.asset.Id() : std::to_string(fetching.size()) + " assets");
+                        char pct[16]; snprintf(pct, sizeof pct, "%.0f%%", p.total ? 100.0 * double(p.done) / double(p.total) : 100.0);
+                        if (p.total) line += ": " + Size(p.done) + " of " + Size(p.total) + " (" + pct + ", " + Size(p.rate) + "/s" + (p.direct ? ", direct link)" : ")");
+                        if (!waiting.empty()) line += ", " + std::to_string(waiting.size()) + " queued";
+                    }
                     else if (!sending.empty() && GetTickCount64() - sendingAt < 3000) line = sending;
                     std::lock_guard<std::mutex> lock(g_mutex); g_progress = line;
                 }
@@ -714,7 +840,7 @@ namespace
                         }
                         for (const auto& id : ids)
                         {
-                            if (store->Has(id)) { keep.insert(id); continue; }
+                            if (store->Has(id) && !previewOnly.count(id)) { keep.insert(id); continue; }
                             auto i = records.find(id);
                             if (i != records.end() && !i->second.local && !resolver.Exists(id)) missing.insert(id);   // still on its way
                         }
@@ -727,23 +853,24 @@ namespace
                 if (g_stop) break;
                 bool connected = net::IsConnected();
                 if (connected && !wasConnected) { manifestSent.clear(); convertedSent.clear(); seenCaps.clear(); }   // a new link: tell it everything
-                wasConnected = connected;
+                wasConnected = connected; if (!connected) helloSent = false;
                 if (connected && g_dropped && GetTickCount64() - resyncAsked >= 30000)
                 {
                     g_dropped = false; resyncAsked = GetTickCount64(); Note("asset messages were dropped (queue full); asking for the manifests again");
-                    net::Writer w; w.str(map); w.u8(uint8_t((zip ? 1 : 0) | 2)); Send(0, net::MSG_ASSET_CAPS, w);
+                    net::Writer w; w.str(map); w.u8(uint8_t(capBits | 2)); Send(0, net::MSG_ASSET_CAPS, w);
                 }
                 if (connected && GetTickCount64() - announced > 10000)
                 {
                     announced = GetTickCount64();
                     // only new or changed revisions go out, everything again every 15 minutes
                     if (GetTickCount64() - convertedSentReset >= 900000) { manifestSent.clear(); convertedSent.clear(); convertedSentReset = GetTickCount64(); }
-                    { net::Writer w; w.str(map); w.u8(zip ? 1 : 0); Send(0, net::MSG_ASSET_CAPS, w); }
+                    { net::Writer w; w.str(map); w.u8(capBits); Send(0, net::MSG_ASSET_CAPS, w); }
                     for (const auto& record : records) if (g_host || (record.second.local && !record.second.mirror)) announce(record.second, 0, false);
                 }
-                // Refresh once the queue is empty, and every 25 s during a long batch so models show up before the last texture
+                // Refresh once the queue is empty, 4 s after the last asset was staged while files are still on their way,
+                // and every 25 s during a long batch so models show up before the last texture
                 if (refresh && !refreshSince) refreshSince = GetTickCount64();
-                if (refresh && !refreshing.Running() && ((!download && waiting.empty() && GetTickCount64() >= refreshAt) || GetTickCount64() - refreshSince >= 25000))
+                if (refresh && !refreshing.Running() && ((!download && fetching.empty() && waiting.empty() && GetTickCount64() >= refreshAt) || GetTickCount64() >= refreshAt + 2500 || GetTickCount64() - refreshSince >= 25000))
                 {
                     refresh = false; refreshSince = 0;
                     try { if (!refreshing.Start(root)) Event("no gdtdb.exe; " + std::to_string(store->Count()) + " temporary assets"); }
@@ -854,6 +981,11 @@ namespace
 }
 namespace assets
 {
+    void TrimStore()
+    {
+        wchar_t local[32768] = {}; DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 32768);
+        if (n && n < 32768) try { TrimCache(fs::path(local) / L"RadiantPlugins/TeamCreate/asset_cache", CacheMax); } catch (...) {}
+    }
     void Start(bool host)
     {
         Stop(); if (!rp::host->RadiantRoot) return;

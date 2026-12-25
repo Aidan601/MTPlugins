@@ -20,8 +20,19 @@ Fixes and improvements for APE, the Black Ops III Asset Property Editor. Nothing
 - The Select Color dialog takes hex and 0-1 colors, sets light colors by Kelvin and copies the color as hex or 0-1.
 - The Preview window plays an animation's sound notetracks (GDT Sound notes and exported `sndnt#` notes) from your alias csv files and `sound_assets`. Edits to the alias files and sound files are picked up on the next play.
 - The Preview window also plays an animation's fx notetracks (Play Fx, Stop Fx, Kill Fx) on the bone they name, following the animation, with the effects' own sounds. Sprites, and beams whose source and target are in the same effect: lights, decals and trails are left out.
+- Two buttons in the Preview bar, before the play controls, turn all preview sounds and all preview fx off and on. The choice is remembered.
 - APE's internal check boxes no longer close APE: choose Yes to keep working and save your changes (`[crashguard]` in APEPlus.ini). Bad rotations in the Preview window are caught before they fail a check.
 - Viewmodel animations (Use Bones off) no longer look stretched in the Preview window, and the AssetViewer Preview Options attach works: the Child Tag is used, swapped tags are fixed with a note in the Output pane, and an attached gun follows the animation like in game.
+
+## Weapon preview
+
+Select a weapon and the Preview window shows it in use, with its fx and sounds.
+
+- First person (arms and view gun) or third person (a character holding the world gun). The arms can be changed.
+- Buttons play the weapon's actions, such as Fire, Reload, Melee or throwing a grenade, and a list plays any single animation.
+- Works with bullet, projectile, dual wield, grenade, melee, gas and cybercom weapons. A dual wield asset shows the hand it belongs to. Turrets are not supported.
+- Third person animations are picked by the `gamedata\playeranim` scripts, like in game. The stock ones come with APE+.
+- `[weaponpreview] enabled=0` in APEPlus.ini turns it off.
 
 ## Look
 
@@ -35,7 +46,7 @@ Fixes and improvements for APE, the Black Ops III Asset Property Editor. Nothing
 
 ## Settings
 
-Most of the above is set in View > Preferences. The rest lives in `APEPlus.ini` next to `APEPlus.dll`, with one comment line per key:
+Most of the above is set in View > Preferences. The rest is in the Plugins window (Ctrl+Shift+P, select APE+, Settings) and in `APEPlus.ini` next to `APEPlus.dll`, with one comment line per key:
 
 - `[filter]` the asset tree search
 - `[commit]` the rescan after a changed value
@@ -46,8 +57,9 @@ Most of the above is set in View > Preferences. The rest lives in `APEPlus.ini` 
 - `[startup]` the first material without the freeze
 - `[reload]` the reload after new GDT files appear
 - `[deffiles]` APE+'s own property layouts in `plugins\APEPlus\deffiles` instead of the installed ones
-- `[notesounds]` notetrack sounds in the Preview window
-- `[notefx]` notetrack fx in the Preview window
+- `[notesounds]` sounds in the Preview window (`enabled` is the speaker button)
+- `[notefx]` fx in the Preview window (`enabled` is the spark button)
+- `[weaponpreview]` the weapon preview
 - `[xanimpreview]` the viewmodel and attach fixes in the Preview window
 - `[actionlog]` the action log and how much of it goes into problem reports
 - `[colorpicker]` the Select Color extras

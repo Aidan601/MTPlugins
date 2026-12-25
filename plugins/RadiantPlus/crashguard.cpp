@@ -243,7 +243,7 @@ namespace
         if (pausedTick) g_timerStop(timer);
         int shown = 0;
         for (;;) { const int c = ShowCursor(TRUE); ++shown; if (c >= 0 || shown >= 8) break; }
-        const int r = MessageBoxA(GetActiveWindow(), text, "Radiant internal check failed (Radiant+ crash guard)",
+        const int r = MessageBoxA(GetActiveWindow(), text, "Radiant crashed",
                                   MB_YESNO | MB_ICONERROR | MB_TASKMODAL | MB_SETFOREGROUND | MB_DEFBUTTON1);
         for (int i = 0; i < shown; ++i) ShowCursor(FALSE);
         if (pausedTick) g_timerStart(timer);
@@ -274,13 +274,14 @@ namespace
         if (g_assertMode == ASSERT_RADIANT) return g_origAssert(file, line, kind, expr, "%s", msg);
         if (g_assertMode == ASSERT_CONTINUE) return 1;
         if (InterlockedCompareExchange(&g_inAssertBox, 1, 0) != 0) return 1;      // an assert while the box is up: continue
+        const char* base = file ? file : "?";
+        for (const char* c = base; *c; ++c) if (*c == '\\' || *c == '/') base = c + 1;
         char text[2048];
         _snprintf(text, sizeof text - 1,
-                  "Radiant hit an internal check and would normally crash here.\n\n%s\n%s:%u\n%s\n\n"
-                  "Yes: keep working. Save your map under a new name soon, then restart Radiant.\n"
-                  "No: exit Radiant now (unsaved work is lost, as before).\n\n"
-                  "Logged by the Radiant+ plugin (RadiantPlugins.log).",
-                  expr ? expr : "?", file ? file : "?", line, msg);
+                  "Radiant has crashed.\n\n%s (%s:%u)\n\n"
+                  "Would you like to save your work before Radiant closes?\n\n"
+                  "Details are in RadiantPlugins.log.",
+                  msg[0] ? msg : (expr ? expr : "?"), base, line);
         text[sizeof text - 1] = 0;
         const bool go = AskContinue(text);
         InterlockedExchange(&g_inAssertBox, 0);

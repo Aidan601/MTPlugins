@@ -29,6 +29,8 @@ std::string BoneParents(void* entry);
 // While anim `top` plays, the bones it does not move take anim `base` (a pt_ torso anim over a pb_ body anim). Main thread.
 bool SetLayer(const std::string& top, const std::string& base);
 void ClearLayers();
+// While set, a model attached to an animated entry does not play its anim (a world gun under a player anim). Main thread.
+void SetAttachStill(bool still);
 // ADS as the game's viewmodel tree blends it: per bone, the playing anim at weight 1 (its root bones left out, as the converter
 // drops them) and the ADS Up and Down anims at their weights and times (0 to 1). Tracks, when given, replace an ADS anim's
 // own (the export's bones local to their nearest exported ancestor, as the linker builds them). Main thread.
@@ -37,6 +39,8 @@ using AdsTracks = std::unordered_map<std::string, std::vector<AdsKey>>;   // low
 bool SetAds(const std::string& up, float upWeight, float upTime, const AdsTracks* upTracks,
             const std::string& down, float downWeight, float downTime, const AdsTracks* downTracks);
 void ClearAds();
+// Off: ADS nodes join the playing anim as 1P ADS does. On: a crossfade, the playing anim keeps 1 - the node weights. Main thread.
+void SetAdsLerp(bool on);
 // The entry model's bones with their parent's name (lower case, "" above the root). Main thread.
 bool Hierarchy(void* entry, std::vector<std::pair<std::string, std::string>>& out);
 // Handles "xanimpreview [status|on|off|frame <n>]", false when the command is not ours.

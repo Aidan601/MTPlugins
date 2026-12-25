@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Builds the installer's wizard images, the setup icon and the host's About logo from the logo in assets/.
+"""Builds the installer's wizard images, the setup icon and the host's About logo from the logo in assets/,
+each picture (not the icon) also in a December version, and the three programs' December icons (festive.py).
 Usage (WSL): python3 tools/make_branding.py"""
+import math
 import os
-from PIL import Image
+import random
+from PIL import Image, ImageDraw
+import festive
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LOGO = os.path.join(REPO, "assets", "logo.png")            # square, icons above the wordmark
@@ -33,30 +37,55 @@ def fit(src, size):
     return src.resize((size, size), Image.LANCZOS)
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    logo = Image.open(LOGO).convert("RGBA")
-    icons = Image.open(ICONS).convert("RGBA")
+def snowfall(img):
+    """Still flakes and a snow bank at the bottom of the welcome panel."""
+    k, rng = 4, random.Random(5)
+    layer = Image.new("RGBA", (img.width * k, img.height * k), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    unit = img.width * k / 164
+    for _ in range(95):
+        x, y, r = rng.random() * layer.width, rng.random() * layer.height, rng.choice((0.5, 0.7, 0.9, 1.3)) * unit
+        d.ellipse((x - r, y - r, x + r, y + r), fill=(235, 242, 255, rng.randint(90, 210)))
+    for color, base, wave in (((150, 172, 204, 255), 0.93, 0.013), ((236, 243, 253, 255), 0.95, 0.010)):
+        top = [(x, layer.height * (base + wave * math.sin(x / (21 * unit) + base * 40) + wave * 0.5 * math.sin(x / (9 * unit)))) for x in range(0, layer.width + 1, k)]
+        d.polygon(top + [(layer.width, layer.height), (0, layer.height)], fill=color)
+    img.alpha_composite(layer.resize(img.size, Image.LANCZOS))
+
+
+def pictures(logo, icons, wide, december):
+    tag = "festive-" if december else ""
     large, small = [], []
     for w, h in LARGE:
         img = gradient(w, h).convert("RGBA")
+        if december:
+            snowfall(img)
         s = round(w * 0.96)
         img.alpha_composite(fit(logo, s), ((w - s) // 2, round(h * 0.30 - s / 2)))
-        name = f"wizard-{w}x{h}.bmp"
+        name = f"wizard-{tag}{w}x{h}.bmp"
         img.convert("RGB").save(os.path.join(OUT, name))
         large.append(name)
     for w, h in SMALL:
         img = Image.new("RGBA", (w, h), (255, 255, 255, 255))
         s = min(w, h)
         img.alpha_composite(fit(icons, s), ((w - s) // 2, (h - s) // 2))
-        name = f"wizard-small-{w}x{h}.bmp"
+        name = f"wizard-small-{tag}{w}x{h}.bmp"
         img.convert("RGB").save(os.path.join(OUT, name))
         small.append(name)
-    icons.save(os.path.join(OUT, "MTPlugins.ico"), sizes=[(s, s) for s in ICO_SIZES])
-    wide = Image.open(WIDE).convert("RGBA")
     wide = wide.crop(wide.getbbox())
     h = round(wide.height * ABOUT_WIDTH / wide.width)
-    wide.resize((ABOUT_WIDTH, h), Image.LANCZOS).save(os.path.join(OUT, "MTPlugins-logo.png"))
+    wide.resize((ABOUT_WIDTH, h), Image.LANCZOS).save(os.path.join(OUT, "MTPlugins-logo-festive.png" if december else "MTPlugins-logo.png"))
+    return large, small
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    logo = Image.open(LOGO).convert("RGBA")
+    icons = Image.open(ICONS).convert("RGBA")
+    wide = Image.open(WIDE).convert("RGBA")
+    large, small = pictures(logo, icons, wide, False)
+    pictures(*(festive.decorate(img, os.path.basename(path)) for img, path in ((logo, LOGO), (icons, ICONS), (wide, WIDE))), True)
+    festive.icon_files(os.path.join(REPO, "assets"), os.path.join(REPO, "src"))
+    icons.save(os.path.join(OUT, "MTPlugins.ico"), sizes=[(s, s) for s in ICO_SIZES])
     print("WizardImageFile=" + ",".join("images\\" + n for n in large))
     print("WizardSmallImageFile=" + ",".join("images\\" + n for n in small))
 

@@ -3,6 +3,7 @@
 namespace net { struct Message; }
 namespace assets
 {
+    void TrimStore();                 // plugin load: the received-file cache back under its limits
     void Start(bool host);
     void Stop();
     // Main thread, session over: ask once whether to keep streamed assets (saved to teamcreate_assets), then Stop.

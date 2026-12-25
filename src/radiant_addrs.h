@@ -47,6 +47,7 @@ namespace rt
     // Pending view-redraw bitmask: 0x1 = 3D camera view, 0x2 = 2D grid views. RoutineProcessing sets 0x101 every frame,
     // so the 3D view redraws continuously and the 2D views only when marked dirty.
     constexpr uintptr_t g_redrawFlags = 0x1444C656C;   // int
+    constexpr uintptr_t g_prefMaxFps  = 0x1453A1D10;   // float, Preferences > Camera > Max FPS, 0 = no limit
     constexpr unsigned  kRedraw3D     = 0x1;
     constexpr unsigned  kRedraw2D     = 0x2;
     // "Update XY on drag" pref (CamXYUpdate, prefs block 0x1453A1C20 + 0x8C): camera drags also mark the 2D views dirty (0x3)
@@ -62,6 +63,15 @@ namespace rt
     // __int64 CXYWnd::XY_Draw(CXYWnd* this, __int64* viewport)
     constexpr uintptr_t CXYWnd_XY_Draw = 0x140C2E3E0;
     constexpr uintptr_t CCamWnd_OnRender = 0x14024F080;
+    constexpr size_t    kCamOnRenderSize = 0x1C9;
+    constexpr uintptr_t CamSceneDone     = 0x1409B6760;          // void (): GBuffer debug views, Cam_Draw's only call between the scene's post chain and the helper lines
+    constexpr uintptr_t g_camColorTarget = 0x145584A80;          // the camera view's color target
+    constexpr uintptr_t g_camDepthTarget = 0x145584990;          // the camera view's depth target
+    constexpr uintptr_t g_d3dContext     = 0x145574210;          // ID3D11DeviceContext*
+    constexpr size_t    off_ColorTarget_Views = 32;              // { ID3D11RenderTargetView*, ? }[mips]
+    constexpr size_t    off_DepthTarget_View  = 16;              // ID3D11DepthStencilView*
+    constexpr size_t    off_CamWnd_FitRect    = 3748;            // int[6]: x y, end x y, w h of the 16:9 game view rectangle
+    constexpr size_t    off_CamWnd_ViewProj   = 6800;            // float[16]: clip = position * m, the last draw's
     // Cam view HUD text, called from CCamWnd::OnRender after the 3D scene: (CCamWnd* this, ?, int w, int h)
     constexpr uintptr_t CCamWnd_DrawHud = 0x1402488A0;
     constexpr size_t    off_CamWnd_HudW = 200;          // int: pane size the HUD lays out in
@@ -200,6 +210,9 @@ namespace rt
     constexpr uintptr_t QuestionBox         = 0x140D337C0;
     constexpr uintptr_t str_LightingChanged = 0x14264DA20;   // the text of that question (.rdata)
 
+    // ---- Sys_Printf: void (const char* fmt, ...), Radiant's console line: Documents\Radiant.log and the Output pane ----
+    constexpr uintptr_t Sys_Printf          = 0x140D33210;
+
     // --- undo (undo.cpp) --------------------------------------------------------------
     constexpr uintptr_t Undo_Start    = 0x140C17B40;
     constexpr uintptr_t Undo_AddBrush = 0x140C16660;
@@ -220,6 +233,7 @@ namespace rt
 
     // --- globals ----------------------------------------------------------------------
     constexpr uintptr_t g_currentMapName = 0x14521ED20;   // char[] "Str1": path of the open map ("unnamed.map" when none)
+    constexpr uintptr_t g_signatureDb    = 0x145418E58;   // sqlite3*: ToolsGfx\filesignature.db, the file hash cache (TeamCreate writes rows through it)
     constexpr uintptr_t g_modified       = 0x14521EB94;   // int: 0 clean, 1 dirty, 2 after save-selected
     constexpr uintptr_t g_prefabDepth    = 0x14521EB9C;   // int "gPrefabStackLevel": 0 = editing the top-level map, max 16
     constexpr uintptr_t g_prefabStack    = 0x14521F320;   // 16 entries x 2936 bytes: +0 int modified, +4 char name[] of the map that was left, +1096 its entity list, +1728 its world object

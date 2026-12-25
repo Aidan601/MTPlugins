@@ -87,13 +87,17 @@ xcopy /y /i /d "$(ProjectDir)deffiles" "$(SolutionDir)build\$(Configuration)\plu
     <ClCompile Include="colorpicker.cpp" />
     <ClCompile Include="crashguard.cpp" />
     <ClCompile Include="filesearch.cpp" />
+    <ClCompile Include="gdtfolders.cpp" />
     <ClCompile Include="vcache.cpp" />
     <ClCompile Include="notesounds.cpp" />
     <ClCompile Include="notefx.cpp" />
+    <ClCompile Include="previewbar.cpp" />
     <ClCompile Include="previewfix.cpp" />
     <ClCompile Include="weaponpreview.cpp" />
     <ClCompile Include="xanimbin.cpp" />
+    <ClCompile Include="playeranim.cpp" />
     <ClCompile Include="fxplayer.cpp" />
+    <ClCompile Include="settingslist.cpp" />
     <ClCompile Include="..\common\themeicons.cpp" />
     <ClCompile Include="..\common\themeeditor.cpp" />
     <ClCompile Include="..\common\discordrpc.cpp" />
@@ -104,6 +108,8 @@ xcopy /y /i /d "$(ProjectDir)deffiles" "$(SolutionDir)build\$(Configuration)\plu
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\sdk\modtools_plugin.h" />
+    <ClInclude Include="settingslist.h" />
+    <ClInclude Include="..\common\settingstable.h" />
     <ClInclude Include="..\common\themeicons.h" />
     <ClInclude Include="..\common\themeeditor.h" />
     <ClInclude Include="..\common\colorextras.h" />
@@ -111,12 +117,15 @@ xcopy /y /i /d "$(ProjectDir)deffiles" "$(SolutionDir)build\$(Configuration)\plu
     <ClInclude Include="colorpicker.h" />
     <ClInclude Include="crashguard.h" />
     <ClInclude Include="filesearch.h" />
+    <ClInclude Include="gdtfolders.h" />
     <ClInclude Include="vcache.h" />
     <ClInclude Include="notesounds.h" />
     <ClInclude Include="notefx.h" />
+    <ClInclude Include="previewbar.h" />
     <ClInclude Include="previewfix.h" />
     <ClInclude Include="weaponpreview.h" />
     <ClInclude Include="xanimbin.h" />
+    <ClInclude Include="playeranim.h" />
     <ClInclude Include="fxplayer.h" />
     <ClInclude Include="..\..\sdk\modtools_plugin.hpp" />
   </ItemGroup>

@@ -65,6 +65,26 @@ namespace rp
         if (n < sizeof buf) return std::string(buf, n);
         std::string s(n, '\0'); host->ui->EditText(edit, &s[0], n + 1); return s;
     }
+    // The canvas functions (CreateCanvas ... CanvasSetCursor, host 1.3.0) are there
+    inline bool HasSettings() { return Has(&host->ShowSettings) && host->RegisterSettings && host->ShowSettings; }
+    // One row of a RegisterSettings list: rp::Setting(MODTOOLS_SETTING_BOOL, "fps", "uncap", "1", "Uncap the frame rate", "tooltip", "Frame rate")
+    inline ModToolsSetting Setting(int type, const char* section, const char* key, const char* def, const char* label, const char* tooltip = nullptr,
+                                   const char* group = nullptr, uint32_t flags = 0, double minimum = 0, double maximum = 0, const char* choices = nullptr)
+    {
+        ModToolsSetting s{};
+        s.size = sizeof s; s.type = type; s.flags = flags; s.section = section; s.key = key; s.def = def; s.label = label;
+        s.tooltip = tooltip; s.group = group; s.choices = choices; s.minimum = minimum; s.maximum = maximum;
+        return s;
+    }
+    inline bool HasCanvas() { return Has(&host->CanvasSetCursor) && host->CreateCanvas && host->CanvasSetCursor; }
+    // QPlainTextEdit, QTextEdit or QLineEdit text, "" on a host without ui->PlainText
+    inline std::string PlainText(ModToolsWidget edit)
+    {
+        if (!HasUi(&host->ui->PlainText)) return std::string();
+        char buf[1024]; size_t n = host->ui->PlainText(edit, buf, sizeof buf);
+        if (n < sizeof buf) return std::string(buf, n);
+        std::string s(n, '\0'); host->ui->PlainText(edit, &s[0], n + 1); return s;
+    }
     inline std::string EntityGuid(ModToolsEntity e) { char g[40] = {}; return host->EntityGuid(self, e, g) ? std::string(g) : std::string(); }
     inline std::string BrushGuid(ModToolsBrush b)   { char g[40] = {}; return host->BrushGuid(self, b, g) ? std::string(g) : std::string(); }
     inline bool WriteEntityText(ModToolsEntity e, std::string& out)

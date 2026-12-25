@@ -21,6 +21,7 @@
 #include "render.h"
 #include "plugins.h"
 #include "config.h"
+#include "bench.h"
 #include "log.h"
 #include "radiant_addrs.h"
 
@@ -2923,6 +2924,7 @@ float4 PS(PSIn i) : SV_Target { return i.col; }
     HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
     {
         ProbeNativeDeviceFromSwapChain(sc);
+        bench::NoteSwapChain(sc);
         render::View view; bool draw; int captureXY = -1;
         {
             std::lock_guard<std::mutex> lock(g_mutex);

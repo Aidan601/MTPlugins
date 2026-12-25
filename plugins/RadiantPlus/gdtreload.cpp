@@ -139,10 +139,34 @@ namespace
         SetEvent(g_wake);
     }
 
+    // Test ("gdtreload probe"): one small query on the main thread at every browser check, the longest wait is reported.
+    using SqlitePrepareFn = int (*)(void*, const char*, int, void**, const char**);
+    SqlitePrepareFn g_sqlitePrepare = nullptr;
+    SqliteStepFn g_sqliteFinalize = nullptr;
+    bool g_probe = false;
+    double g_probeMaxMs = 0;
+    unsigned g_probes = 0;
+    void Probe(const std::string& uri)
+    {
+        const uint64_t lastStep = g_lastMainStepMs;     // the probe must not look like the user's own queries
+        void* stmt = nullptr;
+        void* db = OpenKeepAlive(uri);
+        if (!db) return;
+        const double t0 = NowMs();
+        if (g_sqlitePrepare(db, "SELECT count(*) FROM sqlite_master", -1, &stmt, nullptr) == 0) g_oSqliteStep(stmt);
+        if (stmt) g_sqliteFinalize(stmt);
+        const double ms = NowMs() - t0;
+        g_sqliteClose(db);
+        ++g_probes;
+        g_lastMainStepMs = lastStep;
+        if (ms > g_probeMaxMs) { g_probeMaxMs = ms; if (ms > 50) rp::Log("gdtreload: probe query took %.0f ms", ms); }
+    }
+
     // After the asset browsers closed their connection to an old entry, the worker may free its copies.
     bool __fastcall hk_QtDbCheck(void* obj)
     {
         const bool open = g_oQtDbCheck(obj);
+        if (g_probe && open && !g_stopping) Probe(StdString(reinterpret_cast<void*>(kQtDbName)));
         if (open || g_stopping) return open;
         const std::string name = StdString(reinterpret_cast<void*>(kQtDbName));
         if (name.empty()) return open;
@@ -194,6 +218,83 @@ namespace
         return ok;
     }
 
+    // ---- SQLite's page blocks freed after its lock ----
+    // A close frees every page under SQLite's one page cache mutex. The worker's close only collects the blocks
+    // (sqlite64r's import of free is patched for that long), they are freed once SQLite let go of the mutex.
+    using FreeFn = void (__cdecl*)(void*);
+    constexpr size_t kDeferMax = 1 << 20;       // blocks, a full list frees the rest at once
+    constexpr size_t kFreeBatch = 2048;         // blocks between two breaks, the process heap is shared with the main thread
+    void** g_freeSlot = nullptr;
+    FreeFn g_oFree = nullptr;
+    void** g_blocks = nullptr;                  // worker thread only
+    size_t g_blockCount = 0, g_lastBlocks = 0;
+    volatile DWORD g_deferTid = 0;
+    volatile LONG g_inFree = 0;
+    bool g_defer = true;                        // [gdtdb] defer_free
+
+    void __cdecl hk_Free(void* p)
+    {
+        InterlockedIncrement(&g_inFree);
+        if (p && g_deferTid == GetCurrentThreadId() && g_blockCount < kDeferMax) g_blocks[g_blockCount++] = p;
+        else g_oFree(p);
+        InterlockedDecrement(&g_inFree);
+    }
+    bool WriteSlot(void** slot, void* value)
+    {
+        DWORD old = 0;
+        if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return false;
+        InterlockedExchangePointer(slot, value);
+        VirtualProtect(slot, sizeof(void*), old, &old);
+        return true;
+    }
+    void** ImportSlot(HMODULE m, const char* dll, const char* name)
+    {
+        char* base = reinterpret_cast<char*>(m);
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (!dir.VirtualAddress) return nullptr;
+        for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; ++imp)
+        {
+            if (_stricmp(base + imp->Name, dll) != 0 || !imp->OriginalFirstThunk) continue;
+            auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
+            auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
+            for (; names->u1.AddressOfData; ++names, ++slots)
+                if (!IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)
+                    && strcmp(reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData)->Name, name) == 0)
+                    return reinterpret_cast<void**>(&slots->u1.Function);
+        }
+        return nullptr;
+    }
+    void SetupDefer(HMODULE sq)
+    {
+        HMODULE crt = GetModuleHandleW(L"msvcr110.dll");
+        g_freeSlot = ImportSlot(sq, "msvcr110.dll", "free");
+        if (!g_freeSlot || !crt || *g_freeSlot != reinterpret_cast<void*>(GetProcAddress(crt, "free"))) { g_freeSlot = nullptr; return; }
+        g_oFree = reinterpret_cast<FreeFn>(*g_freeSlot);
+        g_blocks = static_cast<void**>(VirtualAlloc(nullptr, kDeferMax * sizeof(void*), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!g_blocks) g_freeSlot = nullptr;
+    }
+    // Worker thread. Returns the ms inside sqlite3_close_v2, the time a query of the main thread can have to wait.
+    double CloseDeferred(void* db)
+    {
+        const bool defer = g_defer && g_freeSlot;
+        g_blockCount = 0;
+        if (defer) { g_deferTid = GetCurrentThreadId(); WriteSlot(g_freeSlot, reinterpret_cast<void*>(&hk_Free)); }
+        const double t0 = NowMs();
+        g_sqliteClose(db);
+        const double ms = NowMs() - t0;
+        if (!defer) return ms;
+        g_deferTid = 0;
+        WriteSlot(g_freeSlot, reinterpret_cast<void*>(g_oFree));
+        for (size_t i = 0; i < g_blockCount; ++i)
+        {
+            g_oFree(g_blocks[i]);
+            if (!g_stopping && (i + 1) % kFreeBatch == 0) Sleep(1);
+        }
+        g_lastBlocks = g_blockCount;
+        return ms;
+    }
+
     // The main thread's SQLite use: the worker's frees hold SQLite's page cache mutex, so they wait for a quiet main thread.
     int hk_SqliteStep(void* stmt)
     {
@@ -243,11 +344,11 @@ namespace
                 const uint64_t waitStart = GetTickCount64();
                 const bool idle1 = WaitMainIdle(waitStart, t.releasedMs);
                 const double t0 = NowMs();
-                if (t.live) g_sqliteClose(t.live);
+                const double lock1 = t.live ? CloseDeferred(t.live) : 0;
                 const double t1 = NowMs();
                 const bool idle2 = WaitMainIdle(waitStart, t.releasedMs);
                 const double t2a = NowMs();
-                if (t.snap) g_sqliteClose(t.snap);
+                const double lock2 = t.snap ? CloseDeferred(t.snap) : 0;
                 const double t2 = NowMs();
                 const double waited = static_cast<double>(GetTickCount64() - waitStart) - (t1 - t0) - (t2 - t2a);
                 EnterCriticalSection(&g_cs);
@@ -255,8 +356,8 @@ namespace
                 g_lastWorkerMs = (t1 - t0) + (t2 - t2a);
                 g_workerMs += g_lastWorkerMs;
                 LeaveCriticalSection(&g_cs);
-                rp::Log("gdtreload: worker freed %s in %.0f ms and %s in %.0f ms after waiting %.0f ms for a quiet main thread%s%s",
-                        t.liveUri.c_str(), t1 - t0, t.snapUri.c_str(), t2 - t2a, waited,
+                rp::Log("gdtreload: worker freed %s in %.0f ms and %s in %.0f ms after waiting %.0f ms for a quiet main thread, SQLite locked for %.0f and %.0f ms%s%s",
+                        t.liveUri.c_str(), t1 - t0, t.snapUri.c_str(), t2 - t2a, waited, lock1, lock2,
                         idle1 && idle2 ? "" : " (gave up waiting)",
                         t.released ? "" : " (browsers had not let go, Radiant frees that one when they do)");
             }
@@ -277,12 +378,16 @@ void Setup()
 {
     g_offload = rp::host->ConfigGetInt(rp::self, "gdtdb", "offload", 1) != 0;
     g_quietMs = rp::host->ConfigGetInt(rp::self, "gdtdb", "quiet_ms", 2000);
+    g_defer = rp::host->ConfigGetInt(rp::self, "gdtdb", "defer_free", 1) != 0;
     InitializeCriticalSection(&g_cs);
     HMODULE sq = GetModuleHandleW(L"sqlite64r.dll");
     if (sq)
     {
         g_sqliteOpen = reinterpret_cast<SqliteOpenFn>(GetProcAddress(sq, "sqlite3_open_v2"));
         g_sqliteClose = reinterpret_cast<SqliteCloseFn>(GetProcAddress(sq, "sqlite3_close_v2"));
+        g_sqlitePrepare = reinterpret_cast<SqlitePrepareFn>(GetProcAddress(sq, "sqlite3_prepare_v2"));
+        g_sqliteFinalize = reinterpret_cast<SqliteStepFn>(GetProcAddress(sq, "sqlite3_finalize"));
+        SetupDefer(sq);
     }
     HANDLE monitor = *At<HANDLE*>(kMonitorThread);
     g_monitorTid = monitor ? GetThreadId(monitor) : 0;
@@ -318,6 +423,10 @@ void Shutdown()
         CloseHandle(g_thread);
         g_thread = nullptr;
     }
+    // another thread can still be in hk_Free for a few instructions after the slot was put back
+    for (int i = 0; i < 40 && g_inFree; ++i) Sleep(10);
+    Sleep(20);
+    if (g_blocks) { VirtualFree(g_blocks, 0, MEM_RELEASE); g_blocks = nullptr; }
     if (g_wake) { CloseHandle(g_wake); g_wake = nullptr; }
     if (g_stop) { CloseHandle(g_stop); g_stop = nullptr; }
     DeleteCriticalSection(&g_cs);
@@ -337,6 +446,8 @@ bool Command(const std::string& command, std::string& reply)
         g_quietMs = atoi(arg.c_str() + 6);
         rp::host->ConfigSet(rp::self, "gdtdb", "quiet_ms", std::to_string(g_quietMs).c_str());
     }
+    else if (arg == "defer 0" || arg == "defer 1") g_defer = arg.back() == '1';   // test: not saved
+    else if (arg == "probe 1" || arg == "probe 0") { g_probe = arg.back() == '1' && g_stepHooked && g_sqlitePrepare && g_sqliteFinalize; if (g_probe) { g_probeMaxMs = 0; g_probes = 0; } }
     else if (arg == "fire")      // test: ask Radiant's loader for a reload without touching gdt.db
     {
         HANDLE ev = *At<HANDLE*>(kStartEvent);
@@ -352,6 +463,8 @@ bool Command(const std::string& command, std::string& reply)
              g_reloads, g_mainMs, g_lastMainMs, g_workerFrees, g_workerMs, g_lastWorkerMs, g_coalesced, static_cast<unsigned>(g_pending.size()));
     LeaveCriticalSection(&g_cs);
     reply = buf;
+    reply += std::string("  page blocks freed ") + (!g_freeSlot ? "by SQLite (free not found)" : g_defer ? "after SQLite's lock" : "by SQLite") + ", last " + std::to_string(g_lastBlocks) + " blocks\n";
+    if (g_probes) reply += "  probe: " + std::to_string(g_probes) + " main-thread queries, longest " + std::to_string(static_cast<int>(g_probeMaxMs)) + " ms\n";
     return true;
 }
 }

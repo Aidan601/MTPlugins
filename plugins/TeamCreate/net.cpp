@@ -38,6 +38,7 @@ namespace
     {
         // Asset definitions and converted-file lists are bulk too (a material definition is about 16 KB)
         if (type == net::MSG_ASSET_CHUNK || type == net::MSG_ASSET_CHUNK_Z || type == net::MSG_ASSET_MANIFEST || type == net::MSG_ASSET_CONVERTED) return 1;
+        if (type == net::MSG_BLOB_DATA) return 1;
         if (type == net::MSG_ZONE_CHUNK || type == net::MSG_ZONE_MANIFEST || type == net::MSG_ZONE_MANIFEST2) return 1;   // Join Host download
         if (type == net::MSG_LOG_LINES || type == net::MSG_FILE || type == net::MSG_FILE_PART) return 2;
         return 0;
@@ -214,9 +215,9 @@ namespace
                     }
                     if (m.type == net::MSG_PEER_COLOR) { net::Reader r(m.payload); uint32_t color = r.u32(); if (r.ok) c->color = color; }   // for later joiners
                     if (m.type == net::MSG_MAP_INFO) { net::Reader r(m.payload); std::string map = r.str(); if (r.ok) c->map = map; }
-                    // Asset offers and pulls, zone sync requests (zonesync.cpp) and direct link endpoints end at the host
+                    // Asset offers and pulls, zone sync requests (zonesync.cpp), direct link endpoints and file transfers (blobs.cpp) end at the host
                     if ((m.type < net::MSG_ASSET_MANIFEST || m.type > net::MSG_ASSET_CONVERTED) && (m.type < net::MSG_ZONE_REQUEST || m.type > net::MSG_ZONE_ANNOUNCE) &&
-                        (m.type < net::MSG_DIRECT_OFFER || m.type > net::MSG_DIRECT_PUNCH))
+                        (m.type < net::MSG_DIRECT_OFFER || m.type > net::MSG_BLOB_LINK))
                         BroadcastFrame(Frame(m.type, m.from, m.payload), c->peerId);
                 }
                 else if (m.type == net::MSG_BYE)

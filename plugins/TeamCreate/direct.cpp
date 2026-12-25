@@ -1,5 +1,5 @@
 // Direct link (direct.h). Host: one server thread opens a TCP port on the router (UPnP) or, without one, meets each client
-// halfway from the listener's public endpoint (STUN, TCP hole punching). A link proves the session token, then asks for blocks (zonesync.cpp answers).
+// halfway from the listener's public endpoint (STUN, TCP hole punching). A link proves the session token, then asks for blocks (zonesync.cpp and blobs.cpp answer).
 // Threads: the server thread is joined by HostStop(true), link threads are detached and counted, the server waits for them.
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -10,6 +10,7 @@
 #include <mutex>
 #include <thread>
 #include <set>
+#include <map>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -43,7 +44,7 @@ namespace
     std::vector<std::pair<std::string, uint16_t>> g_punches;   // g_m: endpoints to dial
     direct::Offer g_offer;                 // g_m
     std::string g_status = "off";          // g_m
-    direct::Serve g_serve;                 // g_m
+    std::map<uint16_t, direct::Serve> g_serves;   // g_m, by request type
     direct::OfferFn g_send;                // g_m
 
     // Radiant exits without OnUnload: a joinable thread at static destruction would terminate the process.
@@ -406,18 +407,20 @@ namespace
         {
             SetTimeouts(s, 15000, 60000);
             uint16_t type = 0; std::vector<uint8_t> payload;
-            std::string token; direct::Serve serve;
-            { std::lock_guard<std::mutex> lock(g_m); token = g_offer.token; serve = g_serve; }
+            std::string token;
+            { std::lock_guard<std::mutex> lock(g_m); token = g_offer.token; }
             bool ok = direct::ReadFrame(s, type, payload, 256) && type == net::MSG_DIRECT_HELLO;
             if (ok) { net::Reader r(payload); const std::string got = r.blob(); ok = r.ok && got.size() == token.size() && !token.empty() && memcmp(got.data(), token.data(), token.size()) == 0; }
             if (ok) { net::Writer w; w.u8(1); ok = direct::SendFrame(s, net::MSG_DIRECT_HELLO, w.buf); }
             if (ok) LOG("direct: a peer opened its link");
             SetTimeouts(s, 120000, 60000);
             uint64_t served = 0;
-            while (ok && !g_stop && serve)
+            while (ok && !g_stop)
             {
-                uint16_t replyType = 0; std::vector<uint8_t> reply;
-                if (!direct::ReadFrame(s, type, payload, kMaxRequest) || !serve(type, payload, replyType, reply) || !direct::SendFrame(s, replyType, reply)) break;
+                uint16_t replyType = 0; std::vector<uint8_t> reply; direct::Serve serve;
+                if (!direct::ReadFrame(s, type, payload, kMaxRequest)) break;
+                { std::lock_guard<std::mutex> lock(g_m); auto it = g_serves.find(type); if (it != g_serves.end()) serve = it->second; }
+                if (!serve || !serve(type, payload, replyType, reply) || !direct::SendFrame(s, replyType, reply)) break;
                 served += reply.size();
             }
             if (ok) LOG("direct: a peer's link closed (%.1f MB sent)", served / 1048576.0);
@@ -538,7 +541,8 @@ namespace direct
         return b[0] != 0 && b[0] < 224 && !(b[0] == 169 && b[1] == 254) && !(b[0] == 100 && b[1] >= 64 && b[1] <= 127);
     }
 
-    void HostEnsure(Serve serve, OfferFn send)
+    void AddServe(uint16_t type, Serve serve) { std::lock_guard<std::mutex> lock(g_m); g_serves[type] = std::move(serve); }
+    void HostEnsure(OfferFn send)
     {
         std::lock_guard<std::mutex> lock(g_m);
         if (g_thread.joinable())
@@ -562,7 +566,7 @@ namespace direct
             g_status = "not available: no listening port on this PC";
             return;
         }
-        g_listen = s; g_port = ntohs(addr.sin_port); g_serve = std::move(serve); g_send = std::move(send);
+        g_listen = s; g_port = ntohs(addr.sin_port); g_send = std::move(send);
         g_offer = Offer{}; g_offer.token = Token();
         g_ready = false; g_punch = false; g_stop = false; g_done = false;
         g_asks.clear(); g_punches.clear();

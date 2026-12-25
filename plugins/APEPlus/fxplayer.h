@@ -29,6 +29,8 @@ using SoundFn = void (*)(const std::string& alias, int mode);
 void SetSoundSink(SoundFn fn);
 // Paused: the loops stop and nothing starts, the particles keep their place. Resumed: the live loops start again.
 void PauseSounds(bool paused);
+// Starts the live loops again after their voices were stopped from outside.
+void RestartSounds();
 // The anchor's transform for this frame (tag_flash of the gun). APE main thread.
 void SetAnchor(int anchor, const Xform& x);
 // The preview camera of this frame (camera origin, three axes, tan of the half height and width) and its window.

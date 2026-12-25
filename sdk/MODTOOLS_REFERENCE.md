@@ -352,6 +352,9 @@ apeMainWindow
 The host has no address helper for the launcher. You rarely need one: the source shows every widget and step, and
 the window is plain Qt (`host->MainWindow`, `host->MenuEntries`, `host->TriggerMenuAction`).
 
+- The output pane is the main window's only `QPlainTextEdit`: `ui->FindChild(NULL, "QPlainTextEdit", 0)`, text with
+  `ui->PlainText` (MTPlugins 1.2.0 and newer). It holds the stdout of every step run since the launcher started.
+
 ### How a build runs
 
 - Each ticked step runs as a child process started through `QProcess`, which ends in `CreateProcessW`. The

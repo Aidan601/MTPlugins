@@ -94,6 +94,13 @@
     <ClCompile Include="browse.cpp" />
     <ClCompile Include="update.cpp" />
     <ClCompile Include="support.cpp" />
+    <ClCompile Include="festive.cpp" />
+    <ClCompile Include="festive_shortcuts.cpp" />
+    <ClCompile Include="bench.cpp" />
+    <ClCompile Include="dof.cpp" />
+    <ClCompile Include="canvas.cpp" />
+    <ClCompile Include="theme.cpp" />
+    <ClCompile Include="settings.cpp" />
     <ClCompile Include="app.cpp" />
     <ClCompile Include="ape.cpp" />
     <ClCompile Include="ape_gdtscan.cpp" />
@@ -120,6 +127,13 @@
     <ClInclude Include="browse.h" />
     <ClInclude Include="update.h" />
     <ClInclude Include="support.h" />
+    <ClInclude Include="festive.h" />
+    <ClInclude Include="bench.h" />
+    <ClInclude Include="dof.h" />
+    <ClInclude Include="canvas.h" />
+    <ClInclude Include="theme.h" />
+    <ClInclude Include="settings.h" />
+    <ClInclude Include="settingsfile.h" />
     <ClInclude Include="version.h" />
     <ClInclude Include="app.h" />
     <ClInclude Include="ape.h" />

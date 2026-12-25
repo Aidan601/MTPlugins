@@ -153,7 +153,8 @@ namespace linkskip
         loc.gdtDb = job.gdtDb;
         loc.statePath = job.stateDir + L"\\" + job.map + L"_" + job.language + L".txt";
         size_t locChecked = 0;
-        const std::string locWhy = localized::Decide(loc, locChecked);
+        std::string locWhy = localized::Decide(loc, locChecked);
+        if (locWhy.empty()) locWhy = localized::SoundFailed(loc);
         if (!locWhy.empty()) return "the localized fastfile needs a link (" + locWhy + ")";
         checked += locChecked;
 
@@ -176,10 +177,10 @@ namespace linkskip
         checked += treeFiles;
 
         soundskip::g_stateDir = job.stateDir;
-        // the tool's language argument is "all" in every observed link, the link's own language is tried first
+        // the main link converts "all", its localized child the link's language (localized::Decide and SoundFailed cover that one)
         soundskip::State snd;
-        if (!snd.Load(job.stateDir + L"\\" + job.map + L"_snd_" + job.language + L".txt") &&
-            !snd.Load(job.stateDir + L"\\" + job.map + L"_snd_all.txt"))
+        if (!snd.Load(job.stateDir + L"\\" + job.map + L"_snd_all.txt") &&
+            !snd.Load(job.stateDir + L"\\" + job.map + L"_snd_" + job.language + L".txt"))
             return "no sound conversion recorded by BetterBuild yet";
         if (snd.kv["cmd"].empty()) return "no sound conversion recorded by BetterBuild yet";
         soundskip::Job sj;

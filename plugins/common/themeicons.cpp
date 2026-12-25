@@ -244,6 +244,7 @@ namespace
         std::unordered_map<std::wstring, std::wstring> files;   // key of the editor's path -> the pack's file
     };
     SRWLOCK g_lock = SRWLOCK_INIT;
+    unsigned g_switches = 0;
     Pack* g_pack = nullptr;                    // under g_lock, replaced on the main thread only
     std::atomic<bool> g_live{ false };         // handler registered, a pack in use, not exporting, not exiting
     bool g_registered = false;
@@ -1088,6 +1089,8 @@ namespace
     }
 }
 
+unsigned Switches() { return g_switches; }
+
 void Use(const std::wstring& pack, const std::wstring& logo)
 {
     if (!g_registered) return;
@@ -1112,6 +1115,7 @@ void Use(const std::wstring& pack, const std::wstring& logo)
     Pack* old = g_pack;
     g_pack = next;
     ReleaseSRWLockExclusive(&g_lock);
+    ++g_switches;
     UpdateLive();
     if (old) for (auto& kv : old->files) changed.insert(kv.first);
     if (next) for (auto& kv : next->files) changed.insert(kv.first);

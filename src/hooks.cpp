@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <intrin.h>
 #include <objbase.h>
 #include <shlwapi.h>
 #include <mutex>
@@ -9,6 +10,9 @@
 #include <cstring>
 #include <cmath>
 #include <cstdint>
+#include <cstdarg>
+#include <cstdio>
+#include <vector>
 #include "MinHook.h"
 #include "hooks.h"
 #include "radiant_addrs.h"
@@ -20,6 +24,8 @@
 #include "qt.h"
 #include "ui.h"
 #include "config.h"
+#include "bench.h"
+#include "dof.h"
 #include "log.h"
 #include "hangwatch.h"
 
@@ -31,8 +37,8 @@
 //                               ResolveMapPath, CamWnd
 //   Detours ................... hk_Map_LoadFile, hk_Map_SaveFile, hk_Map_EnterPrefab, hk_Map_LeavePrefab
 //                               (OnMapLoaded, NotifyScope), hk_RoutineProcessing (the main-thread tick),
-//                               hk_Cam_Draw, hk_CamDrawHud, hk_XY_Draw (overlay), hk_QuestionBox (reload
-//                               prompts), SaveCamera, RestoreCamera
+//                               hk_Cam_Draw, hk_CamSceneDone (dof.cpp), hk_CamDrawHud, hk_XY_Draw (overlay), hk_QuestionBox (reload
+//                               prompts), hk_SysPrintf (console mirror), SaveCamera, RestoreCamera
 //   Install ................... Hook, Install (MinHook, after rt::VerifyBinary), Remove
 //   namespace hooks (public, main thread unless noted)
 //     map / scope ............. CurrentMapPath (under g_mutex), CurrentScopePath, Modified, PrefabDepth,
@@ -92,11 +98,14 @@ namespace
     Map_LoadFile_t      o_Map_LoadFile = nullptr;
     using QuestionBox_t = __int64(__fastcall*)(void* parent, const char* text, const char* title, int buttons, int defaultButton);
     QuestionBox_t       o_QuestionBox = nullptr;
+    using SysPrintf_t   = void(__cdecl*)(const char* fmt, ...);
+    SysPrintf_t         o_SysPrintf = nullptr;
     Map_SaveFile_t      o_Map_SaveFile = nullptr;
     RoutineProcessing_t o_RoutineProcessing = nullptr;
     Cam_Draw_t          o_Cam_Draw = nullptr;
     XY_Draw_t           o_XY_Draw = nullptr;
     Cam_Draw_t          o_CamDrawHud = nullptr;
+    void (__fastcall*   o_CamSceneDone)() = nullptr;
     EnterPrefab_t       o_Map_EnterPrefab = nullptr;
     LeavePrefab_t       o_Map_LeavePrefab = nullptr;
     ModelDispatcher_t   o_ModelDispatcher = nullptr;
@@ -670,11 +679,25 @@ namespace
         p.probeView = *Global<char>(rt::g_probeView) != 0;
         p.fovDeg = Func<float(__fastcall*)()>(rt::Cam_GetFov)();   // what this draw projects with
         render::BeginCamView(p);
+        // only OnRender's frames reach the pane, hidden preview frames call Cam_Draw from a plugin
+        const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress()) - rt::Rva(rt::CCamWnd_OnRender);
+        if (caller < rt::kCamOnRenderSize) dof::BeginUserFrame(camWnd);
+        LARGE_INTEGER benchBegin{}, benchEnd{};
+        QueryPerformanceCounter(&benchBegin);
         uint64_t begin = PerfBegin();
         __int64 r = o_Cam_Draw(camWnd, a2, a3, a4);
+        dof::EndUserFrame();
         PerfEnd(MODTOOLS_HOST_PERF_CAM_DRAW, begin);
+        QueryPerformanceCounter(&benchEnd);
+        bench::NoteDraw(3, benchBegin.QuadPart, benchEnd.QuadPart, 0);
         render::EndView();
         return r;
+    }
+
+    void __fastcall hk_CamSceneDone()
+    {
+        o_CamSceneDone();
+        if (dof::Wanted()) dof::RenderScenePoint();
     }
 
     void __fastcall hk_ModelDispatcher(unsigned int a1, BYTE* brushInst, __int64 a3, __int64 a4, __int64 a5, char a6)
@@ -719,9 +742,13 @@ namespace
         memcpy(p.origin, xyWnd + rt::off_XYWnd_Origin, sizeof p.origin);
         p.scale = *reinterpret_cast<float*>(xyWnd + rt::off_XYWnd_Scale);
         render::BeginXYView(p);
+        LARGE_INTEGER benchBegin{}, benchEnd{};
+        QueryPerformanceCounter(&benchBegin);
         uint64_t begin = PerfBegin();
         __int64 r = o_XY_Draw(xyWnd, a2, a3, a4);
         PerfEnd(MODTOOLS_HOST_PERF_XY_DRAW, begin);
+        QueryPerformanceCounter(&benchEnd);
+        bench::NoteDraw(p.type, benchBegin.QuadPart, benchEnd.QuadPart, p.scale);
         if (g_perf.active)
         {
             int index = p.type == 2 ? 0 : p.type == 1 ? 1 : p.type == 0 ? 2 : -1;
@@ -759,6 +786,37 @@ namespace
             return 0x10000;
         }
         return o_QuestionBox(parent, text, title, buttons, defaultButton);
+    }
+
+    // Radiant's console mirrored into this log, so a report carries the console of a session that crashed
+    std::mutex  g_consoleMu;
+    std::string g_consoleLast;
+    int         g_consoleRepeats = 0;
+
+    void __cdecl hk_SysPrintf(const char* fmt, ...)
+    {
+        std::vector<char> buf(32768);
+        va_list ap;
+        va_start(ap, fmt);
+        int n = fmt ? vsnprintf(buf.data(), buf.size(), fmt, ap) : 0;
+        va_end(ap);
+        if (n < 0) n = 0;
+        if (n >= int(buf.size())) n = int(buf.size()) - 1;
+        buf[n] = 0;
+        std::string line(buf.data(), size_t(n));
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        {
+            std::lock_guard<std::mutex> lk(g_consoleMu);
+            if (!line.empty() && line == g_consoleLast) ++g_consoleRepeats;
+            else
+            {
+                if (g_consoleRepeats > 0) LOG("radiant: (the last line %d more times)", g_consoleRepeats);
+                g_consoleRepeats = 0;
+                g_consoleLast = line;
+                if (!line.empty()) LOG("radiant: %s", line.c_str());
+            }
+        }
+        o_SysPrintf("%s", buf.data());
     }
 
     template <typename Fn>
@@ -827,9 +885,11 @@ namespace hooks
         Hook("CCamWnd::Cam_Draw", rt::CCamWnd_Cam_Draw, &hk_Cam_Draw, &o_Cam_Draw);
         Hook("CXYWnd::XY_Draw", rt::CXYWnd_XY_Draw, &hk_XY_Draw, &o_XY_Draw);
         render::SetEngineTextAvailable(Hook("CCamWnd::DrawHud", rt::CCamWnd_DrawHud, &hk_CamDrawHud, &o_CamDrawHud));
+        dof::SetAvailable(Hook("CamSceneDone", rt::CamSceneDone, &hk_CamSceneDone, &o_CamSceneDone));
         Hook("Map_EnterPrefab", rt::Map_EnterPrefab, &hk_Map_EnterPrefab, &o_Map_EnterPrefab);
         Hook("Map_LeavePrefab", rt::Map_LeavePrefab, &hk_Map_LeavePrefab, &o_Map_LeavePrefab);
         Hook("QuestionBox", rt::QuestionBox, &hk_QuestionBox, &o_QuestionBox);
+        Hook("Sys_Printf", rt::Sys_Printf, &hk_SysPrintf, &o_SysPrintf);
         Hook("BrushCache::GenericCull", rt::BrushCache_GenericCull, &hk_GenericBrushCull, &o_GenericBrushCull);
         Hook("BrushCache::AlternateCull", rt::BrushCache_AlternateCull, &hk_AlternateBrushCull, &o_AlternateBrushCull);
         Hook("BrushCache::ModelDispatcher", rt::BrushCache_ModelDispatcher, &hk_ModelDispatcher, &o_ModelDispatcher);

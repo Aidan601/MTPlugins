@@ -8,6 +8,7 @@
 #include "lightquality.h"
 #include "steamstart.h"
 #include "discordrpc.h"
+#include "settingslist.h"
 #include <windows.h>
 #include <tlhelp32.h>
 #include <shellapi.h>
@@ -48,6 +49,14 @@ namespace
                GetPrivateProfileIntW(t.section, L"patches", 1, g_ini.c_str());
     }
 
+    // A step with both keys off gets patches back, so turning enabled on is enough wherever that happens.
+    void RepairToggles()
+    {
+        for (const Toggle& t : g_toggles)
+            if (!GetPrivateProfileIntW(t.section, L"enabled", t.enabledDefault, g_ini.c_str()) && !GetPrivateProfileIntW(t.section, L"patches", 1, g_ini.c_str()))
+                WritePrivateProfileStringW(t.section, L"patches", L"1", g_ini.c_str());
+    }
+
     // the bridge sends the Light step through BuildPlusLight.exe, which maps the quality box's Draft entry
     bool LightRouted()
     {
@@ -84,7 +93,7 @@ namespace
         const Toggle& t = *static_cast<Toggle*>(user);
         const wchar_t* value = IsOn(t) ? L"0" : L"1";
         WritePrivateProfileStringW(t.section, L"enabled", value, g_ini.c_str());
-        WritePrivateProfileStringW(t.section, L"patches", value, g_ini.c_str());
+        if (value[0] == L'1') WritePrivateProfileStringW(t.section, L"patches", L"1", g_ini.c_str());
         rp::Log("%s: %ls", t.label, value[0] == L'1' ? L"on" : L"off");
         SyncMenu();
     }
@@ -403,6 +412,8 @@ namespace
         lightquality::Setup(g_ini, LightRouted);   // Draft in the Light quality box
         discordrpc::Setup("launcher", "Mod Tools Launcher");
         SyncMenu();
+        RepairToggles();
+        settingslist::Register();
         CheckFiles();
         MaybeOfferExclusions();
         return 1;
@@ -452,6 +463,15 @@ namespace
         }
         return nullptr;
     }
+
+    int OnSettingChanged(const char* section, const char* key, const char* value)
+    {
+        const int live = settingslist::Changed(section, key, value, OnCommand);
+        // the switch means the whole step, so on needs both keys
+        if (!strcmp(key, "enabled") && !strcmp(value, "1") && strcmp(section, "launcherplus") != 0) rp::ConfigSet(section, "patches", "1");
+        SyncMenu();
+        return live;
+    }
 }
 
 extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(ModToolsPlugin* self, const ModToolsHostApi* host)
@@ -462,7 +482,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.apiVersion = MODTOOLS_PLUGIN_API_VERSION;
     api.name = "LauncherPlus";
     api.displayName = "Launcher+";
-    api.version = "1.1.3";
+    api.version = "1.2.0";
     api.author = "Figglebottom";
     api.description = "QOL fixes and improvements to the Launcher.";
     api.url = "https://github.com/Aidan601/MTPlugins/tree/main/plugins/LauncherPlus";
@@ -470,6 +490,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.OnUnload = OnUnload;
     api.OnTick = OnTick;
     api.OnCommand = OnCommand;
+    api.OnSettingChanged = OnSettingChanged;
     api.apps = MODTOOLS_APP_LAUNCHER;
     return &api;
 }

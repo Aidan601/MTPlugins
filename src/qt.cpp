@@ -24,7 +24,10 @@ namespace
     void  (*p_QObject_setObjectName)(void*, const void*);
     void  (*p_QObject_installEventFilter)(void*, void*);
     void  (*p_QObject_removeEventFilter)(void*, void*);
-    void  (*p_QObject_deleteLater)(void*);
+    struct QRefCount { volatile LONG weak, strong; };      // strong is 0 once the object is destroyed
+    QRefCount* (*p_getAndRef)(void*);
+    struct Doomed { void* obj; QRefCount* ref; };
+    std::vector<Doomed> g_doomed;
     void* (*p_QObject_connectImpl)(void* retConnection, const void* sender, void** signal, const void* receiver, void** slot, void* slotObj, int type, const int* types, const void* senderMetaObject);
     void  (*p_Connection_dtor)(void*);
     void* (*p_QMetaObject_cast)(const void*, void*);
@@ -229,6 +232,7 @@ namespace
     void  (*p_QSplitter_setStretchFactor)(void*, int, int);
     void  (*p_QSplitter_setChildrenCollapsible)(void*, bool);
     int   (*p_QSplitter_indexOf)(void*, void*);
+    void  (*p_QSplitter_setSizes)(void*, const void*);
     void* (*p_QTreeWidget_ctor)(void*, void*);
     void  (*p_QTreeWidget_setColumnCount)(void*, int);
     void  (*p_QTreeView_setHeaderHidden)(void*, bool);
@@ -292,7 +296,7 @@ namespace qt
         Res(p_QObject_setObjectName, kCore, "?setObjectName@QObject@@QEAAXAEBVQString@@@Z", ok);
         Res(p_QObject_installEventFilter, kCore, "?installEventFilter@QObject@@QEAAXPEAV1@@Z", ok);
         Res(p_QObject_removeEventFilter, kCore, "?removeEventFilter@QObject@@QEAAXPEAV1@@Z", ok);
-        Res(p_QObject_deleteLater, kCore, "?deleteLater@QObject@@QEAAXXZ", ok);
+        Res(p_getAndRef, kCore, "?getAndRef@ExternalRefCountData@QtSharedPointer@@SAPEAU12@PEBVQObject@@@Z", ok);
         Res(p_QObject_connectImpl, kCore, "?connectImpl@QObject@@CA?AVConnection@QMetaObject@@PEBV1@PEAPEAX01PEAVQSlotObjectBase@QtPrivate@@W4ConnectionType@Qt@@PEBHPEBU3@@Z", ok);
         Res(p_Connection_dtor, kCore, "??1Connection@QMetaObject@@QEAA@XZ", ok);
         Res(p_QMetaObject_cast, kCore, "?cast@QMetaObject@@QEBAPEAVQObject@@PEAV2@@Z", ok);
@@ -484,7 +488,20 @@ namespace qt
         return true;
     }
     void* New(size_t bytes) { void* p = p_new(bytes); if (p) memset(p, 0, bytes); return p; }
-    void  DeleteLater(void* obj) { if (obj) p_QObject_deleteLater(obj); }
+    // Not QObject::deleteLater: it waits for Qt's loop level to drop, Radiant pumps its own messages and it never does
+    void  DeleteLater(void* obj) { if (obj) g_doomed.push_back({ obj, p_getAndRef(obj) }); }
+
+    void  FlushDeletes()
+    {
+        if (g_doomed.empty() || GetCapture()) return;      // a mouse press may still be on that widget's stack
+        std::vector<Doomed> now;
+        now.swap(g_doomed);
+        for (const Doomed& d : now)
+        {
+            if (d.ref->strong) (*reinterpret_cast<void (***)(void*, unsigned)>(d.obj))[3](d.obj, 1);      // deleting destructor
+            InterlockedDecrement(&d.ref->weak);
+        }
+    }
 
     // every widget class used here is sizeof 48, 128 leaves room
     constexpr size_t kWidgetAlloc = 128, kLayoutAlloc = 64;
@@ -521,6 +538,17 @@ namespace qt
         void* app = p_QCoreApplication_instance ? p_QCoreApplication_instance() : nullptr;
         if (!app || !p_QApplication_styleSheet) return {};
         QStr s; p_QApplication_styleSheet(app, &s); return s.Utf8();
+    }
+    bool  AppStyleSheetIfChanged(std::string& out)
+    {
+        void* app = p_QCoreApplication_instance ? p_QCoreApplication_instance() : nullptr;
+        if (!app || !p_QApplication_styleSheet) return false;
+        static QStr* held = nullptr;      // keeps Qt's string alive, so its data pointer identifies the sheet
+        QStr* now = new QStr; p_QApplication_styleSheet(app, now);
+        if (held && !memcmp(held, now, sizeof(void*))) { delete now; return false; }
+        delete held; held = now;
+        out = now->Utf8();
+        return true;
     }
     void  LayoutSpacing(void* layout, int s) { p_QLayout_setSpacing(layout, s); }
     void  SetLayout(void* widget, void* layout) { p_QWidget_setLayout(widget, layout); }
@@ -744,28 +772,41 @@ namespace qt
         size_t tab = k.find('\t'); if (tab != std::string::npos) k = k.substr(0, tab);   // "Undo\tCtrl+Z"
         return k;
     }
+    // the entry whose label is `want`, else the first that starts with it as whole words (Radiant appends to labels: "Undo Paste")
+    static void* FindMenuEntry(const std::vector<void*>& acts, const std::string& want, bool needsSubmenu)
+    {
+        void* prefixed = nullptr;
+        for (void* a : acts)
+        {
+            if (ActionIsSeparator(a) || (needsSubmenu && !ActionMenu(a))) continue;
+            const std::string k = MenuKey(ActionText(a));
+            if (k == want) return a;
+            if (!prefixed && k.size() > want.size() && k.compare(0, want.size(), want) == 0 && k[want.size()] == ' ') prefixed = a;
+        }
+        return prefixed;
+    }
     // "File/Save" paths from the menu bar down, returns the action
     void* FindMenuAction(void* mainWindow, const std::string& path)
     {
         void* holder = MenuBar(mainWindow);
-        void* found = nullptr;
         size_t pos = 0;
-        while (holder && pos <= path.size())
+        while (holder)
         {
+            // a label may hold a '/' ("Select by Key/Value"): a segment that names no submenu is joined to the next ones
+            const std::vector<void*> acts = WidgetActions(holder);
             size_t slash = path.find('/', pos);
-            std::string want = MenuKey(path.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos));
-            found = nullptr;
-            std::vector<void*> acts = WidgetActions(holder);
-            for (void* a : acts)
-                if (!ActionIsSeparator(a) && MenuKey(ActionText(a)) == want) { found = a; break; }
-            // Radiant appends the argument to entries ("Undo Paste"): accept a word prefix
-            if (!found) for (void* a : acts)
-                if (!ActionIsSeparator(a)) { std::string k = MenuKey(ActionText(a)); if (k.size() > want.size() && k.compare(0, want.size(), want) == 0 && k[want.size()] == ' ') { found = a; break; } }
-            if (!found || slash == std::string::npos) break;
+            void* found = nullptr;
+            for (;; slash = path.find('/', slash + 1))
+            {
+                const bool last = slash == std::string::npos;
+                found = FindMenuEntry(acts, MenuKey(path.substr(pos, last ? std::string::npos : slash - pos)), !last);
+                if (found || last) break;
+            }
+            if (!found || slash == std::string::npos) return found;
             holder = ActionMenu(found);
             pos = slash + 1;
         }
-        return found;
+        return nullptr;
     }
     // one "text<TAB>enabled<TAB>submenu" line per entry at `path` ("" = the menu bar)
     std::string DescribeMenu(void* mainWindow, const std::string& path)
@@ -803,6 +844,44 @@ namespace qt
         return fo;
     }
     void DisarmEventFilter(void* filter) { if (filter) static_cast<FilterObj*>(filter)->fn = nullptr; }
+
+    bool PassWheelWhenUnfocused(void* widget)
+    {
+        static void* vt[16] = {};
+        static void (*setAccepted)(void*, bool) = nullptr;
+        static bool (*hasFocus)(const void*) = nullptr;
+        static void (*setFocusPolicy)(void*, int) = nullptr;
+        static void* shared = nullptr;
+        static int resolved = -1;
+        if (resolved < 0)
+        {
+            bool ok = true;
+            Res(setAccepted, kCore, "?setAccepted@QEvent@@QEAAX_N@Z", ok);
+            Res(hasFocus, kWidgets, "?hasFocus@QWidget@@QEBA_NXZ", ok);
+            Res(setFocusPolicy, kWidgets, "?setFocusPolicy@QWidget@@QEAAXW4FocusPolicy@Qt@@@Z", ok);
+            resolved = ok ? 1 : 0;
+        }
+        if (!resolved || !widget) return false;
+        setFocusPolicy(widget, 11 /* Qt::StrongFocus: the wheel does not take focus */);
+        if (shared) { p_QObject_installEventFilter(widget, shared); return true; }
+        struct Thunk
+        {
+            static bool __fastcall Filter(void*, void* watched, void* ev)
+            {
+                if (*reinterpret_cast<unsigned short*>(static_cast<char*>(ev) + 16) != 31 /* Wheel */ || hasFocus(watched)) return false;
+                setAccepted(ev, false);     // Qt hands an ignored wheel event to the parent
+                return true;
+            }
+        };
+        auto* fo = static_cast<FilterObj*>(New(sizeof(FilterObj)));
+        p_QObject_ctor(fo, nullptr);
+        memcpy(vt, *reinterpret_cast<void***>(fo), sizeof vt);
+        vt[5] = reinterpret_cast<void*>(&Thunk::Filter);
+        *reinterpret_cast<void***>(fo) = vt;
+        shared = fo;
+        p_QObject_installEventFilter(widget, shared);
+        return true;
+    }
     void InstallFilter(void* obj, void* filter) { p_QObject_installEventFilter(obj, filter); }
     void RemoveFilter(void* obj, void* filter) { p_QObject_removeEventFilter(obj, filter); }
 
@@ -893,6 +972,7 @@ namespace qt
         Res(p_QSplitter_setStretchFactor, kWidgets, "?setStretchFactor@QSplitter@@QEAAXHH@Z", ok);
         Res(p_QSplitter_setChildrenCollapsible, kWidgets, "?setChildrenCollapsible@QSplitter@@QEAAX_N@Z", ok);
         Res(p_QSplitter_indexOf, kWidgets, "?indexOf@QSplitter@@QEBAHPEAVQWidget@@@Z", ok);
+        Res(p_QSplitter_setSizes, kWidgets, "?setSizes@QSplitter@@QEAAXAEBV?$QList@H@@@Z", ok);
         Res(p_QTreeWidget_ctor, kWidgets, "??0QTreeWidget@@QEAA@PEAVQWidget@@@Z", ok);
         Res(p_QTreeWidget_setColumnCount, kWidgets, "?setColumnCount@QTreeWidget@@QEAAXH@Z", ok);
         Res(p_QTreeView_setHeaderHidden, kWidgets, "?setHeaderHidden@QTreeView@@QEAAX_N@Z", ok);
@@ -977,6 +1057,14 @@ namespace qt
         p_QSplitter_addWidget(sp, widget);
         int index = p_QSplitter_indexOf(sp, widget);
         if (index >= 0) p_QSplitter_setStretchFactor(sp, index, stretch);
+    }
+    void  SplitterSetSizes(void* sp, int first, int second)
+    {
+        if (!sp || !p_QSplitter_setSizes) return;
+        // QList<int>: a pointer to QListData::Data (ref, alloc, begin, end, one pointer slot per int); ref -1 = static, never freed
+        struct { int ref, alloc, begin, end; int64_t slot[2]; } data{ -1, 2, 0, 2, { first, second } };
+        const void* list = &data;
+        p_QSplitter_setSizes(sp, &list);
     }
     void* TreeWidget(int columns, void* parent)
     {

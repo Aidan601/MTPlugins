@@ -8,7 +8,7 @@ Names come from Treyarch's log texts and id's Q3Radiant where known, else from w
 Every function address below is a real function start (listed in the exe's exception table). This file is
 generated from the addresses the host and the shipped plugins use: do not edit it by hand.
 
-## Radiant functions (242)
+## Radiant functions (272)
 
 | Address | Name | Prototype (x64) | Notes |
 | ------- | ---- | --------------- | ----- |
@@ -17,6 +17,7 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x1400FB8C0` | `FxDrawEffect` | `(sys, effect, ...12 args)` | FX_Draw's per-effect draw, effect +92 origin, +160 def handle |
 | `0x1401035F0` | `MaterialProp` |  | property of a material handle (map lookup, null -> read at +336) |
 | `0x14010A420` | `DrawIndexed` |  | Gfx DrawIndexed wrapper: (indexCount, startIndex, baseVertex) |
+| `0x14010D750` | `Resize` |  | vector<char>::resize, zero fills |
 | `0x14013BF10` | `FxLoadEfx` | `(const char* "dir/name", def)` | parses fx/<name>.efx into the def, 0 when missing |
 | `0x14013C020` | `FxRegisterDef` | `(int* out, def, char reload)` | compiles and registers the def, *out = handle (the name's string id), 0 on failure |
 | `0x140159060` | `FxKillOne` | `(sys, effect)` | kills one effect and its children, the kill-all's per-effect call |
@@ -45,6 +46,8 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x1402124B0` | `BrushCacheUpd` |  | per-frame brush cache update |
 | `0x1402131D0` | `BrushCache_ProcessRadBrushes` |  |  |
 | `0x140213380` | `BrushCache_Prepare` |  | ProcessRadBrushes walks six vectors of 16-byte category entries after Prepare, an entry's first pointer = the BrushInst |
+| `0x140214140` | `RecordAdd` |  | BrushCache_Add: the only writer of a record's content |
+| `0x140214E20` | `Dispatch` |  | per record: (ctx, record, mask) |
 | `0x140230FF0` | `CamMouseMotion` |  |  |
 | `0x1402316D0` | `Cam_GetFov` |  | float Cam_GetFov (thunk sub_14000F182): horizontal FOV of a 16:9 view, used by every projection and pick. Editor view: Fov pref (0x1453A1D88), game view 80.67 (cg_fov 65, 4:3), probe view 90. RadiantPlus detours it |
 | `0x140231770` | `ViewSetup` | `(CCamWnd*, float out[14])` | the view the fx step and Cam_Draw use |
@@ -53,6 +56,7 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x140238300` | `CamReloadAssets` |  |  |
 | `0x14023A540` | `CamOnPaint` |  |  |
 | `0x14023ACF0` | `ExposureAdapt` | `(cam, ...)` | auto exposure, pops the readback list and smooths cam+3712..3720 |
+| `0x140243000` | `RecordVisPass` | `(cam, int, int, u8, fn)` | the map records' visibility pass |
 | `0x140243120` | `CamProcessAllBrushes` |  |  |
 | `0x140244120` | `CCamWnd::Cam_Draw` | `(CCamWnd* this, ...)` | 3D view frame |
 | `0x1402488A0` | `CCamWnd_DrawHud` |  | Cam view HUD text, called from CCamWnd::OnRender after the 3D scene: (CCamWnd* this, ?, int w, int h) |
@@ -80,8 +84,11 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x140472F00` | `PlaybackStopAll` |  | FX playback's stop-all (Stop Effect, Retrigger FX): kill-all 0x14015A540 on client 0 |
 | `0x1404732E0` | `PlaybackUpdate` | `(mgr)` | EffectPlaybackMgr::Update, advances the fx clock by now - mgr+40 |
 | `0x1404DD740` | `ViewDrop` | `(bridge + 1960, view 0 = camera, x, y from the top left, const QMimeData*)` | bool: a browser drop, the camera traces the cursor ray |
+| `0x140591AD0` | `EvalAll` |  | one bit per filter (brush_t*, bitset*) |
 | `0x1405944A0` | `KeyTest` |  | expression leaf 5: entity key/value test (brush_t*, node*) |
 | `0x140594BF0` | `NameMatch` |  | pattern test (pattern*, const char* name) |
+| `0x140594F10` | `EvalExpr` |  | expression evaluator (brush_t*, root node*) |
+| `0x140599930` | `BitResize` |  | bitset resize (bitset*, count, const bool* fill) |
 | `0x1405B28C0` | `FxRelease` | `(unsigned effect)` | drops the spawner's reference and the effect's own, the slot is freed |
 | `0x1405B29C0` | `FxKill` | `(unsigned effect)` | kills the effect and its children, the references stay |
 | `0x1405B2BD0` | `FxSpawn` | `(int def, const float origin[3], const float axis[9], int delayMs, float unused)` | effect handle, 0 = failed |
@@ -96,11 +103,15 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x14064C2B0` | `MainUpdateWindows` |  |  |
 | `0x14064C540` | `LedHandler` |  |  |
 | `0x14064E5C0` | `ExportLightingCmd` |  |  |
+| `0x14064F900` | `NewMapHandler` |  | File > New Map slot: bookmarks, PrepareForMapLoad, Map_New |
 | `0x1406527C0` | `PrefsSlot` |  | Settings > Preferences... slot (ctor, load, exec, OK tail) |
 | `0x14065C450` | `FilesModifiedCheck` | `FilesModifiedCheck(this)` | "Files Modified" Yes/No box, Yes reloads the map. Only runs when Perforce is enabled |
 | `0x1406F6A80` | `BeginParseSession` | `(const char* name)` / `` | around an import |
+| `0x1406FB170` | `MatName` |  | the name a material ref answers with (ref*) |
 | `0x14077F1E0` | `OutdoorUpdate` | `(scene, int, char)` | outdoor map for the camera's volumes, rebuilt whole when they change, reset when none |
+| `0x14078E000` | `SetGrid` | `(patch, rows, cols)` | frees patch+672, allocates and zeroes rows * cols vertices |
 | `0x14078E1D0` | `Patch_Resize` | `void (patch, int rows, int cols)` | the control array may move (read its pointer again), remaps the vertex selection by index |
+| `0x1407947E0` | `ParseMesh` |  | patch* (parser, int version, char terrain) |
 | `0x1407956A0` | `Patch_InsertDelete` | `(insert, column, first)` | over the selected brushes (menu wrappers 0x140655DB0..EA0) |
 | `0x14079C450` | `Patch_ConnectVerts` |  | void Patch_ConnectVerts(char): the W handler's body in Drag Vertices mode (0x140650860 checks the drag mode first). Flag 0, candidates > 0: every selected vertex copies candidate[0], undo "connect vertices", both counts cleared |
 | `0x1407A49C0` | `Patch_RebuildMesh` | `__int64 (patch)` | re-tessellates the render mesh from the control net |
@@ -123,8 +134,11 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x140958B60` | `ColorTabLoad` | `(dialog, prefs)` | each Color swatch <- table[index] (8 bits per channel) |
 | `0x140959D10` | `ColorTabStore` | `(dialog)` | table[index] <- each Color swatch (OK/Apply) |
 | `0x1409B5ED0` | `BeamReloadAll` |  | under the SRW lock below |
+| `0x1409B6760` | `CamSceneDone` | `void` | GBuffer debug views, Cam_Draw's only call between the scene's post chain and the helper lines |
 | `0x1409BBAC0` | `GetRenderOpt` | `bool(int index)` | bool, bit 1 = Fx > Fx Rendering Enabled |
 | `0x1409BC2B0` | `SetRenderOpt` | `void(int index, char on)` | Radiant's render options bit array 0x145215AC0 (locked) |
+| `0x1409C0A00` | `Lookup` |  | registry lookup (registry*, shared_ptr* out, const char* name, char reload) |
+| `0x1409C0DF0` | `Create` |  | new entry for a name the registry does not hold alive |
 | `0x1409FB000` | `QtDbCheck` |  | asset browsers' 100 ms check: closes their connection when the snapshot name changed |
 | `0x140B00BB0` | `BrushCollection_ForEach` | `(collection, std::function<bool(BrushInst*)>*)` |  |
 | `0x140B00FA0` | `Undo_AddBrushList` | `(BrushCollection*)` | records the selection in the open operation |
@@ -172,11 +186,13 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x140D023E0` | `Select_Deselect` | `(char clearDrag)` |  |
 | `0x140D02700` | `Select_Move` | `(const float delta[3], bool snap)` | `Brush_Move` on every selected brush |
 | `0x140D03F70` | `SelectRotateAxis` | `(int axis, float deg, char paint, char mouse, uchar, char axisRelative)` |  |
-| `0x140D33210` | `SysPrintf` | `(const char* fmt, ...)` | "HH:MM:SS: " + text to Radiant's log file and the Output pane |
+| `0x140D33210` | `Sys_Printf` | `(const char* fmt, ...)` | "HH:MM:SS: " + text to Radiant's log file and the Output pane |
 | `0x140D33530` | `Sys_SetTitle` | `void (const char* name)` | window title |
+| `0x140D33610` | `MarkModified` | `void` | unsaved-changes flag on, title "<map name> *" |
 | `0x140D337C0` | `QuestionBox` | `(parent, text, title, buttons, icon)` | buttons 0x14000 = Yes\|No, returns 0x4000 Yes, 0x10000 No. Map_LoadFile and Map_New ask "Lighting changed..." through it (thunk 0x14006CA76), the host answers No on its own reloads |
-| `0x140D35340` | `PrepareForMapLoad` |  | char PrepareForMapLoad: leaves any open prefab (Map_LeavePrefab(1)) after a modified check, 0 = abort |
+| `0x140D35340` | `PrepareForMapLoad` | `char` | char PrepareForMapLoad: leaves any open prefab (Map_LeavePrefab(1)) after a modified check, 0 = abort |
 | `0x140D3C9F0` | `EndParseSession` | `(const char* name)` / `` | around an import |
+| `0x140D3D150` | `Unget` |  | UngetToken |
 | `0x140D46D40` | `Bookmarks_Save` |  | char Bookmarks_Save(void* bookmarks, const char* mapName): writes Bookmark0..9 + LastUsed to QSettings |
 | `0x140E52B50` | `DestroyEntry` |  | gdt_db entry destructor: closes the old copies, called with the old entry after a reload |
 | `0x140E88F80` | `TADockWidget_setWidget` | `(this, QWidget* orNull)` | adds it to the dock's layout, null = first child widget |
@@ -187,16 +203,25 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x140EB52F0` | `Simplify` |  | tfbDecimate simplifier, the linker's 0x7AE170 |
 | `0x140F28F90` | `Find` |  | the finder |
 | `0x140F35CF0` | `AssertHandler` | `(file, line, kind, expr, fmt, ...)` | nonzero = continue, thunk 0x14000C1C6 |
+| `0x140F40410` | `BoxTest` | `(planes, count, mins, maxs)` | 0 = outside one plane |
 | `0x140F427B0` | `Inverse` | `void(const float M[16], float Minv[16])` | row-major, no conditioning check |
 | `0x140F93C40` | `EndsWith` |  | bool ends_with(const std::string* s, const std::string* suffix), thunk 0x14008908B |
 | `0x140FA0300` | `DeepAssetCacheOpen` |  |  |
 | `0x140FA2FE0` | `DeepAssetCacheDecomp` |  |  |
 | `0x140FAEFE0` | `LensView` |  | view* (cam, view* out, float focal, float focusDist): game view projection |
+| `0x140FEC2A0` | `SphereInside` | `(frustum + 8, sphere + 8, radius)` |  |
+| `0x14100DB00` | `GetDepth` |  | future<vector>::get (future, out) |
 | `0x14100E990` | `GpuStatsQuery` |  | expensive D3DKMTQueryStatistics walker used by DrawHud |
+| `0x141036A90` | `NewSphere` | `(const float center[3], float radius, int64 mask, shared_ptr<Sphere>* inout)` |  |
+| `0x141036D50` | `NewFrustum` | `(shared_ptr<Frustum>* out, const float planes[24], int mask)` |  |
+| `0x14103D630` | `ListSpheres` |  | rebuilds the sphere pool's pair list |
+| `0x14103D7B0` | `ListFrusta` |  | rebuilds the frustum pool's pair list |
 | `0x141042190` | `DeepGeoGrow` |  |  |
 | `0x1410423C0` | `CensusGeoCopy` |  |  |
 | `0x1410985D0` | `DeepInstanceCache` |  |  |
 | `0x1410AD280` | `PoolB` |  |  |
+| `0x1410B5F60` | `Bounds` | `(vector<shared_ptr<Item>>*, bool wait)` |  |
+| `0x1410F3D90` | `OcclusionSet` | `(culler, shared_ptr* raster, u8 clear)` | the frame's occlusion buffer, null = no occlusion |
 | `0x141101FE0` | `RenderPostFx` |  | bloom/exposure/lens/tonemap/SMAA/etc |
 | `0x141119CC0` | `ProbeAccumulatorInit` |  | acc*(acc*, const float ref[3]) |
 | `0x141119DD0` | `ProbeAccumulateRadiance` | `(acc*, dir*, rgb*, basisA[6]*, basisB[6]*, float weight)` |  |
@@ -249,17 +274,24 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x1411EC7C0` | `V723GeoResolveMesh` |  |  |
 | `0x141259200` | `SetTargets` | `(colour, depth, 0, 0)` |  |
 | `0x141259590` | `Clear` | `(char flags 7, const float rgba[4], float depth)` |  |
+| `0x141261420` | `SunShadows` | `(ctx, splits, params, u8, u8, fn)` | sun shadow maps, three walks over every map record |
+| `0x141261750` | `SunShadowsNone` | `(ctx, splits, params)` | the renderer's own path without sun shadows |
+| `0x141261B40` | `SunTreeCopy` | `(light state sun data)` | copies the sun volume's settings and shadow tree into the renderer |
 | `0x1412CAE30` | `Reduce` | `(out, model**, lodSpec*, ?, error string*)` | one auto LOD |
 | `0x1412CBF70` | `CacheName` |  | "ToolsGfx/xmeshes/v39/<mesh>/pct%d_<key>" |
 | `0x1412CBFE0` | `CacheRead` |  | "ToolsGfx/xmeshes/v39/<mesh>/pct%d_<key>" |
 | `0x1412CC720` | `CacheWrite` |  | "ToolsGfx/xmeshes/v39/<mesh>/pct%d_<key>" |
 | `0x1412F15D0` | `Lookup` | `int (table*, Qt::MouseButton, Qt::KeyboardModifiers)` | action id, 0 = none |
+| `0x1418F5940` | `VecCtor` |  | eh vector constructor iterator (array, size, count, ctor, dtor) |
+| `0x1418F59A4` | `VecDtor` |  | eh vector destructor iterator (array, size, count, dtor) |
 
-## Radiant globals (102)
+## Radiant globals (116)
 
 | Address | Name | Notes |
 | ------- | ---- | ----- |
 | `0x1422A5BE8` | `BrushFileInfo` | assert "file" record of the brush module, line 0x7E = more than 64 faces |
+| `0x1422B3568` | `VtSurfScene` | surface callback 0x14025DE30 (pass without a mesh callback) |
+| `0x1422B3A68` | `VtSurfDraw` | surface callback 0x1402AEA20 |
 | `0x142310788` | `PlaybackMgrVtbl` | EffectPlaybackMgr's vtable, checked before the manager is trusted |
 | `0x142466D00` | `ToolboxMeta` | QtAbstractToolbox::staticMetaObject: signals RecentItemsUpdated, ItemDoubleClicked, AddItemAtCameraLocation |
 | `0x1424FA348` | `Vtbl` |  |
@@ -287,6 +319,7 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x1444877E0` | `g_BrushCacheRootEntries` |  |
 | `0x144487804` | `SpatialBrushDirtyFlag` |  |
 | `0x144487830` | `g_BrushCacheCategories` | six { begin, end, capacity } vectors of 16-byte { record*, mask } |
+| `0x144487C28` | `CubicCenter` | float[3]: the camera position the cube is around |
 | `0x1444A73E8` | `FxIconMap` | std::map<def, shared_ptr<Light>> head pointer, size at +8: last frame's fx lights |
 | `0x1444C6560` | `main window` | RadiantMainWin* RadiantMainWin* (mainwin+64 -> QE children, children+240 -> CCamWnd*) |
 | `0x1444C656C` | `redraw flags` | int OR in bits to mark views dirty for the next tick |
@@ -324,14 +357,17 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x1453A1810` | `g_brushCount` | int, counted during load |
 | `0x1453A1830` | `NoSelOutline` | int, nonzero = J turned the selection pass off |
 | `0x1453A1848` | `NowSeconds` | double, the idle tick's clock the manager reads |
+| `0x1453A1890` | `FilterMap` | std::map of filters: head node* +0, size +8 |
 | `0x1453A1C20` | `GridIndex` | int: the grid size as an index (first field of the prefs block) |
 | `0x1453A1CAC` | `g_camXYUpdate` | int (0/1) |
 | `0x1453A1CC4` | `FpsDeepForceCameraA` | both nonzero force camera-dirty path |
 | `0x1453A1CD4` | `FpsDeepForceCameraB` |  |
-| `0x1453A1D10` | `MaxFpsPref` | float, prefs block + 0xF0, registry Prefs\MaxFPS (0 = no limit) |
+| `0x1453A1D10` | `g_prefMaxFps` | float, Preferences > Camera > Max FPS, 0 = no limit |
 | `0x1453A1D24` | `NoGridSnap` | int: nonzero = snap to grid is off |
 | `0x1453A1D50` | `g_tolerantWeldFlag` | int: 1 routes Patch_ConnectVerts to the XY-only tolerant welds (read 0 even with the pref on) |
 | `0x1453A1D88` | `FovPref` | float: Preferences > Camera > Field of View (non GameView) |
+| `0x1453A1DC0` | `CubicOn` | byte: Cubic Clipping ticked |
+| `0x1453A1DC4` | `CubicScale` | int: distance = scale * 64 units |
 | `0x1453A1EE9` | `g_gameView` | char: 1 = "GAME VIEW" (scene letterboxed to 16:9 inside the cam pane) |
 | `0x1453A1EEA` | `g_probeView` | char: 1 = "STATIC PROBE VIEW" |
 | `0x1453A1F90` | `MapLoading` | byte: map loading, set and cleared by Map_LoadFile |
@@ -340,9 +376,14 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x1453A23A4` | `BakeQuality` | int 0/1/2: the toolbar's L / M / H, copied to the volume when a build starts |
 | `0x1453A23AA` | `LockSunVolume` | byte, the Exposure toolbar's "Lock Sun Volume": the camera keeps its sun volume and light state |
 | `0x145413B30` | `FxMapLoading` | byte: FX s_mapIsLoading, set and cleared by Map_LoadFile |
+| `0x145418B70` | `Addend` | float4 added by Radiant's transform 0x140F42B80 |
+| `0x145418C30` | `XyzMask` |  |
+| `0x145418E58` | `g_signatureDb` | sqlite3*: ToolsGfx\filesignature.db, the file hash cache (TeamCreate writes rows through it) |
 | `0x145573AA0` | `g_debugFont` | Font*: +0x40 int line height, +0x48 material |
 | `0x1455740C0` | `DxDevice` | ID3D11Device* |
-| `0x145574210` | `DxContext` | ID3D11DeviceContext* (dx.context) |
+| `0x145574210` | `g_d3dContext` | ID3D11DeviceContext* |
+| `0x14557FDB0` | `FrustumPool` |  |
+| `0x14557FE20` | `SpherePool` |  |
 | `0x14557FEE0` | `V6GeoCacheObject` |  |
 | `0x14557FF50` | `V718GeoHashSentinel` |  |
 | `0x14557FF60` | `V718GeoHashBuckets` |  |
@@ -352,9 +393,12 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x145581FA0` | `TableB` |  |
 | `0x1455822A0` | `DirTables` | std::vector<float[3]>[4 qualities][8 sets] |
 | `0x1455828A0` | `TableA` | std::vector<float[6]>[4][8], parallel to the directions |
+| `0x145584990` | `g_camDepthTarget` | the camera view's depth target |
 | `0x145584A78` | `SwapChain0` | IDXGISwapChain* of view 0 (the camera) |
+| `0x145584A80` | `g_camColorTarget` | the camera view's color target |
 | `0x145585BB0` | `FpsDeepQueueBase` | 10 x 32-byte camera render-stage queues |
 | `0x145B0CDE8` | `V8CurrentIndexBinding` |  |
+| `0x145B0CE2C` | `Frustum` | camera frustum planes, count at +96 |
 | `0x145B0DBF0` | `DeepDipCounters` | low = DIP submissions, high = logical DIP work |
 | `0x145B0DBF8` | `DeepDiipCounters` | low = DIIP submissions, high = instances |
 | `0x145B0DC00` | `DeepTriCounter` |  |
@@ -417,7 +461,7 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x14067D4B0` | `CacheRead` |  | "ToolsGfx/xmeshes/v39/<mesh>/pct%d_<key>" |
 | `0x14067DBF0` | `CacheWrite` |  | "ToolsGfx/xmeshes/v39/<mesh>/pct%d_<key>" |
 
-## APE globals (8)
+## APE globals (10)
 
 | Address | Name | Notes |
 | ------- | ---- | ----- |
@@ -429,3 +473,5 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x14118D620` | `Opts` | previewWindowOpts (pointer) |
 | `0x14118D978` | `NoValue` | global: object whose char* at +0x18 is what a lookup of a missing key returns |
 | `0x14118D9D8` | `ScanThread` | the techsetdef scan QThread (a global object), started by apeMainWindow::Init |
+| `0x1425DE170` | `SlotFindFirst` | the exe's import slots |
+| `0x1425DE178` | `SlotFindNext` |  |

@@ -97,6 +97,7 @@
     <ClCompile Include="prefabs.cpp" />
     <ClCompile Include="zonesync.cpp" />
     <ClCompile Include="direct.cpp" />
+    <ClCompile Include="blobs.cpp" />
     <ResourceCompile Include="TeamCreate.rc" />
   </ItemGroup>
   <ItemGroup>
@@ -115,6 +116,8 @@
     <ClInclude Include="prefabs.h" />
     <ClInclude Include="zonesync.h" />
     <ClInclude Include="direct.h" />
+    <ClInclude Include="blobs.h" />
+    <ClInclude Include="xpress.h" />
     <ClInclude Include="..\..\sdk\modtools_plugin.h" />
     <ClInclude Include="..\..\sdk\modtools_plugin.hpp" />
   </ItemGroup>

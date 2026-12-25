@@ -15,6 +15,7 @@ mkdir "%OUT%\plugins\TeamCreate" "%OUT%\plugins\RadiantPlus" "%OUT%\plugins\APEP
 copy /y build\Release\RadiantPlugins_Launch.exe "%OUT%\" >nul
 copy /y build\Release\RadiantPlugins.dll "%OUT%\" >nul
 copy /y installer\images\MTPlugins-logo.png "%OUT%\" >nul
+copy /y installer\images\MTPlugins-logo-festive.png "%OUT%\" >nul
 copy /y dist_template\RadiantPlugins.ini "%OUT%\" >nul
 copy /y dist_template\README.txt "%OUT%\" >nul
 rem the public release carries the GPL-3.0 text

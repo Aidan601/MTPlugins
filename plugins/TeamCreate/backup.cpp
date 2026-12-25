@@ -88,30 +88,39 @@ namespace
         return true;
     }
 
-    // Keep the newest `keep` copies of this map (the stamp sorts by time)
+    const uint64_t kMapBytes = 1ull << 30;   // copies kept per map past the newest kAlways stop at this size
+    const size_t   kAlways = 3;
+
+    // Keep the newest `keep` copies of this map (the stamp sorts by time), fewer when the map is huge
     void Prune(const std::wstring& dir, const std::wstring& stem, unsigned keep)
     {
         if (keep == 0) return;
-        std::vector<std::wstring> names;
+        std::vector<std::pair<std::wstring, uint64_t>> names;
         WIN32_FIND_DATAW fd;
         HANDLE h = FindFirstFileW((dir + L"\\" + stem + L"_*.map").c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE) return;
         do
         {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            if (IsOurs(fd.cFileName, stem)) names.push_back(fd.cFileName);
+            if (IsOurs(fd.cFileName, stem)) names.push_back({ fd.cFileName, (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow });
         } while (FindNextFileW(h, &fd));
         FindClose(h);
-        if (names.size() <= keep) return;
-        std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) { return Lower(a) < Lower(b); });
-        size_t drop = names.size() - keep;
+        std::sort(names.begin(), names.end(), [](const auto& a, const auto& b) { return Lower(a.first) < Lower(b.first); });
+        size_t kept = 0; uint64_t bytes = 0;
+        for (; kept < names.size() && kept < keep; ++kept)
+        {
+            bytes += names[names.size() - 1 - kept].second;
+            if (kept >= kAlways && bytes > kMapBytes) break;
+        }
+        const size_t drop = names.size() - kept;
+        if (!drop) return;
         for (size_t i = 0; i < drop; ++i)
         {
-            std::wstring p = dir + L"\\" + names[i];
+            std::wstring p = dir + L"\\" + names[i].first;
             if (DeleteFileW(p.c_str())) { ++g_pruned; if (Cfg().verbose) LOG("backup: pruned %S", p.c_str()); }
             else LOG("backup: could not delete %S (error %lu)", p.c_str(), GetLastError());
         }
-        LOG("backup: %zu older cop%s of %S removed, %u kept", drop, drop == 1 ? "y" : "ies", stem.c_str(), keep);
+        LOG("backup: %zu older cop%s of %S removed, %zu kept", drop, drop == 1 ? "y" : "ies", stem.c_str(), kept);
     }
 }
 

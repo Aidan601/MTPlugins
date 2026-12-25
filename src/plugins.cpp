@@ -10,6 +10,7 @@
 #include "browse.h"
 #include "update.h"
 #include "support.h"
+#include "festive.h"
 #include "hooks.h"
 #include "mainthread.h"
 #include "dock.h"
@@ -18,7 +19,12 @@
 #include "config.h"
 #include "app.h"
 #include "ape.h"
+#include "bench.h"
+#include "dof.h"
+#include "canvas.h"
+#include "settings.h"
 #include "log.h"
+#include "../plugins/common/diskcap.h"
 
 namespace
 {
@@ -146,6 +152,9 @@ namespace
         else if (p->state == ModToolsPlugin::OtherApp) { p->state = p->enabled ? ModToolsPlugin::Discovered : ModToolsPlugin::Disabled; p->error.clear(); }
     }
 
+    const size_t   kDumpsKept = 3;     // per plugin
+    const unsigned kDumpDays = 30;
+
     ModToolsPlugin* Register(const std::string& name, const std::wstring& dir, const std::wstring& dll)
     {
         for (ModToolsPlugin* p : g_plugins) if (IEquals(p->name, name)) { p->dir = dir; p->dllPath = dll; ApplyCachedApps(p); return p; }
@@ -156,6 +165,8 @@ namespace
         p->state = p->enabled ? ModToolsPlugin::Discovered : ModToolsPlugin::Disabled;
         ApplyCachedApps(p);
         g_plugins.push_back(p);
+        // here and not in Load: a disabled plugin's dumps go too
+        if (unsigned n = diskcap::Prune(dir, L"crash-*.dmp", kDumpsKept, kDumpDays)) LOG("plugins: %s: %u old crash dump(s) removed", name.c_str(), n);
         return p;
     }
 
@@ -311,6 +322,9 @@ namespace
     // ---- unload helpers -----------------------------------------------------------------------
     void ReleaseResources(ModToolsPlugin* p)
     {
+        dof::Forget(p);
+        canvas::Forget(p);
+        settings::Forget(p);
         ui::UnregisterTag(p);
         mt::DiscardTag(p);
         for (void* f : p->filters) qt::DisarmEventFilter(f);
@@ -491,9 +505,12 @@ namespace plugins
         p->error = err;
         p->state = ModToolsPlugin::Failed;
         ++g_version;
+        dof::Forget(p);
+        canvas::Forget(p);
         hooks::ResetUntracked();     // it may have faulted between BeginUntracked and EndUntracked
         LOG("plugins: %s DISABLED: %s", p->name.c_str(), err);
         if (c.dumped) LOGW(L"plugins: minidump written to %s", c.dumpPath);
+        diskcap::Prune(p->dir, L"crash-*.dmp", kDumpsKept, kDumpDays);
         return false;
     }
 
@@ -568,6 +585,7 @@ namespace plugins
                 return false;
             }
         }
+        settings::Loaded(p);
         ++g_version;
         LOG("plugins: %s %s loaded (%s)", p->displayName.c_str(), p->version.c_str(), p->description.c_str());
         // a map may already be open: replay the load so the plugin starts in the right state
@@ -593,6 +611,7 @@ namespace plugins
         }
         LOG("plugins: unloading %s", p->name.c_str());
         Lifecycle lc{ p };                 // a disable arriving inside OnUnload must not start a second unload
+        if (p->state == ModToolsPlugin::Loaded) canvas::BeforeUnload(p);
         if ((p->state == ModToolsPlugin::Loaded || p->state == ModToolsPlugin::Failed) && p->api.OnUnload)
         {
             ModToolsPlugin::State keep = p->state;
@@ -662,6 +681,7 @@ namespace plugins
     void Forget(ModToolsPlugin* p)
     {
         if (!p || p->module) return;
+        settings::Forget(p);
         g_plugins.erase(std::remove(g_plugins.begin(), g_plugins.end(), p), g_plugins.end());
         WritePrivateProfileStringW(Widen(p->name).c_str(), nullptr, nullptr, g_iniPath.c_str());
         ++g_version;
@@ -673,7 +693,7 @@ namespace plugins
         for (size_t i = g_plugins.size(); i-- > 0;)
         {
             ModToolsPlugin* p = g_plugins[i];
-            if (!p->module && !p->unloadPending && GetFileAttributesW(p->dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) g_plugins.erase(g_plugins.begin() + i);
+            if (!p->module && !p->unloadPending && GetFileAttributesW(p->dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) { settings::Forget(p); g_plugins.erase(g_plugins.begin() + i); }
         }
         Discover();
         for (ModToolsPlugin* p : g_plugins) ProbeApps(p);
@@ -708,6 +728,7 @@ namespace plugins
         // the outermost tick runs before RoutineProcessing, so no hook is on the stack
         for (ModToolsPlugin* p : g_plugins)
             if (p->unloadPending && p->calls == 0 && !p->lifecycle) FinishPendingUnload(p);
+        if (std::none_of(g_plugins.begin(), g_plugins.end(), [](ModToolsPlugin* p) { return p->calls != 0; })) qt::FlushDeletes();
 
         // Global preference, local loaded state. Never write during reconciliation.
         // A fault is retried only on a new enable transition or explicit Reload.
@@ -729,10 +750,12 @@ namespace plugins
         for (ModToolsPlugin* p : g_plugins)
             if (p->state == ModToolsPlugin::Loaded && p->api.OnTick) Call(p, "OnTick", CallVoid, reinterpret_cast<void*>(p->api.OnTick));
         support::Tick();
+        bench::Tick();
     }
 
     void OnMapLoading(const std::wstring& path)
     {
+        bench::NoteMapLoading();
         for (ModToolsPlugin* p : LoadedSnapshot())
             if (p->state == ModToolsPlugin::Loaded && p->api.OnMapLoading) { WstrCall c{ p->api.OnMapLoading, path.c_str() }; Call(p, "OnMapLoading", CallWstr, &c); }
     }
@@ -740,6 +763,7 @@ namespace plugins
     void OnMapLoaded(const std::wstring& path)
     {
         support::NoteMapLoaded();
+        bench::NoteMapLoaded(path);
         for (ModToolsPlugin* p : LoadedSnapshot())
             if (p->state == ModToolsPlugin::Loaded && p->api.OnMapLoaded) { WstrCall c{ p->api.OnMapLoaded, path.c_str() }; Call(p, "OnMapLoaded", CallWstr, &c); }
     }
@@ -866,10 +890,30 @@ namespace plugins
         }
         if (first == "report" && rest == "ask") { mt::Post([]() { support::Report(true); }); return "asked"; }   // the menu's flow, boxes included
         if (first == "report") { if (rest != "status") support::Report(false); return support::ReportStatus(); }   // report [status]
+        if (first == "benchmark" && rest == "ask") { mt::Post([]() { bench::Run(true); }); return "asked"; }
+        if (first == "benchmark" && rest == "hardware") return bench::Hardware();
+        if (first == "benchmark") { if (rest != "status") bench::Run(false); return bench::Status(); }   // benchmark [status]
+        if (first == "canvases") return canvas::Describe();
+        if (first == "settings") return settings::Command(rest);   // settings [<Name> [list|show|get|set|reset]]
+        if (first == "dof" && !app::IsApe()) return dof::Command(rest);      // dof <mm> <units> <fstop> [nonear|full] | off | status | gpu 0|1
         if (first == "startguard") return support::StartGuardStatus();
+        if (first == "variantguard") return support::VariantGuardStatus();
         if (first == "whatsnew") { support::ShowWhatsNew(); return "shown"; }
+        if (first == "festive") return festive::Command(rest);   // festive [on|off|auto]: the December look
         if (first == "about") { support::ShowAbout(); return "shown"; }
         if (first == "host") return std::string("RadiantPlugins host inside ") + app::Name() + " (pid " + std::to_string(GetCurrentProcessId()) + ")";
+        if (first == "uitext")      // uitext <class> [index]: ui->PlainText of that FindChild under the main window
+        {
+            const ModToolsUiApi* u = qt::Bind() ? hostapi::Table()->ui : nullptr;
+            size_t cut = rest.find(' ');
+            std::string cls = rest.substr(0, cut);
+            int index = cut == std::string::npos ? 0 : atoi(rest.c_str() + cut + 1);
+            void* w = u && !cls.empty() ? u->FindChild(nullptr, cls.c_str(), index) : nullptr;
+            if (!w) return "no " + cls + " " + std::to_string(index);
+            std::string t(u->PlainText(w, nullptr, 0), '\0');
+            u->PlainText(w, &t[0], t.size() + 1);
+            return std::to_string(t.size()) + " bytes\n" + t;
+        }
         if (first == "menus")       // menus [Edit]
         {
             void* mw = qt::Bind() ? dock::MainWindowWidget() : nullptr;

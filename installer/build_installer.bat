@@ -13,9 +13,16 @@ if not "%VER%"=="%HOSTVER%" (echo INSTALLER FAILED: version %VER% but src\versio
 call build.bat Release || exit /b 1
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
 msbuild plugins\RadiantPlus\RadiantPlus.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=%CD%\ /v:m /nologo || (echo INSTALLER FAILED: RadiantPlus build & exit /b 1)
+rem The settings lists the Plugins window shows for plugins that run in another program
+if not exist build\settingsgen mkdir build\settingsgen
+cl /nologo /std:c++17 /EHsc /MT /O1 /W3 /D_CRT_SECURE_NO_WARNINGS /Isdk /Iplugins\common /Fobuild\settingsgen\ /Febuild\settingsgen\settingsgen.exe installer\settingsgen.cpp || (echo INSTALLER FAILED: settingsgen build & exit /b 1)
+build\settingsgen\settingsgen.exe build\Release\plugins || (echo INSTALLER FAILED: settings lists & exit /b 1)
 rem DXVK is not in git: fetch the pinned release (hash checked) when missing
 if not exist plugins\RadiantPlus\dxvk\d3d11.dll powershell -NoProfile -ExecutionPolicy Bypass -File plugins\RadiantPlus\dxvk\fetch_dxvk.ps1 || (echo INSTALLER FAILED: DXVK fetch & exit /b 1)
 if not exist plugins\RadiantPlus\dxvk\dxgi.dll powershell -NoProfile -ExecutionPolicy Bypass -File plugins\RadiantPlus\dxvk\fetch_dxvk.ps1 || (echo INSTALLER FAILED: DXVK fetch & exit /b 1)
+
+rem APE+'s 3P anims are game content kept out of git: a release copies plugins\APEPlus\player3p from the source checkout
+if not exist plugins\APEPlus\player3p\source_data\_apeplus\apeplus.gdt echo NOTE: no plugins\APEPlus\player3p, the installer ships without APE+'s 3P anims
 
 set ISCC=
 for %%p in ("%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" "%ProgramFiles%\Inno Setup 6\ISCC.exe") do if not defined ISCC if exist %%p set ISCC=%%~p

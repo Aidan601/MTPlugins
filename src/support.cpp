@@ -1,16 +1,21 @@
 // MAP (support.h has the contract)
 //   start guard ........ GuardKey, Alive, ReadGuard/WriteGuard, StartGuardBegin, SafeStart, NoteMapLoaded, Tick
-//   problem report ..... CollectDumps, TailCopy, Summary, ReportWorker, Report
+//   variant guard ...... PageAllows, VariantHoldsPointer, hk_VariantClear, ImportSlot, InstallVariantGuard, VariantGuardStatus
+//   problem report ..... CollectDumps, TailCopy, CollectEvents, Summary, ReportWorker, Report
 //   what's new ......... kNotes (the text per release and plugin), VersionLess, BuildWhatsNewHtml, ShowWhatsNew, MaybeShowWhatsNew
 //   about .............. LogoHtml, BuildAboutHtml, ShowAbout
 #include <windows.h>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <oleauto.h>
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cstdint>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -22,9 +27,11 @@
 #include "mainthread.h"
 #include "dock.h"
 #include "qt.h"
+#include "bench.h"
 #include "log.h"
 #include "version.h"
 #include "browse.h"
+#include "festive.h"
 
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -121,6 +128,82 @@ namespace
         return cl.find(L" -led") != std::wstring::npos;     // -led / -ledSilent: the launcher's light bake, no window
     }
 
+    // ---- variant guard -----------------------------------------------------------------------------------------
+    // Both editors clear a VARIANT they never initialise in their startup video adapter query, junk there crashes them.
+    // x64 VARIANT: vt at +0, payload at +8
+    using VariantClearFn = HRESULT(WINAPI*)(void*);
+    VariantClearFn    g_variantClear = nullptr;
+    std::atomic<long> g_variantCaught{ 0 };
+
+    const DWORD kPageRead  = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const DWORD kPageWrite = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+    bool PageAllows(const void* p, size_t bytes, DWORD want)
+    {
+        if (!p || !bytes) return false;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return false;
+        if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(mbi.Protect & want)) return false;
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(p);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        return begin <= end && bytes <= end - begin;
+    }
+
+    // vt values whose payload VariantClear releases or frees. It rejects an invalid vt without touching the pointer
+    bool VariantHoldsPointer(VARTYPE vt)
+    {
+        if (vt & ~VARTYPE(VT_TYPEMASK | VT_ARRAY | VT_BYREF)) return false;
+        const VARTYPE base = vt & VT_TYPEMASK;
+        if (vt & (VT_ARRAY | VT_BYREF)) return base <= VT_CLSID;
+        switch (base)
+        {
+        case VT_BSTR: case VT_DISPATCH: case VT_UNKNOWN: case VT_RECORD: case VT_SAFEARRAY: case VT_VARIANT: return true;
+        default: return false;
+        }
+    }
+
+    HRESULT WINAPI hk_VariantClear(void* v)
+    {
+        if (!PageAllows(v, 16, kPageWrite)) return E_INVALIDARG;
+        const VARTYPE vt = *static_cast<VARTYPE*>(v);
+        void* payload = *reinterpret_cast<void**>(static_cast<char*>(v) + 8);
+        bool bad = payload && VariantHoldsPointer(vt) && !PageAllows(payload, sizeof(void*), kPageRead);
+        if (!bad && payload && !(vt & (VT_ARRAY | VT_BYREF))
+            && ((vt & VT_TYPEMASK) == VT_DISPATCH || (vt & VT_TYPEMASK) == VT_UNKNOWN))
+            bad = !PageAllows(*reinterpret_cast<void**>(payload), sizeof(void*), kPageRead);   // Release goes through the vtable
+        if (!bad) return g_variantClear(v);
+        const long n = g_variantCaught.fetch_add(1) + 1;
+        if (n <= 8) LOG("variantguard: VARIANT at 0x%p holds vt 0x%04X with the unreadable pointer 0x%p, left empty (%ld so far)",
+                        v, unsigned(vt), payload, n);
+        *static_cast<VARTYPE*>(v) = VT_EMPTY;
+        *reinterpret_cast<unsigned long long*>(static_cast<char*>(v) + 8) = 0;
+        return S_OK;
+    }
+
+    // Both editors import oleaut32 by ordinal, so the ordinal is what matches (the name covers a by-name import)
+    void** ImportSlot(HMODULE m, const char* dll, const char* name, WORD ordinal)
+    {
+        if (!m) return nullptr;
+        char* base = reinterpret_cast<char*>(m);
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (!dir.VirtualAddress) return nullptr;
+        for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; ++imp)
+        {
+            if (_stricmp(base + imp->Name, dll) != 0 || !imp->OriginalFirstThunk) continue;
+            auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
+            auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
+            for (; names->u1.AddressOfData; ++names, ++slots)
+            {
+                const bool byOrdinal = IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal);
+                if (byOrdinal ? (ordinal && IMAGE_ORDINAL64(names->u1.Ordinal) == ordinal)
+                              : strcmp(reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData)->Name, name) == 0)
+                    return reinterpret_cast<void**>(&slots->u1.Function);
+            }
+        }
+        return nullptr;
+    }
+
     // ---- problem report ----------------------------------------------------------------------------------------
     std::mutex  g_reportMu;
     std::string g_reportStatus = "no report made yet";
@@ -138,7 +221,7 @@ namespace
     {
         std::wstring desktop, name;    // name = MTPlugins-report-<stamp>
         std::vector<FileItem> files;
-        std::string summary;
+        std::string summary, benchHead, benchEditor;
         bool interactive = false;
     };
 
@@ -242,6 +325,74 @@ namespace
         RemoveDirectoryW(dir.c_str());
     }
 
+    // Application event log entries (crash 1000, WER 1001, hang 1002) of the last 14 days that name a mod tools
+    // program, through wevtutil. A crash that bypasses the editor's own dump writer leaves only these.
+    std::string CollectEvents(const std::wstring& dst)
+    {
+        wchar_t sys[MAX_PATH] = {};
+        GetSystemDirectoryW(sys, MAX_PATH);
+        std::wstring exe = std::wstring(sys) + L"\\wevtutil.exe";
+        if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return "wevtutil.exe not found";
+        std::wstring raw = dst + L".raw";
+        SECURITY_ATTRIBUTES sa{ sizeof sa, nullptr, TRUE };
+        HANDLE out = CreateFileW(raw.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
+        if (out == INVALID_HANDLE_VALUE) return "could not write the raw file";
+        std::wstring cmd = L"\"" + exe + L"\" qe Application \"/q:*[System[(EventID=1000 or EventID=1001 or EventID=1002) and TimeCreated[timediff(@SystemTime) <= 1209600000]]]\" /f:text /rd:true /c:400";
+        STARTUPINFOW si{ sizeof si };
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = out; si.hStdError = out; si.hStdInput = nullptr;
+        PROCESS_INFORMATION pi{};
+        bool started = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != FALSE;
+        CloseHandle(out);
+        if (!started) { DeleteFileW(raw.c_str()); return "wevtutil could not start (error " + std::to_string(GetLastError()) + ")"; }
+        CloseHandle(pi.hThread);
+        if (WaitForSingleObject(pi.hProcess, 30000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        std::string text;
+        {
+            HANDLE in = CreateFileW(raw.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (in != INVALID_HANDLE_VALUE)
+            {
+                std::vector<char> buf(1 << 16);
+                DWORD got = 0;
+                while (ReadFile(in, buf.data(), DWORD(buf.size()), &got, nullptr) && got) text.append(buf.data(), got);
+                CloseHandle(in);
+            }
+        }
+        DeleteFileW(raw.c_str());
+        text.erase(std::remove(text.begin(), text.end(), '\0'), text.end());   // wevtutil leaves stray NULs in its text output
+        // one block per event, kept when it names one of our programs
+        std::vector<std::string> blocks;
+        size_t pos = 0;
+        while (pos < text.size())
+        {
+            size_t next = text.find("\nEvent[", pos + 1);
+            if (next == std::string::npos) next = text.size(); else ++next;
+            blocks.push_back(text.substr(pos, next - pos));
+            pos = next;
+        }
+        const char* names[] = { "radiant_modtools", "asseteditor_modtools", "modlauncher", "blackops3", "cod2map64", "linker_modtools", "radiantplugins" };
+        std::string kept;
+        int n = 0;
+        for (const std::string& b : blocks)
+        {
+            std::string low = b;
+            for (char& c : low) c = char(tolower(static_cast<unsigned char>(c)));
+            bool hit = false;
+            for (const char* nm : names) if (low.find(nm) != std::string::npos) { hit = true; break; }
+            if (hit) { kept += b; if (kept.empty() || kept.back() != '\n') kept += '\n'; ++n; }
+        }
+        std::string note = std::to_string(n) + " of " + std::to_string(blocks.size()) + " crash, hang and WER event(s) of the last 14 days name the mod tools";
+        std::string head = "Windows Application event log: EventID 1000 (crash), 1001 (WER report), 1002 (hang), last 14 days, newest first, only entries that name a mod tools program.\n" + note + "\n\n";
+        HANDLE f = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return note + "; the file could not be written";
+        DWORD put = 0;
+        WriteFile(f, head.data(), DWORD(head.size()), &put, nullptr);
+        if (!kept.empty()) WriteFile(f, kept.data(), DWORD(kept.size()), &put, nullptr);
+        CloseHandle(f);
+        return note;
+    }
+
     // Windows 10 1803 and later ship bsdtar, which writes zip files with -a and a .zip name
     bool Zip(const std::wstring& parent, const std::wstring& folder, const std::wstring& zip)
     {
@@ -313,6 +464,14 @@ namespace
                 done += std::string(ok ? "  " : "  FAILED ") + Narrow(f.dest) + " <- " + Narrow(f.src) + "\n";
                 ++g_reportCopied;
             }
+            MakeDirs(dir + L"\\windows");
+            done += "  windows\\events.txt <- the Application event log (" + CollectEvents(dir + L"\\windows\\events.txt") + ")\n";
+            {
+                std::string b = bench::Compose(job->benchHead, job->benchEditor);
+                HANDLE bh = CreateFileW((dir + L"\\benchmark.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+                if (bh != INVALID_HANDLE_VALUE) { DWORD put; WriteFile(bh, b.data(), DWORD(b.size()), &put, nullptr); CloseHandle(bh); }
+                done += "  benchmark.txt <- hardware and a short speed test of this PC\n";
+            }
             g_reportZipping = true;
             std::string text = job->summary + "\nFiles in this report:\n" + done;
             HANDLE h = CreateFileW((dir + L"\\report.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -370,6 +529,8 @@ namespace
         s += "Windows: " + WindowsVersion() + "\n";
         s += "Plugins folder: " + Narrow(plugins::Root()) + "\n";
         s += "Start guard: " + support::StartGuardStatus() + "\n";
+        s += "\nHardware:\n";
+        { std::string hw = bench::Hardware(); for (size_t a = 0, b; a < hw.size(); a = b + 1) { b = hw.find('\n', a); if (b == std::string::npos) b = hw.size(); s += "  " + hw.substr(a, b - a) + "\n"; } }
         s += "\nPlugins (name, version, state here, enabled, editors, error):\n";
         for (ModToolsPlugin* p : plugins::All())
             s += "  " + p->name + (p->displayName.empty() || p->displayName == p->name ? "" : " (" + p->displayName + ")") + ", " + (p->version.empty() ? "?" : p->version) + ", "
@@ -385,6 +546,43 @@ namespace
     struct Note { const char* release; const char* plugin; uint32_t apps; const char* html; };
     const uint32_t kAllApps = MODTOOLS_APP_RADIANT | MODTOOLS_APP_APE | MODTOOLS_APP_LAUNCHER;
     const Note kNotes[] = {
+        // ---- 1.2.0 ----
+        { "1.2.0", nullptr, kAllApps,
+          "<b>Plugins</b> (Ctrl+Shift+P)<br>Change a plugin's settings right in the Plugins window instead of editing its ini file." },
+        { "1.2.0", nullptr, MODTOOLS_APP_RADIANT | MODTOOLS_APP_APE,
+          "<b>Stability</b><br>Fixed a rare crash a few seconds after Radiant or APE starts." },
+        { "1.2.0", nullptr, kAllApps,
+          "<b>Disk space</b><br>MTPlugins now limits its own crash dumps, logs and caches, and clears out old ones." },
+        { "1.2.0", nullptr, kAllApps,
+          "<b>Benchmark</b><br>Plugins > Run benchmark... tests your PC and saves the result to your Desktop, to send along when something runs slowly." },
+        { "1.2.0", "RadiantPlus", MODTOOLS_APP_RADIANT,
+          "<b>Radiant+</b><ul>"
+          "<li>Big maps load much faster.</li>"
+          "<li>Higher frame rates in the 3D view on big maps.</li>"
+          "<li>Much larger maps can now be opened, as long as your PC has enough memory.</li>"
+          "<li>File > New Map lets you start from an empty map or any installed template.</li>"
+          "<li>FX Browser previews load faster and performance has been improved.</li>"
+          "<li>Steps and Repeats in the Surface Inspector are no longer cut off after the first digit.</li>"
+          "<li>Fixed items in the 2D views flickering or disappearing.</li></ul>" },
+        { "1.2.0", "TeamCreate", MODTOOLS_APP_RADIANT,
+          "<b>Team Create</b> (Ctrl+Shift+T)<ul>"
+          "<li>Custom assets reach everyone faster, most of all with a direct connection to the host.</li>"
+          "<li>Images show up before their full source file has arrived.</li></ul>" },
+        { "1.2.0", "PlayTest", MODTOOLS_APP_RADIANT,
+          "<b>Play Test</b><ul>"
+          "<li>Fixed Play Test's script changes also running in normal games.</li>"
+          "<li>Restarting the map at game over is now off by default.</li>"
+          "<li>Live Edit no longer adds a <code>_playtest_live</code> GDT to your source_data.</li></ul>" },
+        { "1.2.0", "APEPlus", MODTOOLS_APP_APE,
+          "<b>APE+</b><ul>"
+          "<li>Weapon preview: select a weapon to see its first and third person animations in the Preview window, with fx and sounds.</li>"
+          "<li>Two new buttons in the Preview bar turn sounds and fx on and off.</li>"
+          "<li>APE looks for changed GDT files faster.</li></ul>" },
+        { "1.2.0", "LauncherPlus", MODTOOLS_APP_LAUNCHER,
+          "<b>Launcher+</b><ul>"
+          "<li>Fixed a build being skipped right after its sounds failed to convert. The conversion is now tried again and its errors stay visible.</li>"
+          "<li>Fixed links never being skipped again after a sound change.</li>"
+          "<li>The light bake cache no longer grows past its size limit during a bake.</li></ul>" },
         // ---- 1.1.3 ----
         { "1.1.3", nullptr, MODTOOLS_APP_RADIANT | MODTOOLS_APP_APE,
           "<b>Problem reports</b><br>When Radiant or APE stops responding for a few seconds, the report now records where it froze, so freezes can be fixed from your reports." },
@@ -472,6 +670,8 @@ namespace
     };
 
     void* g_whatsNew = nullptr;          // QDialog, built on first use, hidden between uses
+    void* g_whatsNewContent = nullptr;   // the scrolled widget in it
+    void* g_holidayBox = nullptr;        // its December check box
 
     // Plugins whose version changed since this application last showed What's new (ours and community plugins alike;
     // seen versions in the host ini as [whatsnew] <app>.<Name>=<version>). Computed once per session.
@@ -494,10 +694,11 @@ namespace
         return p && !p->displayName.empty() ? p->displayName : name;
     }
 
-    // MTPlugins-logo.png next to the host DLL (480 wide, shown unscaled), empty when it is missing
+    // MTPlugins-logo.png (in December MTPlugins-logo-festive.png) next to the host DLL, 480 wide, shown unscaled, empty when missing
     std::string LogoHtml()
     {
-        const std::wstring path = Cfg().dllDir + L"\\MTPlugins-logo.png";
+        std::wstring path = Cfg().dllDir + L"\\MTPlugins-logo-festive.png";
+        if (!festive::Season() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) path = Cfg().dllDir + L"\\MTPlugins-logo.png";
         if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return "";
         std::string src = Narrow(path);
         for (char& c : src) if (c == '\\') c = '/';
@@ -508,6 +709,7 @@ namespace
     {
         const std::string logo = LogoHtml();
         std::string h = logo.empty() ? "<h3>MTPlugins " MTPLUGINS_VERSION "</h3>" : logo + "<h3 align=\"center\">Version " MTPLUGINS_VERSION "</h3>";
+        if (festive::Season()) h += "<p align=\"center\">Happy Holidays!</p>";
         const char* where = app::IsLauncher() ? "the Mod Tools Launcher" : app::IsApe() ? "APE" : "Radiant";
         if (!g_changes.empty())
         {
@@ -554,6 +756,7 @@ namespace
         return h;
     }
 
+    void OnHolidayBox(void*, void** args) { festive::SetEnabled(*static_cast<bool*>(args[1])); }   // the next tick redraws
     void CloseWhatsNew(void*, void**) { if (g_whatsNew) qt::SetVisible(g_whatsNew, false); }
 
     void* g_about = nullptr;             // QDialog, built on first use, hidden between uses
@@ -621,6 +824,64 @@ namespace
     }
 
     void CloseAbout(void*, void**) { if (g_about) qt::SetVisible(g_about, false); }
+
+    // ---- the report question: what is collected, and a box for the user's own words ----
+    struct DlgBuf
+    {
+        std::vector<WORD> w;
+        void D(DWORD v) { w.push_back(LOWORD(v)); w.push_back(HIWORD(v)); }
+        void Str(const wchar_t* t) { while (*t) w.push_back(WORD(*t++)); w.push_back(0); }
+        void Item(DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls, const wchar_t* text)
+        {
+            if (w.size() & 1) w.push_back(0);
+            D(style | WS_CHILD | WS_VISIBLE); D(0);
+            w.push_back(WORD(x)); w.push_back(WORD(y)); w.push_back(WORD(cx)); w.push_back(WORD(cy)); w.push_back(id);
+            w.push_back(0xFFFF); w.push_back(cls);
+            Str(text); w.push_back(0);
+        }
+    };
+    const WORD kIdDescription = 100;
+
+    INT_PTR CALLBACK AskReportProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        if (msg == WM_INITDIALOG)
+        {
+            SetWindowLongPtrW(h, DWLP_USER, lp);
+            SendDlgItemMessageW(h, kIdDescription, EM_SETLIMITTEXT, 4000, 0);
+            SetFocus(GetDlgItem(h, kIdDescription));
+            return FALSE;
+        }
+        if (msg == WM_COMMAND && LOWORD(wp) == IDOK)
+        {
+            HWND e = GetDlgItem(h, kIdDescription);
+            std::wstring t(size_t(GetWindowTextLengthW(e)) + 1, L'\0');
+            t.resize(size_t(GetWindowTextW(e, &t[0], int(t.size()))));
+            *reinterpret_cast<std::string*>(GetWindowLongPtrW(h, DWLP_USER)) = Narrow(t);
+            EndDialog(h, 1);
+            return TRUE;
+        }
+        if (msg == WM_COMMAND && LOWORD(wp) == IDCANCEL) { EndDialog(h, 0); return TRUE; }
+        return FALSE;
+    }
+
+    // false = cancelled
+    bool AskReport(std::string& description)
+    {
+        DlgBuf b;
+        b.D(DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU); b.D(0);
+        b.w.push_back(5); b.w.push_back(0); b.w.push_back(0); b.w.push_back(280); b.w.push_back(178);
+        b.w.push_back(0); b.w.push_back(0); b.Str(L"MTPlugins");
+        b.w.push_back(9); b.Str(L"Segoe UI");
+        b.Item(SS_LEFT, 8, 8, 264, 44, 0xFFFF, 0x0082,
+               L"Save a problem report?\n\nLogs, settings, crash dumps, your recent editor actions and a short speed test of this PC are saved as a zip on your Desktop. "
+               L"Nothing is sent. It may contain your Windows user name and map names, so check it before posting it publicly.");
+        b.Item(SS_LEFT, 8, 58, 264, 10, 0xFFFF, 0x0082, L"What went wrong, and what were you doing? (optional)");
+        b.Item(ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER | WS_TABSTOP, 8, 70, 264, 78, kIdDescription, 0x0081, L"");
+        b.Item(BS_DEFPUSHBUTTON | WS_TABSTOP, 152, 156, 60, 14, IDOK, 0x0080, L"Save report");
+        b.Item(BS_PUSHBUTTON | WS_TABSTOP, 216, 156, 56, 14, IDCANCEL, 0x0080, L"Cancel");
+        return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<DLGTEMPLATE*>(b.w.data()), mt::MainWindow(), AskReportProc,
+                                       reinterpret_cast<LPARAM>(&description)) == 1;
+    }
 }
 
 namespace support
@@ -657,6 +918,7 @@ namespace support
     bool SafeStart() { return g_safe; }
     void NoteMapLoaded() { if (!g_mapAt) g_mapAt = GetTickCount64(); }
 
+    void HolidayChanged();
     void Tick()
     {
         if (!plugins::Initialized()) return;
@@ -676,6 +938,7 @@ namespace support
             }
         }
         if (now - g_initAt > 3000) MaybeShowWhatsNew();
+        if (festive::Tick()) HolidayChanged();
     }
 
     std::string StartGuardStatus()
@@ -683,6 +946,28 @@ namespace support
         if (!g_guarded) return Headless() ? "off (headless)" : "off (dev build; [startguard] enabled=1 turns it on)";
         return std::to_string(g_failures) + " unsettled start(s) before this one, " + (g_settled ? "this start settled" : "this start not settled yet")
                + (g_safe ? ", started without plugins" : "");
+    }
+
+    // ---- variant guard -----------------------------------------------------------------------------------------
+    void InstallVariantGuard()
+    {
+        if (!app::IsRadiant() && !app::IsApe()) return;
+        HMODULE ole = GetModuleHandleW(L"oleaut32.dll");
+        void* real = ole ? reinterpret_cast<void*>(GetProcAddress(ole, "VariantClear")) : nullptr;
+        void** slot = ImportSlot(GetModuleHandleW(nullptr), "oleaut32.dll", "VariantClear", 9);
+        if (!slot || !real || *slot != real) { LOG("variantguard: off (the VariantClear import is not where expected)"); return; }
+        g_variantClear = reinterpret_cast<VariantClearFn>(real);
+        DWORD old = 0;
+        if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) { LOG("variantguard: off (the import slot stayed read-only)"); return; }
+        InterlockedExchangePointer(slot, reinterpret_cast<void*>(&hk_VariantClear));
+        VirtualProtect(slot, sizeof(void*), old, &old);
+        LOG("variantguard: on (%s's VariantClear import at 0x%p)", app::Name(), static_cast<void*>(slot));
+    }
+
+    std::string VariantGuardStatus()
+    {
+        if (!g_variantClear) return "off";
+        return "on, " + std::to_string(g_variantCaught.load()) + " bad variant(s) left empty";
     }
 
     // ---- problem report ----------------------------------------------------------------------------------------
@@ -800,26 +1085,8 @@ namespace support
     void Report(bool ask)
     {
         if (g_reportBusy) { if (ask) MessageBoxW(mt::MainWindow(), L"A report is being made already.", L"MTPlugins", MB_OK | MB_ICONINFORMATION); return; }
-        if (ask)
-        {
-            const wchar_t* q = L"Logs, settings, crash dumps and your recent editor actions are saved as a zip on your Desktop.\n\n"
-                               L"Nothing is sent. It may contain your Windows user name and map names, so check it before posting it publicly.";
-            int choice = 0;
-            const bool shown = WithTaskDialog([&](TaskDialogIndirectFn fn)
-                {
-                    TASKDIALOGCONFIG td = { sizeof td };
-                    td.hwndParent = mt::MainWindow(); td.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
-                    td.dwCommonButtons = TDCBF_YES_BUTTON | TDCBF_NO_BUTTON; td.pszWindowTitle = L"MTPlugins"; td.pszMainIcon = TD_INFORMATION_ICON;
-                    td.pszMainInstruction = L"Save a problem report?"; td.pszContent = q;
-                    return SUCCEEDED(fn(&td, &choice, nullptr, nullptr));
-                });
-            if (!shown)
-            {
-                const std::wstring box = std::wstring(L"Save a problem report?\n\n") + q;
-                choice = MessageBoxW(mt::MainWindow(), box.c_str(), L"MTPlugins", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
-            }
-            if (choice != IDYES) return;
-        }
+        std::string description;
+        if (ask && !AskReport(description)) return;
         ReportJob* job = new ReportJob;
         job->interactive = ask;
         PWSTR desk = nullptr;
@@ -847,6 +1114,18 @@ namespace support
         std::string notes;
         for (const Found& f : CollectDumps(notes)) job->files.push_back({ f.path, L"dumps\\" + f.file, false });
         job->summary = Summary(notes);
+        if (!description.empty())
+        {
+            std::string d = "\nThe problem in the user's words:\n  ";
+            for (char c : description) { if (c == '\r') continue; d += c; if (c == '\n') d += "  "; }
+            job->summary += d + "\n";
+        }
+        // a plugin answers the "reportinfo" command with its state for the report
+        std::string info;
+        for (ModToolsPlugin* p : plugins::All())
+            if (const char* r = plugins::CommandTo(p, "reportinfo")) { if (*r) info += "[" + p->name + "]\n" + r + (r[strlen(r) - 1] == '\n' ? "" : "\n"); }
+        if (!info.empty()) job->summary += "\nPlugin status:\n" + info;
+        job->benchHead = bench::Head("report"); job->benchEditor = bench::EditorLines();
 
         g_reportBusy = true;
         g_reportCopied = 0; g_reportTotal = int(job->files.size()); g_reportZipping = false;
@@ -861,6 +1140,22 @@ namespace support
     std::string ReportStatus() { std::lock_guard<std::mutex> lk(g_reportMu); return std::string(g_reportBusy ? "busy: " : "") + g_reportStatus; }
 
     // ---- what's new --------------------------------------------------------------------------------------------
+    void ShowHolidayBox()
+    {
+        if (!g_holidayBox) return;
+        qt::SetChecked(g_holidayBox, festive::Enabled());
+        qt::SetVisible(g_holidayBox, festive::December());
+    }
+    // the look was switched on or off, here or in another program, or the month changed
+    void HolidayChanged()
+    {
+        ShowHolidayBox();
+        if (void* label = g_whatsNew ? qt::FindChildByName(g_whatsNew, "MTPluginsWhatsNewText") : nullptr) qt::SetLabelText(label, BuildWhatsNewHtml().c_str());
+        if (void* label = g_about ? qt::FindChildByName(g_about, "MTPluginsAboutText") : nullptr) qt::SetLabelText(label, BuildAboutHtml().c_str());
+        if (g_whatsNew && qt::IsVisible(g_whatsNew)) festive::Snow(g_whatsNewContent, g_whatsNew);
+        if (g_about && qt::IsVisible(g_about)) festive::Snow(g_about, g_about);
+    }
+
     void ShowWhatsNew()
     {
         if (!qt::Bind()) return;
@@ -870,7 +1165,7 @@ namespace support
             g_whatsNew = qt::Dialog("What's new in MTPlugins", mw);
             void* outer = qt::VBox(g_whatsNew);
             qt::LayoutMargins(outer, 8, 8, 8, 8);
-            void* content = qt::Widget(nullptr);
+            void* content = g_whatsNewContent = qt::Widget(nullptr);
             void* box = qt::VBox(content);
             qt::LayoutMargins(box, 4, 4, 4, 4);
             void* label = qt::Label(BuildWhatsNewHtml().c_str(), content);
@@ -882,6 +1177,10 @@ namespace support
             if (scroll) qt::BoxAddWidget(outer, scroll, 1);
             else { qt::SetParent(content, g_whatsNew); qt::BoxAddWidget(outer, content, 1); }
             void* row = qt::HBox();
+            g_holidayBox = qt::CheckBox("Holiday icons and snow", g_whatsNew);
+            qt::SetToolTip(g_holidayBox, "The December look of Radiant, APE and the Mod Tools Launcher. It goes away by itself in January.");
+            qt::BoxAddWidget(row, g_holidayBox);
+            qt::Connect(g_holidayBox, qt::Signal::ButtonToggled, OnHolidayBox, nullptr);
             qt::BoxAddStretch(row);
             void* close = qt::PushButton("Close", g_whatsNew);
             qt::Connect(close, qt::Signal::ButtonClicked, CloseWhatsNew, nullptr);
@@ -893,7 +1192,9 @@ namespace support
             qt::Resize(g_whatsNew, w, h);
         }
         else if (void* label = qt::FindChildByName(g_whatsNew, "MTPluginsWhatsNewText")) qt::SetLabelText(label, BuildWhatsNewHtml().c_str());
+        ShowHolidayBox();
         qt::SetVisible(g_whatsNew, true);
+        festive::Snow(g_whatsNewContent, g_whatsNew);
         qt::Raise(g_whatsNew);
         qt::ActivateWindow(g_whatsNew);
     }
@@ -920,6 +1221,7 @@ namespace support
         }
         else if (void* label = qt::FindChildByName(g_about, "MTPluginsAboutText")) qt::SetLabelText(label, BuildAboutHtml().c_str());
         qt::SetVisible(g_about, true);
+        festive::Snow(g_about, g_about);
         // centred in the work area of the screen that holds the main window
         HWND self = reinterpret_cast<HWND>(qt::WinId(g_about));
         RECT r{};

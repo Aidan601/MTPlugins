@@ -4,7 +4,11 @@
 ; The launcher's update runs it as /SILENT /RELAUNCH=1: previous folder, plugins and tasks, then the launcher again.
 
 #ifndef AppVersion
-  #define AppVersion "1.1.3"
+  #define AppVersion "1.2.0"
+#endif
+; the month of the festive wizard pictures
+#ifndef FestiveMonth
+  #define FestiveMonth "12"
 #endif
 #define Bin "..\build\Release"
 #if FileExists(AddBackslash(SourcePath) + "..\LICENSE")
@@ -33,6 +37,7 @@ DefaultDirName={code:DefaultGameDir}
 AppendDefaultDirName=no
 DirExistsWarning=no
 UsePreviousAppDir=yes
+DisableDirPage=no
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
 PrivilegesRequired=admin
@@ -86,6 +91,8 @@ Name: "playtest"; Description: "Play Test: Play test your maps within Radiant, s
 ; Play Test: Defender removes BO3LiveBridge.dll otherwise. BuildPlus: the process exclusions of defender_exclusions.ps1.
 Name: "defenderplaytest"; Description: "Keep Windows Defender from deleting Play Test's files (recommended)"; GroupDescription: "Windows Defender:"; Components: playtest; Check: IsAdmin
 Name: "defenderbuild"; Description: "Faster map builds: Windows Defender skips scanning files the compiler and linker open"; GroupDescription: "Windows Defender:"; Components: buildplus; Check: IsAdmin
+; Start menu entries for the stock exes (the loader brings the plugins), all users for an administrator install
+Name: "startmenu"; Description: "Add the Mod Tools Launcher, Radiant and APE to the Start menu"; GroupDescription: "Shortcuts:"
 
 [Files]
 ; loader and host
@@ -93,6 +100,10 @@ Source: "{#Bin}\d3d9.dll"; DestDir: "{app}\bin"; Components: core; Flags: ignore
 Source: "..\loader\RadiantLoader.ini"; DestDir: "{app}\bin"; Components: core; Flags: onlyifdoesntexist; Check: FullRun
 Source: "{#Bin}\RadiantPlugins.dll"; DestDir: "{app}\bin\plugins"; Components: core; Flags: ignoreversion; Check: FullRun
 Source: "images\MTPlugins-logo.png"; DestDir: "{app}\bin\plugins"; Components: core; Flags: ignoreversion; Check: FullRun
+Source: "images\MTPlugins-logo-festive.png"; DestDir: "{app}\bin\plugins"; Components: core; Flags: ignoreversion; Check: FullRun
+; the wizard pictures of December (FestiveWizard)
+Source: "images\wizard-festive-*.bmp"; Flags: dontcopy
+Source: "images\wizard-small-festive-*.bmp"; Flags: dontcopy
 Source: "..\dist_template\RadiantPlugins.ini"; DestDir: "{app}\bin\plugins"; Components: core; Flags: onlyifdoesntexist; Check: FullRun
 Source: "{#LicenseText}"; DestDir: "{app}\bin\plugins"; DestName: "MTPlugins-LICENSE.txt"; Components: core; Flags: ignoreversion; Check: FullRun
 ; Browse plugins: a copy of this Setup and bundled.ini (not when the copy itself runs)
@@ -108,6 +119,7 @@ Source: "..\plugins\TeamCreate\README.md"; DestDir: "{app}\bin\plugins\TeamCreat
 Source: "{#Bin}\plugins\RadiantPlus\RadiantPlus.dll"; DestDir: "{app}\bin\plugins\RadiantPlus"; Components: radiantplus; Flags: ignoreversion; Check: Wanted('RadiantPlus')
 Source: "..\plugins\RadiantPlus\RadiantPlus.ini"; DestDir: "{app}\bin\plugins\RadiantPlus"; Components: radiantplus; Flags: onlyifdoesntexist; Check: Wanted('RadiantPlus')
 Source: "..\plugins\RadiantPlus\README.md"; DestDir: "{app}\bin\plugins\RadiantPlus"; Components: radiantplus; Flags: ignoreversion; Check: Wanted('RadiantPlus')
+Source: "{#Bin}\plugins\RadiantPlus\RadiantPlus.radiant.settings"; DestDir: "{app}\bin\plugins\RadiantPlus"; Components: radiantplus; Flags: ignoreversion; Check: Wanted('RadiantPlus')
 Source: "..\themes\*"; DestDir: "{app}\bin\plugins\RadiantPlus\themes"; Components: radiantplus; Flags: ignoreversion recursesubdirs; Check: Wanted('RadiantPlus')
 ; DXVK 3.1.1 (doitsujin/dxvk, zlib) for the renderer switch, off until the user turns it on (fetched by build_installer.bat)
 ; APE Plus reads Radiant Plus's copy, so it gets its own only without Radiant Plus
@@ -122,13 +134,21 @@ Source: "..\plugins\RadiantPlus\dxvk\version.txt"; DestDir: "{app}\bin\plugins\A
 Source: "{#Bin}\plugins\APEPlus\APEPlus.dll"; DestDir: "{app}\bin\plugins\APEPlus"; Components: apeplus; Flags: ignoreversion; Check: Wanted('APEPlus')
 Source: "..\plugins\APEPlus\APEPlus.ini"; DestDir: "{app}\bin\plugins\APEPlus"; Components: apeplus; Flags: onlyifdoesntexist; Check: Wanted('APEPlus')
 Source: "..\plugins\APEPlus\README.md"; DestDir: "{app}\bin\plugins\APEPlus"; Components: apeplus; Flags: ignoreversion; Check: Wanted('APEPlus')
+Source: "{#Bin}\plugins\APEPlus\APEPlus.ape.settings"; DestDir: "{app}\bin\plugins\APEPlus"; Components: apeplus; Flags: ignoreversion; Check: Wanted('APEPlus')
 Source: "..\themes\*"; DestDir: "{app}\bin\plugins\APEPlus\themes"; Components: apeplus; Flags: ignoreversion recursesubdirs; Check: Wanted('APEPlus')
 Source: "..\plugins\APEPlus\deffiles\*.awi"; DestDir: "{app}\bin\plugins\APEPlus\deffiles"; Components: apeplus; Flags: ignoreversion; Check: Wanted('APEPlus')
+; stock 3P player anims for the weapon preview (game content, not in git: build_installer.bat copies them in)
+Source: "..\plugins\APEPlus\player3p\playeranim\*"; DestDir: "{app}\bin\plugins\APEPlus\playeranim"; Components: apeplus; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('APEPlus')
+Source: "..\plugins\APEPlus\player3p\sounds\*"; DestDir: "{app}\bin\plugins\APEPlus\sounds"; Components: apeplus; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist; Check: Wanted('APEPlus')
+Source: "..\plugins\APEPlus\player3p\source_data\_apeplus\*"; DestDir: "{app}\source_data\_apeplus"; Components: apeplus; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('APEPlus')
+Source: "..\plugins\APEPlus\player3p\xanim_export\_apeplus\*"; DestDir: "{app}\xanim_export\_apeplus"; Components: apeplus; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('APEPlus')
+Source: "..\plugins\APEPlus\player3p\model_export\_apeplus\*"; DestDir: "{app}\model_export\_apeplus"; Components: apeplus; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('APEPlus')
 Source: "{#Bin}\plugins\LauncherPlus\*.dll"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
 Source: "{#Bin}\plugins\LauncherPlus\*.exe"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
 Source: "..\plugins\LauncherPlus\defender_exclusions.ps1"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
 Source: "..\plugins\LauncherPlus\LauncherPlus.ini"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: onlyifdoesntexist; Check: Wanted('LauncherPlus')
 Source: "..\plugins\LauncherPlus\README.md"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
+Source: "{#Bin}\plugins\LauncherPlus\LauncherPlus.launcher.settings"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
 Source: "{#Bin}\plugins\PlayTest\PlayTest.dll"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion; Check: Wanted('PlayTest')
 Source: "{#Bin}\plugins\PlayTest\BO3LiveBridge.dll"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('PlayTest')
 Source: "..\plugins\PlayTest\PlayTest.ini"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: onlyifdoesntexist; Check: Wanted('PlayTest')
@@ -142,6 +162,12 @@ Source: "..\plugins\APEPlus\APEPlus.ini"; DestName: "template-APEPlus.ini"; Flag
 Source: "..\plugins\LauncherPlus\LauncherPlus.ini"; DestName: "template-LauncherPlus.ini"; Flags: dontcopy
 Source: "..\plugins\PlayTest\PlayTest.ini"; DestName: "template-PlayTest.ini"; Flags: dontcopy
 
+[Icons]
+; a shortcut of the same name that opens another existing install is left alone (scratch installs share the Start menu)
+Name: "{autoprograms}\Black Ops III Mod Tools\Black Ops III Mod Tools Launcher"; Filename: "{app}\bin\modlauncher.exe"; WorkingDir: "{app}\bin"; Comment: "Black Ops III Mod Tools Launcher"; Tasks: startmenu; Check: FullRun and ShortcutFree('Black Ops III Mod Tools Launcher', 'modlauncher.exe')
+Name: "{autoprograms}\Black Ops III Mod Tools\Radiant Black Edition"; Filename: "{app}\bin\Radiant_modtools.exe"; WorkingDir: "{app}\bin"; Comment: "Black Ops III map editor"; Tasks: startmenu; Check: FullRun and ShortcutFree('Radiant Black Edition', 'Radiant_modtools.exe')
+Name: "{autoprograms}\Black Ops III Mod Tools\Asset Property Editor (APE)"; Filename: "{app}\bin\asseteditor_modtools.exe"; WorkingDir: "{app}\bin"; Comment: "Black Ops III asset editor"; Tasks: startmenu; Check: FullRun and ShortcutFree('Asset Property Editor (APE)', 'asseteditor_modtools.exe')
+
 [Run]
 ; the launcher's silent update opens the launcher again, not elevated
 Filename: "{app}\bin\modlauncher.exe"; WorkingDir: "{app}\bin"; Flags: nowait postinstall skipifnotsilent runasoriginaluser; Check: Relaunch
@@ -151,7 +177,7 @@ Filename: "{app}\bin\asseteditor_modtools.exe"; WorkingDir: "{app}\bin"; Flags: 
 
 [INI]
 ; the loader loads the installed host
-Filename: "{app}\bin\RadiantLoader.ini"; Section: "loader"; Key: "dll"; String: "{app}\bin\plugins\RadiantPlugins.dll"; Components: core; Check: FullRun
+Filename: "{app}\bin\RadiantLoader.ini"; Section: "loader"; Key: "dll"; String: "plugins\RadiantPlugins.dll"; Components: core; Check: FullRun
 Filename: "{app}\bin\RadiantLoader.ini"; Section: "loader"; Key: "enabled"; String: "1"; Components: core; Check: FullRun
 Filename: "{app}\bin\RadiantLoader.ini"; Section: "loader"; Key: "process"; String: "Radiant_modtools.exe,asseteditor_modtools.exe,modlauncher.exe"; Components: core; Check: FullRun
 
@@ -160,6 +186,9 @@ Filename: "{app}\bin\RadiantLoader.ini"; Section: "loader"; Key: "process"; Stri
 Type: files; Name: "{app}\bin\plugins\TeamCreate\TeamCreate.dll"; Components: not teamcreate; Check: FullRun
 Type: files; Name: "{app}\bin\plugins\RadiantPlus\RadiantPlus.dll"; Components: not radiantplus; Check: FullRun
 Type: files; Name: "{app}\bin\plugins\APEPlus\APEPlus.dll"; Components: not apeplus; Check: FullRun
+Type: filesandordirs; Name: "{app}\source_data\_apeplus"; Components: not apeplus; Check: FullRun
+Type: filesandordirs; Name: "{app}\xanim_export\_apeplus"; Components: not apeplus; Check: FullRun
+Type: filesandordirs; Name: "{app}\model_export\_apeplus"; Components: not apeplus; Check: FullRun
 Type: files; Name: "{app}\bin\plugins\LauncherPlus\LauncherPlus.dll"; Components: not buildplus; Check: FullRun
 Type: files; Name: "{app}\bin\plugins\PlayTest\PlayTest.dll"; Components: not playtest; Check: FullRun
 
@@ -178,10 +207,37 @@ Type: files; Name: "{app}\bin\plugins\BuildPlus\*.exe"; Check: FullRun
 [UninstallDelete]
 Type: files; Name: "{app}\bin\RadiantLoader.ini"
 Type: files; Name: "{app}\bin\RadiantLoader.log"
-Type: files; Name: "{app}\bin\plugins\RadiantPlugins.log"
-Type: files; Name: "{app}\bin\plugins\RadiantPlugins.ape.log"
-Type: files; Name: "{app}\bin\plugins\RadiantPlugins.launcher.log"
+Type: files; Name: "{app}\bin\plugins\RadiantPlugins*.log"
+Type: files; Name: "{app}\bin\plugins\RadiantPlugins*.ctl"
+Type: files; Name: "{app}\bin\plugins\RadiantPlugins.apegdt.txt"
+Type: files; Name: "{app}\bin\plugins\RadiantPlugins.shortcuts.ini"
 Type: files; Name: "{app}\bin\plugins\plugins.ini"
+Type: files; Name: "{app}\bin\plugins\TeamCreate\*.settings"
+Type: files; Name: "{app}\bin\plugins\PlayTest\*.settings"
+; dumps, logs and caches, never the backups
+Type: files; Name: "{app}\bin\plugins\TeamCreate\crash-*.dmp"
+Type: files; Name: "{app}\bin\plugins\RadiantPlus\crash-*.dmp"
+Type: files; Name: "{app}\bin\plugins\APEPlus\crash-*.dmp"
+Type: files; Name: "{app}\bin\plugins\LauncherPlus\crash-*.dmp"
+Type: files; Name: "{app}\bin\plugins\PlayTest\crash-*.dmp"
+Type: files; Name: "{app}\bin\plugins\PlayTest\hang-*.dmp"
+Type: files; Name: "{app}\bin\plugins\PlayTest\BO3Live*.log"
+Type: files; Name: "{app}\bin\plugins\PlayTest\BO3Live*.ini"
+Type: files; Name: "{app}\bin\plugins\PlayTest\BO3Live*.bin"
+Type: files; Name: "{app}\bin\plugins\PlayTest\BO3Live*.txt"
+Type: files; Name: "{app}\bin\plugins\RadiantPlus\actionlog*.log"
+Type: files; Name: "{app}\bin\plugins\APEPlus\actionlog*.log"
+Type: files; Name: "{app}\bin\plugins\LauncherPlus\BuildPlusLight.log"
+Type: filesandordirs; Name: "{app}\bin\plugins\LauncherPlus\compile_state"
+Type: filesandordirs; Name: "{app}\bin\plugins\TeamCreate\peerlogs"
+Type: filesandordirs; Name: "{app}\bin\plugins\RadiantPlus\trace_cache"
+Type: filesandordirs; Name: "{app}\bin\plugins\RadiantPlus\load_prefetch"
+Type: filesandordirs; Name: "{app}\bin\plugins\LauncherPlus\trace_cache"
+Type: filesandordirs; Name: "{app}\bin\plugins\LauncherPlus\light_prefetch"
+Type: filesandordirs; Name: "{app}\bin\plugins\LauncherPlus\linker_prefetch"
+Type: filesandordirs; Name: "{app}\bin\plugins\LauncherPlus\linker_state"
+Type: filesandordirs; Name: "{app}\radiant\fx_thumbs"
+Type: filesandordirs; Name: "{localappdata}\RadiantPlugins\TeamCreate\asset_cache"
 
 [Code]
 function IsGameDir(const Dir: String): Boolean;
@@ -227,6 +283,53 @@ begin
     Result := 'There is already a d3d9.dll in' + #13#10 + Bin + #13#10 +
               'that does not belong to MTPlugins (ReShade, DXVK or another wrapper?). MTPlugins needs that file name for its loader.' + #13#10#13#10 +
               'Remove or rename that d3d9.dll, then run Setup again.';
+end;
+
+{ Loads the first of the pictures (small to large) that fills the control, else the largest }
+procedure FestiveImage(Image: TBitmapImage; const Prefix, Sizes: String);
+var
+  Rest, Size: String;
+  P: Integer;
+begin
+  Rest := Sizes;
+  repeat
+    P := Pos(',', Rest);
+    if P = 0 then P := Length(Rest) + 1;
+    Size := Copy(Rest, 1, P - 1);
+    Delete(Rest, 1, P);
+  until (Rest = '') or (StrToInt(Copy(Size, 1, Pos('x', Size) - 1)) >= Image.Width);
+  ExtractTemporaryFile(Prefix + Size + '.bmp');
+  Image.Bitmap.LoadFromFile(ExpandConstant('{tmp}\') + Prefix + Size + '.bmp');
+end;
+
+{ December by the PC's date: Santa hat and snow. A picture that fails to load must never stop Setup }
+procedure FestiveWizard();
+begin
+  if WizardSilent or (GetDateTimeString('mm', #0, #0) <> '{#FestiveMonth}') then exit;
+  try
+    FestiveImage(WizardForm.WizardBitmapImage, 'wizard-festive-', '164x314,192x386,246x459,273x556,328x628,355x700,410x797');
+    FestiveImage(WizardForm.WizardBitmapImage2, 'wizard-festive-', '164x314,192x386,246x459,273x556,328x628,355x700,410x797');
+    FestiveImage(WizardForm.WizardSmallBitmapImage, 'wizard-small-festive-', '55x55,64x68,83x80,92x97,110x106,119x123,138x140');
+  except
+    Log('Festive pictures: ' + GetExceptionMessage);
+  end;
+end;
+
+{ A recorded folder that is no game folder any more (renamed, moved) gives way to TA_TOOLS_PATH }
+procedure InitializeWizard();
+var
+  Tools: String;
+begin
+  FestiveWizard();
+  if (ExpandConstant('{param:DIR}') <> '') or IsGameDir(WizardDirValue) then exit;
+  Tools := ToolsPath();
+  if IsGameDir(Tools) then WizardForm.DirEdit.Text := Tools;
+end;
+
+{ An update shows the folder page only when the recorded folder cannot be used }
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = wpSelectDir) and (WizardForm.PrevAppDir <> '') and IsGameDir(WizardDirValue);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -403,17 +506,117 @@ end;
 var
   PlayTestExcluded: Boolean;
 
+{ ---- Start menu ---- }
+function StartMenuLink(const Name: String): String;
+begin
+  Result := ExpandConstant('{autoprograms}\Black Ops III Mod Tools\') + Name + '.lnk';
+end;
+
+function ShortcutTarget(const Lnk: String): String;
+var
+  Shell: Variant;
+begin
+  Result := '';
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Result := Shell.CreateShortcut(Lnk).TargetPath;
+  except
+    Log('Cannot read shortcut ' + Lnk);
+  end;
+end;
+
+function OpensThisInstall(const Target, Exe: String): Boolean;
+begin
+  Result := CompareText(Target, ExpandConstant('{app}\bin\') + Exe) = 0;
+end;
+
+{ True unless the shortcut exists and opens an exe of another folder that still exists }
+function ShortcutFree(Name, Exe: String): Boolean;
+var
+  Target: String;
+begin
+  Result := True;
+  if not FileExists(StartMenuLink(Name)) then exit;
+  Target := ShortcutTarget(StartMenuLink(Name));
+  Result := (Target = '') or OpensThisInstall(Target, Exe) or not FileExists(Target);
+  if not Result then Log('Start menu: ' + Name + ' opens ' + Target + ', left alone');
+end;
+
+{ Task unticked: remove only the shortcuts that open this install }
+procedure RemoveOwnShortcut(const Name, Exe: String);
+begin
+  if FileExists(StartMenuLink(Name)) and OpensThisInstall(ShortcutTarget(StartMenuLink(Name)), Exe) then
+    DeleteFile(StartMenuLink(Name));
+end;
+
+procedure RemoveOwnShortcuts();
+begin
+  RemoveOwnShortcut('Black Ops III Mod Tools Launcher', 'modlauncher.exe');
+  RemoveOwnShortcut('Radiant Black Edition', 'Radiant_modtools.exe');
+  RemoveOwnShortcut('Asset Property Editor (APE)', 'asseteditor_modtools.exe');
+  RemoveDir(ExpandConstant('{autoprograms}\Black Ops III Mod Tools'));
+end;
+
+{ The host gives the shortcuts a holiday icon in December (src/festive_shortcuts.cpp). It is not elevated, so the user who ran
+  Setup may write to the all-users ones, and nobody else }
+procedure AllowShortcutIcon(const Name, Exe: String);
+var
+  Code: Integer;
+begin
+  if not IsAdmin or not FileExists(StartMenuLink(Name)) then exit;
+  if not OpensThisInstall(ShortcutTarget(StartMenuLink(Name)), Exe) then exit;
+  Code := -1;
+  Exec(ExpandConstant('{sys}\icacls.exe'), '"' + StartMenuLink(Name) + '" /grant "' + GetEnv('USERDOMAIN') + '\' + ExpandConstant('{username}') + ':(RX,W)"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Log(Format('Holiday icon rights on %s: %d', [Name, Code]));
+end;
+
+{ Uninstall: taskbar pins get the icon back that the host recorded. The Start menu shortcuts are removed anyway }
+procedure RestoreShortcutIcons();
+var
+  Shell, Lnk: Variant;
+  Rec, Path, Icon: String;
+  I: Integer;
+begin
+  Rec := ExpandConstant('{app}\bin\plugins\RadiantPlugins.shortcuts.ini');
+  if not FileExists(Rec) then exit;
+  for I := 1 to GetIniInt('shortcuts', 'count', 0, 0, 100, Rec) do
+  begin
+    Path := GetIniString('shortcuts', 'path' + IntToStr(I), '', Rec);
+    if (Path = '') or not FileExists(Path) then continue;
+    try
+      Shell := CreateOleObject('WScript.Shell');
+      Lnk := Shell.CreateShortcut(Path);
+      Icon := Lnk.IconLocation;
+      if Pos('radiantplugins.dll', Lowercase(Icon)) > 0 then
+      begin
+        Lnk.IconLocation := GetIniString('shortcuts', 'icon' + IntToStr(I), '', Rec) + ',' + GetIniString('shortcuts', 'index' + IntToStr(I), '0', Rec);
+        Lnk.Save;
+        Log('Own icon back: ' + Path);
+      end;
+    except
+      Log('Cannot restore the icon of ' + Path);
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
   Ini: String;
 begin
+  if (CurStep = ssInstall) and FullRun and not WizardIsTaskSelected('startmenu') then RemoveOwnShortcuts;
   { before the files are copied. Add mode has no task page: adding Play Test acts like the ticked task }
   if (CurStep = ssInstall) and ((FullRun and WizardIsTaskSelected('defenderplaytest')) or (IsAdmin and Adding('PlayTest'))) then
   begin
     Code := DefenderFolder('Add', ExpandConstant('{app}\bin\plugins\PlayTest'));
     Log(Format('Defender folder exclusion for Play Test: %d', [Code]));
     PlayTestExcluded := Code = 0;
+  end;
+  if (CurStep = ssPostInstall) and FullRun then
+  begin
+    AllowShortcutIcon('Black Ops III Mod Tools Launcher', 'modlauncher.exe');
+    AllowShortcutIcon('Radiant Black Edition', 'Radiant_modtools.exe');
+    AllowShortcutIcon('Asset Property Editor (APE)', 'asseteditor_modtools.exe');
   end;
   if CurStep = ssPostInstall then
   begin
@@ -466,6 +669,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
+    RestoreShortcutIcons;
     { before the script goes with the BuildPlus folder }
     if IsAdmin then
     begin

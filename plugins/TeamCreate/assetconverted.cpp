@@ -1,6 +1,7 @@
 #include <windows.h>
 #include "assetconverted.h"
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 
 namespace assetfiles
@@ -90,6 +91,84 @@ namespace assetfiles
             snprintf(out + i * 8, 9, "%08x", v);
         }
         return std::string(out, 32);
+    }
+    std::string ImageKeyHash(const std::string& convertedPath, const std::string& sourceName)
+    {
+        if (convertedPath.compare(0, 16, "ToolsGfx/images/") != 0) return {};
+        std::string file = Lower(convertedPath.substr(convertedPath.rfind('/') + 1)), prefix = Lower(sourceName) + "_";
+        // <source>_<face>_<32 hex>.lz4
+        if (file.size() < prefix.size() + 2 + 32 + 4 || file.compare(0, prefix.size(), prefix) != 0 || file.compare(file.size() - 4, 4, ".lz4") != 0) return {};
+        std::string key = file.substr(file.size() - 36, 32);
+        if (file[file.size() - 37] != '_') return {};
+        std::string out(16, '\0');
+        for (int i = 0; i < 4; ++i)
+        {
+            uint32_t v = 0;
+            for (int j = 0; j < 8; ++j)
+            {
+                char c = key[i * 8 + j]; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+                if (d < 0) return {};
+                v = (v << 4) | uint32_t(d);
+            }
+            for (int j = 0; j < 4; ++j) out[i * 4 + j] = char(v >> (8 * j));
+        }
+        return out;
+    }
+    bool WriteSignature(const fs::path& root, const fs::path& file, const std::string& hash16, void* radiantDb)
+    {
+        if (hash16.size() != 16) return false;
+        std::error_code ec; const fs::path db = root / L"share" / L"assetconvert" / L"ToolsGfx" / L"filesignature.db";
+        if (!fs::is_regular_file(db, ec)) return false;
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &info)) return false;
+        const long long time = (long long)((uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime);
+        const long long size = (long long)((uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow);
+        // The key is the full path as Radiant passes it: lower case, backslashes, the ANSI code page
+        std::wstring wide = fs::path(file).lexically_normal().make_preferred().wstring();
+        for (auto& c : wide) if (c >= L'A' && c <= L'Z') c = wchar_t(c - L'A' + L'a');
+        char path[MAX_PATH * 2]; BOOL lossy = FALSE;
+        int n = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, wide.c_str(), -1, path, sizeof path, nullptr, &lossy);
+        if (n <= 0 || lossy || n > MAX_PATH) return false;
+        HMODULE lib = LoadLibraryW((root / L"bin" / L"sqlite64r.dll").c_str()); if (!lib) return false;
+        auto fn = [&](const char* name) { return GetProcAddress(lib, name); };
+        auto open = reinterpret_cast<int (*)(const char*, void**, int, const char*)>(fn("sqlite3_open_v2"));
+        auto close = reinterpret_cast<int (*)(void*)>(fn("sqlite3_close"));
+        auto busy = reinterpret_cast<int (*)(void*, int)>(fn("sqlite3_busy_timeout"));
+        auto prepare = reinterpret_cast<int (*)(void*, const char*, int, void**, const char**)>(fn("sqlite3_prepare_v2"));
+        auto text = reinterpret_cast<int (*)(void*, int, const char*, int, void (*)(void*))>(fn("sqlite3_bind_text"));
+        auto int64 = reinterpret_cast<int (*)(void*, int, long long)>(fn("sqlite3_bind_int64"));
+        auto blob = reinterpret_cast<int (*)(void*, int, const void*, int, void (*)(void*))>(fn("sqlite3_bind_blob"));
+        auto step = reinterpret_cast<int (*)(void*)>(fn("sqlite3_step"));
+        auto finalize = reinterpret_cast<int (*)(void*)>(fn("sqlite3_finalize"));
+        auto filename = reinterpret_cast<const char* (*)(void*, const char*)>(fn("sqlite3_db_filename"));
+        bool ok = false; void* con = nullptr; void* stmt = nullptr; void* use = nullptr;
+        const bool exports = open && close && busy && prepare && text && int64 && blob && step && finalize;
+        if (exports && radiantDb)
+        {
+            // only a handle that names the signature database
+            const char* name = filename ? filename(radiantDb, "main") : nullptr; std::string n = name ? name : "";
+            for (auto& c : n) c = char(tolower(static_cast<unsigned char>(c)));
+            if (n.size() >= 16 && n.compare(n.size() - 16, 16, "filesignature.db") == 0) use = radiantDb;
+        }
+        else if (exports && open(db.u8string().c_str(), &con, 2, nullptr) == 0) { busy(con, 3000); use = con; }   // 2 = read and write, never create
+        // Radiant holds the handle's mutex around its own statements, so does this
+        auto dbMutex = reinterpret_cast<void* (*)(void*)>(fn("sqlite3_db_mutex"));
+        auto enter = reinterpret_cast<void (*)(void*)>(fn("sqlite3_mutex_enter")); auto leave = reinterpret_cast<void (*)(void*)>(fn("sqlite3_mutex_leave"));
+        void* mutex = use && dbMutex && enter && leave ? dbMutex(use) : nullptr;
+        if (mutex) enter(mutex);
+        if (use)
+        {
+            if (prepare(use, "INSERT OR REPLACE INTO signatures(path, timestamp, size, hash) VALUES(?1, ?2, ?3, ?4)", -1, &stmt, nullptr) == 0)
+            {
+                text(stmt, 1, path, -1, nullptr); int64(stmt, 2, time); int64(stmt, 3, size); blob(stmt, 4, hash16.data(), 16, nullptr);
+                ok = step(stmt) == 101;
+            }
+            if (stmt) finalize(stmt);
+        }
+        if (mutex) leave(mutex);
+        if (con && close) close(con);
+        FreeLibrary(lib);
+        return ok;
     }
     std::string MeshKey(const std::string& fileHash16)
     {

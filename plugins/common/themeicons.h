@@ -20,6 +20,8 @@ std::wstring LogoFor(const std::string& sheet, const std::wstring& sheetDir, con
 // Switches to pack ("" = the editor's own icons) and logo ("" = the editor's own), refreshes the icons already on screen
 // and, when the logo changed, sets every window's icon again so the title and task bars follow. Main thread.
 void Use(const std::wstring& pack, const std::wstring& logo = L"");
+// Counts the pack switches, for icons a plugin builds itself. Main thread.
+unsigned Switches();
 // The native title bar of every window of this program in the theme's colours: the sheet's '/* titlebar: #caption [#text [#border]] */'
 // line, else its palette line (panel, text, border), else built-in colours for "Classic Treyarch" and "classic", "titlebar: none" or
 // anything else = Windows' own. Windows 11 paints the colours, Windows 10 only turns dark for a dark caption. Later windows get it too. Main thread.

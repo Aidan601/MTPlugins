@@ -10,6 +10,7 @@ msbuild RadiantPlugins.sln /p:Configuration=%CFG% /p:Platform=x64 /m /v:m /nolog
 if errorlevel 1 (echo BUILD FAILED & exit /b 1)
 if not exist "build\%CFG%\RadiantPlugins.ini" copy /y RadiantPlugins.ini "build\%CFG%\RadiantPlugins.ini" >nul
 copy /y installer\images\MTPlugins-logo.png "build\%CFG%\MTPlugins-logo.png" >nul
+copy /y installer\images\MTPlugins-logo-festive.png "build\%CFG%\MTPlugins-logo-festive.png" >nul
 rem Keep the PDBs of each Release build in build\symbols\<stamp>\ (newest 30) so old crash dumps can be read
 if not "%CFG%"=="Release" goto :done
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set SYMDIR=build\symbols\%%i

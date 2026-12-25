@@ -38,6 +38,7 @@
 #include <unordered_map>
 #include <cmath>
 #include "../common/physprim.h"
+#include "../common/diskcap.h"
 
 namespace
 {
@@ -217,7 +218,7 @@ namespace
     bool              g_playEmbedGame = true;      // BO3 docks into its own "BO3 Live" pane
     bool              g_playRebuildNav = false;
     bool              g_playExportLighting = true;    // Play exports Radiant's built, unexported lighting (.led) first
-    bool              g_playAutoRestart = true;
+    bool              g_playAutoRestart = false;
     bool              g_playInstantStart = true;   // startup black/fade bypass (per player, no level-wide fade call)
     bool              g_playFromCamera = true;     // Play From Here: spawn where Radiant's camera is, through br_play_* dvars and a marked GSC receiver
     bool              g_playFly = false;           // "Fly": noclip through PlayCheatsTick, and Play From Here keeps the exact camera point
@@ -285,8 +286,8 @@ namespace
     std::set<std::string> g_playLiveMaterialsQueued;   // "<map>|<material>" already written to the patch zone's live material list this session
     uint64_t          g_playLiveMaterialsDueMs = 0;    // when the automatic Smart Play for queued materials fires (debounced)
     bool              g_playLiveMaterialsNoZoneWarned = false;
-    bool              g_playLiveMaterialLoad = true;    // [playtest] live_material_load: also load the carrier zone into the RUNNING level (off: any mid-level zone load flushes every streamed texture, a multi-second freeze)
-    std::vector<std::string> g_playPreloadMaterials;    // [playtest] preload_materials: name prefixes whose carriers go into the patch zone at every Play
+    bool              g_playLiveMaterialLoad = true;    // [playtest] live_material_load: also load the material zone into the RUNNING level (off: any mid-level zone load flushes every streamed texture, a multi-second freeze)
+    std::vector<std::string> g_playPreloadMaterials;    // [playtest] preload_materials: name prefixes whose materials go into the patch zone at every Play
     // live zone loads: new materials are linked as usermaps\<map>_lm<stamp> on this thread, the bridge loads the fastfile into the
     // running level (no map reload)
     std::vector<std::string> g_playLiveMatPending;
@@ -879,6 +880,7 @@ namespace
     // The watchdog runs on its own thread (a hung docked window blocks Radiant's UI thread too). It dumps after 3 misses and 6
     // and terminates the game after [playtest] hang_kill_seconds (default 12, 0 = never).
     int         g_playHangKillSeconds = 12;
+    bool        g_playHangFullDumps = false;   // [playtest] hang_full_dumps: with the game's data segments, about 450 MB each
     std::thread g_playHangThread;
     std::atomic<bool> g_playHangThreadStop{false};
     // Radiant exits through ExitProcess without unloading plugins: a static std::thread must not be joinable when its destructor
@@ -893,6 +895,8 @@ namespace
             if (g_playThread.joinable()) g_playThread.detach();
         }
     } g_playExitThreadGuard;
+    // the last freeze's pair stays
+    unsigned PlayPruneHangDumps() { return diskcap::Prune(PlayThisModuleDir(), L"hang-*.dmp", 2, 30); }
     void PlayWriteHangDump(DWORD pid, HWND game, const wchar_t* suffix = L"", bool force = false)
     {
         if (!force && g_playHangDumpedPid == pid) return;
@@ -915,12 +919,14 @@ namespace
         BOOL ok = FALSE;
         if (file != INVALID_HANDLE_VALUE)
         {
-            // MiniDumpWithIndirectlyReferencedMemory | WithDataSegs | WithHandleData | WithUnloadedModules | WithThreadInfo
-            const int type = 0x40 | 0x1 | 0x4 | 0x20 | 0x1000;
+            // MiniDumpWithIndirectlyReferencedMemory | WithHandleData | WithUnloadedModules | WithThreadInfo, full: | WithDataSegs
+            const int type = 0x40 | 0x4 | 0x20 | 0x1000 | (g_playHangFullDumps ? 0x1 : 0);
             ok = write(proc, pid, file, type, nullptr, nullptr, nullptr);
             CloseHandle(file);
         }
         CloseHandle(proc);
+        if (!ok) DeleteFileW(path.c_str());
+        PlayPruneHangDumps();
         PlayAppendLog(std::string("[HANG] BO3 window (") + (game ? "found" : "missing") + ") stopped answering for 3 s; " +
                       (ok ? "dump written: " + PlayWideToUtf8(path) : "dump FAILED (Win32 " + std::to_string(GetLastError()) + ")"));
     }
@@ -2442,6 +2448,7 @@ namespace
         const std::wstring joinReq = PlayJoinFile(L"BO3LiveJoin.req");
         if (!joinReq.empty()) DeleteFileW(joinReq.c_str());
         { const std::wstring st = PlayJoinFile(L"BO3LiveJoin.status"); if (!st.empty()) DeleteFileW(st.c_str()); }   // the last session's answer
+        for (const wchar_t* log : { L"BO3LiveZone.log", L"BO3LiveJoin.log" }) diskcap::TrimLog(PlayJoinFile(log), 8ull << 20, 2u << 20);
         g_playJoinSeq.clear();
         const bool join = g_playJoinMode && !prewarm;
         g_playMidLevelZoneLoads = 0;
@@ -2638,6 +2645,7 @@ namespace
         // Appended: two sends inside one 250 ms poll of the module would keep only the second.
         FILE* f = _wfopen(PlayJoin(dir, L"BO3LiveZone.cmd").c_str(), L"a");
         if (!f) return false;
+        fputs("set br_play_session 1\n", f);   // the marked GSC blocks act only in a game that has it
         for (const std::string& c : commands) { fputs(c.c_str(), f); fputs("\n", f); }
         fclose(f);
         return true;
@@ -2988,98 +2996,36 @@ namespace
         return removed;
     }
 
-    // Carrier models: a lit material cannot be linked by a bare material,<name> zone line (the linker builds every technique and dies on
-    // shader sources the mod tools lack), but a model that uses it links through the shader cache and brings it in as mc/<name>.
-    // Each live material gets a 32-unit cube: model_export\_playtest_live\<carrier>.xmodel_export -> export2bin, one GDT per map in source_data\_playtest_live_<map>.gdt, gdtdb /update.
-    std::vector<std::string> PlayPreloadMaterialNames(const PlayMapInfo& m);
-    // Carrier names are a FIXED POOL registered in the map's carrier GDT once: every gdt.db change made Radiant's idle tick reload its asset
-    // database (about 9 s of sqlite on the UI thread, deafening the docked game). A live zone rewrites one pooled carrier model (up to
-    // kPlayCarrierMaterials materials, one quad each) and never touches gdt.db again, the patch zone has its own pooled names.
-    constexpr int kPlayCarrierMaterials = 16;        // materials per carrier model (one surface each)
-    constexpr unsigned kPlayLiveCarrierSlots = 64;   // live zone carrier names, reused round robin (the engine holds 64 zones at most)
-    constexpr unsigned kPlayPatchCarriers = 16;      // patch zone carrier names (16 x 16 = 256 live materials)
-    std::atomic<unsigned> g_playLiveCarrierNext{0};
-    std::string PlayCarrierSlotName(const PlayMapInfo& m, bool patch, unsigned index)
+    // Zone lines for live materials. A bare lit name does not link, the mc/ name is the variant a model using it brings in.
+    std::string PlayMaterialZoneLines(const std::vector<std::string>& names)
     {
-        char buf[128]; snprintf(buf, sizeof buf, patch ? "lmc_%s_patch_%02u" : "lmc_%s_p%02u", PlayWideToUtf8(m.mapName).c_str(), index);
-        return buf;
-    }
-    std::vector<std::string> PlayCarrierPoolNames(const PlayMapInfo& m)
-    {
-        std::vector<std::string> out;
-        for (unsigned i = 0; i < kPlayLiveCarrierSlots; ++i) out.push_back(PlayCarrierSlotName(m, false, i));
-        for (unsigned i = 0; i < kPlayPatchCarriers; ++i) out.push_back(PlayCarrierSlotName(m, true, i));
+        std::string out;
+        for (const auto& n : names) out += (n.find('/') == std::string::npos ? "material,mc/" : "material,") + n + "\r\n";
         return out;
     }
-    std::wstring PlayLiveCarrierDir(const PlayMapInfo& m) { return PlayJoin(PlayJoin(m.gameRoot, L"model_export"), L"_playtest_live"); }
-    std::wstring PlayLiveCarrierGdtPath(const PlayMapInfo& m) { return PlayJoin(PlayJoin(m.gameRoot, L"source_data"), L"_playtest_live_" + m.mapName + L".gdt"); }
-    // One quad per material (32 x 32, stacked 2 units apart), rewritten and converted every time (the pooled name carries different materials per link).
-    bool PlayWriteCarrierModel(const PlayMapInfo& m, const std::string& carrier, const std::vector<std::string>& materials, std::string& error)
+    // Deletes the generated carrier GDTs and models of older versions (source_data\_playtest_live_*.gdt, model_export\_playtest_live\lmc_*).
+    void PlayRemoveOldCarriers()
     {
-        const std::wstring dir = PlayLiveCarrierDir(m);
-        CreateDirectoryW(PlayJoin(m.gameRoot, L"model_export").c_str(), nullptr);
-        CreateDirectoryW(dir.c_str(), nullptr);
-        const std::wstring wc = PlayUtf8ToWide(carrier);
-        const int n = (int)materials.size();
-        std::string t = "// PlayTest live material carrier (" + std::to_string(n) + " material(s))\n\nMODEL\nVERSION 6\n\nNUMBONES 1\nBONE 0 -1 \"tag_origin\"\n\nBONE 0\n"
-                        "OFFSET 0.000000 0.000000 0.000000\nSCALE 1.000000 1.000000 1.000000\nX 1.000000 0.000000 0.000000\nY 0.000000 1.000000 0.000000\nZ 0.000000 0.000000 1.000000\n\n";
-        char line[256];
-        snprintf(line, sizeof line, "NUMVERTS %d\n\n", 4 * n); t += line;
-        static const float Q[4][2] = { {-16,-16},{16,-16},{16,16},{-16,16} };
-        for (int k = 0; k < n; ++k)
-            for (int v = 0; v < 4; ++v)
-            { snprintf(line, sizeof line, "VERT %d\nOFFSET %.6f %.6f %.6f\nBONES 1\nBONE 0 1.000000\n\n", 4 * k + v, Q[v][0], Q[v][1], 2.0f * k); t += line; }
-        snprintf(line, sizeof line, "NUMFACES %d\n\n", 2 * n); t += line;
-        static const float UV[4][2] = { {0,0},{1,0},{1,1},{0,1} };
-        for (int k = 0; k < n; ++k)
-            for (int tri = 0; tri < 2; ++tri)
+        const std::wstring game = PlayGameRoot();
+        if (game.empty()) return;
+        int removed = 0;
+        auto sweep = [&](const std::wstring& dir, const wchar_t* pattern)
+        {
+            WIN32_FIND_DATAW fd = {};
+            HANDLE h = FindFirstFileW(PlayJoin(dir, pattern).c_str(), &fd);
+            if (h == INVALID_HANDLE_VALUE) return;
+            do
             {
-                const int idx[3] = { 0, tri ? 2 : 1, tri ? 3 : 2 };
-                snprintf(line, sizeof line, "TRI 0 %d 0 0\n", k); t += line;
-                for (int c = 0; c < 3; ++c)
-                { snprintf(line, sizeof line, "VERT %d\nNORMAL 0.000000 0.000000 1.000000\nCOLOR 1.000000 1.000000 1.000000 1.000000\nUV 1 %.6f %.6f\n\n", 4 * k + idx[c], UV[idx[c]][0], UV[idx[c]][1]); t += line; }
-            }
-        snprintf(line, sizeof line, "NUMOBJECTS 1\nOBJECT 0 \"carrier\"\n\nNUMMATERIALS %d\n", n); t += line;
-        for (int k = 0; k < n; ++k)
-            t += "MATERIAL " + std::to_string(k) + " \"" + materials[k] + "\" \"Lambert\" \"\"\n"
-                 "COLOR 0.000000 0.000000 0.000000 1.000000\nTRANSPARENCY 0.000000 0.000000 0.000000 1.000000\nAMBIENTCOLOR 1.000000 1.000000 1.000000 1.000000\n"
-                 "INCANDESCENCE 0.000000 0.000000 0.000000 1.000000\nCOEFFS 0.800000 0.000000\nGLOW 0.000000 0\nREFRACTIVE 6 1.000000\n"
-                 "SPECULARCOLOR 0.500000 0.500000 0.500000 1.000000\nREFLECTIVECOLOR 0.000000 0.000000 0.000000 1.000000\nREFLECTIVE 1 0.500000\nBLINN -1.000000 -1.000000\nPHONG -1.000000\n";
-        if (!PlayWriteTextFile(PlayJoin(dir, wc + L".xmodel_export"), t)) { error = "could not write the carrier model export " + carrier; return false; }
-        DeleteFileW(PlayJoin(dir, wc + L".xmodel_bin").c_str()); DeleteFileW(PlayJoin(dir, wc + L".XMODEL_BIN").c_str());
-        const std::wstring export2bin = PlayJoin(PlayJoin(m.toolsRoot, L"bin"), L"export2bin.exe");
-        if (!PlayFileExists(export2bin)) { error = "export2bin.exe was not found under TA_TOOLS_PATH\\bin"; return false; }
-        PlayRunCaptured(export2bin, { L"/v", wc + L".xmodel_export" }, dir, "Carrier model convert");
-        if (!PlayFileExists(PlayJoin(dir, wc + L".xmodel_bin")) && !PlayFileExists(PlayJoin(dir, wc + L".XMODEL_BIN")))
-        { error = "export2bin produced no .xmodel_bin for the carrier " + carrier; return false; }
-        return true;
-    }
-    // The map's carrier GDT holds the whole pool, true when the file changed (first use of a map, or a pool size change).
-    bool PlayWriteCarrierGdt(const PlayMapInfo& m, std::string& error)
-    {
-        std::string gdt = "{\n";
-        for (auto& c : PlayCarrierPoolNames(m))
-            gdt += "\t\"" + c + "\" ( \"xmodel.gdf\" )\n\t{\n\t\t\"BulletCollisionLOD\" \"None\"\n\t\t\"filename\" \"_playtest_live\\\\" + c + ".xmodel_bin\"\n\t\t\"type\" \"rigid\"\n\t}\n";
-        gdt += "}\n";
-        const std::wstring path = PlayLiveCarrierGdtPath(m);
-        if (PlayReadTextFile(path, 1024 * 1024) == gdt) return false;
-        if (!PlayWriteTextFile(path, gdt)) { error = "could not write " + PlayWideToUtf8(path); return false; }
-        return true;
-    }
-    bool PlayUpdateGdtDb(const PlayMapInfo& m, std::string& error)
-    {
-        const std::wstring gdtdb = PlayJoin(PlayJoin(m.toolsRoot, L"gdtdb"), L"gdtdb.exe");
-        if (!PlayFileExists(gdtdb)) { error = "gdtdb.exe was not found under TA_TOOLS_PATH\\gdtdb"; return false; }
-        if (PlayRunCaptured(gdtdb, { L"/update" }, m.toolsRoot, "GDT database update (live material carrier pool)") != 0) { error = "gdtdb /update failed"; return false; }
-        return true;
-    }
-    // The pool is in the database (gdt.db changes only when the GDT text does: once per map).
-    bool PlayEnsureCarrierPool(const PlayMapInfo& m, std::string& error)
-    {
-        const bool changed = PlayWriteCarrierGdt(m, error);
-        if (!error.empty()) return false;
-        if (changed && !PlayUpdateGdtDb(m, error)) return false;
-        return true;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                if (DeleteFileW(PlayJoin(dir, fd.cFileName).c_str())) ++removed;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        };
+        sweep(PlayJoin(game, L"source_data"), L"_playtest_live_*.gdt");
+        const std::wstring models = PlayJoin(PlayJoin(game, L"model_export"), L"_playtest_live");
+        sweep(models, L"lmc_*");
+        RemoveDirectoryW(models.c_str());   // only when empty
+        if (removed) PlayAppendLog("[TEXTURED] " + std::to_string(removed) + " generated carrier file(s) of an older version removed.");
     }
     // Materials from the shipped GDTs whose names start with one of the preload prefixes (text scan of source_data\*.gdt).
     std::vector<std::string> PlayPreloadMaterialNames(const PlayMapInfo& m)
@@ -3093,7 +3039,6 @@ namespace
         do
         {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            if (_wcsnicmp(fd.cFileName, L"_playtest_live_", 15) == 0) continue;
             const std::string text = PlayReadTextFile(PlayJoin(dir, fd.cFileName), 64 * 1024 * 1024);
             size_t pos = 0;
             while ((pos = text.find("( \"material.gdf\" )", pos)) != std::string::npos)
@@ -3110,45 +3055,21 @@ namespace
         FindClose(h);
         return out;
     }
-    // Carriers for these materials exist on disk and in the database, zone lines to reference them are appended to `zone`.
-    // patch: the patch zone's own pooled names, else the next live slots.
-    // write = false (patch only): the zone lines alone, nothing written or converted (the "placed patch is current" test).
-    bool PlayPrepareCarriers(const PlayMapInfo& m, const std::vector<std::string>& names, std::string& zone, std::string& error, bool patch, bool write = true)
-    {
-        if (!patch) write = true;   // live slots rotate: their names are only known by taking one
-        if (write && !PlayEnsureCarrierPool(m, error)) return false;
-        unsigned patchIndex = 0;
-        for (size_t at = 0; at < names.size(); at += kPlayCarrierMaterials)
-        {
-            const std::vector<std::string> chunk(names.begin() + at, names.begin() + std::min(names.size(), at + kPlayCarrierMaterials));
-            std::string carrier;
-            if (patch)
-            {
-                if (patchIndex >= kPlayPatchCarriers) { error = "more live materials than the patch carrier pool holds (" + std::to_string(kPlayPatchCarriers * kPlayCarrierMaterials) + ")"; return false; }
-                carrier = PlayCarrierSlotName(m, true, patchIndex++);
-            }
-            else carrier = PlayCarrierSlotName(m, false, g_playLiveCarrierNext.fetch_add(1) % kPlayLiveCarrierSlots);
-            if (write && !PlayWriteCarrierModel(m, carrier, chunk, error)) return false;
-            zone += "xmodel," + carrier + "\r\n";
-        }
-        return true;
-    }
-
-    // Links the carriers of these materials as the zone <zoneName> and places its fastfiles in the map's zone folder (worker thread).
+    // Links these materials as the zone <zoneName> and places its fastfiles in the map's zone folder (worker thread).
     bool PlayLiveMaterialsLinkZone(const PlayMapInfo& m, const std::vector<std::string>& names, const std::wstring& zoneName, std::string& error, const std::string& extraZoneLines = std::string())
     {
         const std::wstring modRoot = PlayJoin(PlayJoin(m.gameRoot, L"usermaps"), zoneName);
         CreateDirectoryW(modRoot.c_str(), nullptr);
         struct DropSource { std::wstring root; ~DropSource() { PlayRemoveLiveMatModDir(root, 0); } } dropSource{ modRoot };   // only while the linker runs
-        for (auto* d : { L"zone", L"zone_source" }) CreateDirectoryW(PlayJoin(modRoot, d).c_str(), nullptr);   // no junctions: carriers and materials live in the root's source_data
+        for (auto* d : { L"zone", L"zone_source" }) CreateDirectoryW(PlayJoin(modRoot, d).c_str(), nullptr);   // no junctions: materials live in the root's source_data
         // the engine opens a zone's image pack only for zones whose fastfile declares it (config "xpak_read" keyed by zone name,
         // XPak_AddPackfilesForZone 0x271C330): ours must carry the same two lines as the level's generated zone source
         const std::string zoneNameUtf8 = PlayWideToUtf8(zoneName);
         std::string zone = ">level.xpak_write," + zoneNameUtf8 + "\r\n>level.xpak_read," + zoneNameUtf8 + "\r\n";
-        // live models travel in the same list as "xmodel,<name>" lines: zone lines, not carriers
+        // live models travel in the same list as "xmodel,<name>" lines: zone lines, not materials
         std::vector<std::string> materials; std::string modelLines;
         for (const auto& n : names) { if (n.rfind("xmodel,", 0) == 0 || n.rfind("fx,", 0) == 0 || n.rfind("material,", 0) == 0) modelLines += n + "\r\n"; else materials.push_back(n); }   // live fx too, decal materials "material,vd/<name>"
-        if (!PlayPrepareCarriers(m, materials, zone, error, false)) return false;
+        zone += PlayMaterialZoneLines(materials);
         zone += modelLines;
         zone += extraZoneLines;
         if (!PlayWriteTextFile(PlayJoin(PlayJoin(modRoot, L"zone_source"), zoneName + L".zone"), zone))
@@ -3322,33 +3243,21 @@ namespace
             }
         }
 
-        // live materials: material,<name> for every name the game reported missing, the list file counts as a source. Composed twice: first
-        // without writing anything for the "placed patch is current" test below (no export2bin or gdt.db check), then for real when a link is needed.
+        // live materials: a line for every name the game reported missing, the list file counts as a source
         int nMaterials = 0;
         std::vector<std::string> mats = PlayReadLiveMaterials(m);
         for (auto& n : PlayPreloadMaterialNames(m)) if (std::find(mats.begin(), mats.end(), n) == mats.end()) mats.push_back(n);
         mats.erase(std::remove_if(mats.begin(), mats.end(), [](const std::string& n) { return n.empty() || n[0] == '$' || n.find_first_of(" \t,\"") != std::string::npos; }), mats.end());
-        const std::string scriptZone = zone;
-        auto composeZone = [&](bool write) -> std::string
         {
-            std::string out = scriptZone;
-            nMaterials = 0;
             const uint64_t listTime = PlayFileTime(PlayLiveMaterialsPath(m));
-            std::string carrierError;
-            if (mats.empty()) { if (write && !PlayEnsureCarrierPool(m, carrierError)) PlayAppendLog("[LIVE ZONE WARN] live material carrier pool: " + carrierError); }   // registered at launch, so a later live link never touches gdt.db
-            else
-            {
-                if (PlayPrepareCarriers(m, mats, out, carrierError, true, write)) nMaterials = (int)mats.size();
-                else PlayAppendLog("[LIVE ZONE WARN] live material carriers could not be prepared (" + carrierError + "); the patch zone goes out without them.");
-            }
+            zone += PlayMaterialZoneLines(mats);
+            nMaterials = (int)mats.size();
             int nModels = 0;
-            for (const auto& n : PlayReadLiveMaterials(m)) if ((n.rfind("xmodel,", 0) == 0 || n.rfind("fx,", 0) == 0) && n.find_first_of(" \t\"") == std::string::npos) { out += n + "\r\n"; ++nModels; }   // live models, live fx
+            for (const auto& n : PlayReadLiveMaterials(m)) if ((n.rfind("xmodel,", 0) == 0 || n.rfind("fx,", 0) == 0) && n.find_first_of(" \t\"") == std::string::npos) { zone += n + "\r\n"; ++nModels; }   // live models, live fx
             if ((nMaterials || nModels) && listTime > newestSource) newestSource = listTime;
-            if (nMaterials)   // streamed carrier images: the patch zone must declare its own image pack (see PlayLiveMaterialsLinkZone)
-                out = ">level.xpak_write," + PlayWideToUtf8(patchName) + "\r\n>level.xpak_read," + PlayWideToUtf8(patchName) + "\r\n" + out;
-            return out;
-        };
-        zone = composeZone(false);
+            if (nMaterials)   // streamed images: the patch zone must declare its own image pack (see PlayLiveMaterialsLinkZone)
+                zone = ">level.xpak_write," + PlayWideToUtf8(patchName) + "\r\n>level.xpak_read," + PlayWideToUtf8(patchName) + "\r\n" + zone;
+        }
 
         const wchar_t* outputs[] = { L".ff", L".xpak" };
         if (zone.empty())
@@ -3371,7 +3280,6 @@ namespace
                 return true;
             }
         }
-        zone = composeZone(true);
         // the link folder usermaps\<map>_patch exists only for this link (the launcher would list it as a map)
         PlayPrepareModSource(m, patchRoot);
         struct DropSource { std::wstring root; ~DropSource() { PlayRemoveLiveMatModDir(root, 0); } } dropSource{ patchRoot };
@@ -4136,6 +4044,8 @@ namespace
                 "function betterradiant_playtest_auto_restart()\r\n"
                 "{\r\n"
                 "\tlevel waittill( \"end_game\" );\r\n"
+                "\tif ( GetDvarInt( \"br_play_session\", 0 ) != 1 )\r\n"
+                "\t\treturn;\r\n"
                 "\twait 0.05;\r\n"
                 "\tmap_restart( true );\r\n"
                 "}\r\n"
@@ -4216,6 +4126,10 @@ namespace
                 "// <BETTERRADIANT_PLAYTEST_LIVEPREVIEW_FUNCTION>\r\n"
                 "function betterradiant_playtest_live_preview()\r\n"
                 "{\r\n"
+                "\tfor ( i = 0; i < 120 && GetDvarInt( \"br_play_session\", 0 ) != 1; i++ )\r\n"
+                "\t\twait 0.5;\r\n"
+                "\tif ( GetDvarInt( \"br_play_session\", 0 ) != 1 )\r\n"
+                "\t\treturn;\r\n"
                 "\tlevel.br_live_gen = -1;\r\n"
                 "\tlevel.br_live_edges = [];\r\n"
                 "\tlevel.br_live_mgen = -1;\r\n"
@@ -4575,6 +4489,10 @@ namespace
                 "function betterradiant_playtest_instant_start()\r\n"
                 "{\r\n"
                 "\tlevel waittill( \"initial_players_connected\" );\r\n"
+                "\tfor ( i = 0; i < 40 && GetDvarInt( \"br_play_session\", 0 ) != 1; i++ )\r\n"
+                "\t\twait 0.25;\r\n"
+                "\tif ( GetDvarInt( \"br_play_session\", 0 ) != 1 )\r\n"
+                "\t\treturn;\r\n"
                 "\tplayers = GetPlayers();\r\n"
                 "\tfor ( i = 0; i < players.size; i++ )\r\n"
                 "\t\tplayers[ i ] thread betterradiant_playtest_instant_start_player();\r\n"
@@ -4684,6 +4602,10 @@ namespace
                 "\r\n\r\n// <BETTERRADIANT_PLAYTEST_PLAYHERE_FUNCTION>\r\n"
                 "function betterradiant_playtest_play_here()\r\n"
                 "{\r\n"
+                "\tfor ( i = 0; i < 120 && GetDvarInt( \"br_play_session\", 0 ) != 1; i++ )\r\n"
+                "\t\twait 0.5;\r\n"
+                "\tif ( GetDvarInt( \"br_play_session\", 0 ) != 1 )\r\n"
+                "\t\treturn;\r\n"
                 "\tlevel.br_play_gen = -1;\r\n"
                 "\tfor ( ;; )\r\n"
                 "\t{\r\n"
@@ -4869,6 +4791,54 @@ namespace
         if (!PlayWriteTextFile(gscPath, text)) { detail = "could not write map GSC"; return false; }
         detail = enable ? "installed reversible ai_disableSpawn receiver" : "removed Play Test ai_disableSpawn receiver";
         return true;
+    }
+
+    // A marked function block without the session check runs in every game: rewrite the ones the map GSC holds.
+    void PlayUpgradeGscHooks()
+    {
+        PlayMapInfo m; std::string error;
+        if (PlayBusy() || !PlayResolveCurrentMap(m, error)) return;
+        const std::wstring gscPath = PlayMapGscPath(m);
+        if (gscPath.empty()) return;
+        const std::string text = PlayReadTextFile(gscPath, 8 * 1024 * 1024);
+        if (text.find("BETTERRADIANT_PLAYTEST_") == std::string::npos) return;
+        auto stale = [&text](const char* name)
+        {
+            const std::string begin = std::string("// <BETTERRADIANT_PLAYTEST_") + name + "_FUNCTION>";
+            const std::string end   = std::string("// </BETTERRADIANT_PLAYTEST_") + name + "_FUNCTION>";
+            const size_t a = text.find(begin);
+            const size_t b = a == std::string::npos ? a : text.find(end, a);
+            return b != std::string::npos && text.substr(a, b - a).find("br_play_session") == std::string::npos;
+        };
+        std::string detail; int n = 0;
+        if (stale("AUTORESTART")  && PlayConfigureAutoRestart(m, g_playAutoRestart, detail))  ++n;
+        if (stale("INSTANTSTART") && PlayConfigureInstantStart(m, g_playInstantStart, detail)) ++n;
+        if (stale("PLAYHERE")     && PlayConfigurePlayHere(m, true, detail))                  ++n;
+        if (stale("LIVEPREVIEW")  && PlayConfigureLivePreview(m, g_playLiveZone, detail))     ++n;
+        if (stale("DISABLEAI")    && PlayConfigureDisableAi(m, false, detail))   ++n;
+        if (n) PlayAppendLog("[SCRIPT] " + std::to_string(n) + " Play Test block(s) in " + PlayWideToUtf8(gscPath) +
+                             " ran in every game; rewritten (only a game Play Test started runs them) or removed as the settings say. Build the map once to apply it.");
+    }
+
+    // Command "unhook": every marked block out of the map GSC (the next Play writes the ticked ones again).
+    std::string PlayRemoveGscHooks()
+    {
+        PlayMapInfo m; std::string error;
+        if (PlayBusy()) return "busy: a build is running";
+        if (!PlayResolveCurrentMap(m, error)) return error;
+        const std::wstring gscPath = PlayMapGscPath(m);
+        if (gscPath.empty()) return "map GSC not found";
+        std::string detail; int n = 0;
+        auto count = [&](bool ok) { if (ok && detail.find("removed") != std::string::npos) ++n; };
+        count(PlayConfigureAutoRestart(m, false, detail));
+        count(PlayConfigureInstantStart(m, false, detail));
+        count(PlayConfigurePlayHere(m, false, detail));
+        count(PlayConfigureLivePreview(m, false, detail));
+        count(PlayConfigureDisableAi(m, false, detail));
+        const std::string where = PlayWideToUtf8(gscPath);
+        if (!n) return "no Play Test blocks in " + where;
+        PlayAppendLog("[SCRIPT] removed " + std::to_string(n) + " Play Test block(s) from " + where);
+        return "removed " + std::to_string(n) + " Play Test block(s) from " + where + "; build the map once to apply it";
     }
 
     std::string PlayExtractDefaultStartLocation(const std::string& gsc)
@@ -5575,7 +5545,7 @@ namespace
             rp::ConfigSet("playtest", "prewarm_on_map_open", g_playPrewarmOnMapOpen ? "1" : "0");
             rp::ConfigSet("playtest", "embed_game", g_playEmbedGame ? "1" : "0");
             rp::ConfigSet("playtest", "smart_rebuild_nav", g_playRebuildNav ? "1" : "0");
-            rp::ConfigSet("playtest", "auto_restart_gameover", g_playAutoRestart ? "1" : "0");
+            rp::ConfigSet("playtest", "restart_on_gameover", g_playAutoRestart ? "1" : "0");
             rp::ConfigSet("playtest", "instant_start", g_playInstantStart ? "1" : "0");
             if (g_playFromCameraCheck) rp::ConfigSet("playtest", "play_from_camera", g_playFromCamera ? "1" : "0");
             rp::ConfigSet("playtest", "play_fly", g_playFly ? "1" : "0");
@@ -6311,6 +6281,7 @@ namespace
     uint64_t          g_playCheatNextMs = 0;
     uint64_t          g_playCheatLevelMs = 0;      // a level started, waiting for the player's Connected line
     uint64_t          g_playCheatReadyMs = 0;      // 0 = the player is not in the level yet
+    bool              g_playSessionPending = false; // a level started: send br_play_session through the mailbox
 
     void PlayCheatsResync(bool fly, bool god)
     {
@@ -6323,6 +6294,7 @@ namespace
         if (line.find("------- Game Initialization -------") != std::string::npos)
         {
             g_playCheatLevelMs = now; g_playCheatReadyMs = 0;
+            g_playSessionPending = true;
             for (PlayCheat* c : { &g_playCheatFly, &g_playCheatGod }) { c->on = false; c->pendingUntil = 0; }
             PlayCheatsResync(true, true);
             return;
@@ -6330,6 +6302,7 @@ namespace
         if (g_playCheatLevelMs && line.find("[msg]") != std::string::npos && line.find(" Connected") != std::string::npos)
         {
             if (!g_playCheatReadyMs) g_playCheatReadyMs = now + 1000;   // the spawn follows the connect
+            g_playSessionPending = true;
             return;
         }
         for (PlayCheat* c : { &g_playCheatFly, &g_playCheatGod })
@@ -6348,7 +6321,7 @@ namespace
         DWORD pid = g_playGamePid;
         if (pid != g_playCheatPid)
         {
-            g_playCheatPid = pid; g_playCheatLogPos = 0; g_playCheatLevelMs = g_playCheatReadyMs = 0; g_playCheatGameStartFt = 0;
+            g_playCheatPid = pid; g_playCheatLogPos = 0; g_playCheatLevelMs = g_playCheatReadyMs = 0; g_playCheatGameStartFt = 0; g_playSessionPending = false;
             for (PlayCheat* c : { &g_playCheatFly, &g_playCheatGod }) { c->on = false; c->pendingUntil = 0; }
             HANDLE game = nullptr;
             { std::lock_guard<std::mutex> lock(g_playMutex); game = g_playGameProcess; }
@@ -6396,6 +6369,8 @@ namespace
             CloseHandle(h);
         }
 
+        // A launch line +set of an unknown dvar never reaches the level scripts, a console set does and survives map_restart and devmap.
+        if (g_playSessionPending && g_playLiveZoneInjected && PlayLiveZoneSendCommands({})) g_playSessionPending = false;
         if (g_playCheatLevelMs && !g_playCheatReadyMs && now - g_playCheatLevelMs > 90000) g_playCheatReadyMs = now;   // no Connected line on this map
         if (!g_playCheatReadyMs || now < g_playCheatReadyMs || !g_playLiveZoneInjected) return;
         for (PlayCheat* c : { &g_playCheatFly, &g_playCheatGod })
@@ -7022,7 +6997,7 @@ namespace
         if (ui->SetWordWrap) ui->SetWordWrap(g_playEnhancedLabel, 1);
         ui->BoxAddWidget(layout, g_playEnhancedLabel, 0);
 
-        // The pane keeps four options, the rest (keep_warm, embed_game, smart_rebuild_nav, instant_start, auto_restart_gameover, prewarm_on_map_open) are PlayTest.ini only.
+        // The pane keeps four options, the rest (keep_warm, embed_game, smart_rebuild_nav, instant_start, restart_on_gameover, prewarm_on_map_open) are PlayTest.ini only.
         ModToolsWidget options = ui->HBox();
         g_playFullCheck = ui->CheckBox("Full build", g_playRoot);
         if (ui->SetToolTip) ui->SetToolTip(g_playFullCheck, "Rebuild everything instead of only what changed.");
@@ -11467,7 +11442,7 @@ namespace
     }
 
     // Live models: the wanted script_models (from the model reconcile) go to the game as dvars once the bridge confirms the level has each xmodel, a name it lacks is queued for a live zone like a missing material
-    // (the "xmodel," prefix keeps it out of the carriers). The dvar set is resent when it changes or the game process changed. The mailbox is one file: a publish waits while another command is still in it.
+    // (the "xmodel," prefix keeps it out of the materials). The dvar set is resent when it changes or the game process changed. The mailbox is one file: a publish waits while another command is still in it.
     void PlayPublishLiveModels(uint64_t now)
     {
         if (!g_playLiveModels || !PlayLiveEditBuild() || !g_playLiveShared || !g_playLiveZoneInjected) return;
@@ -12378,7 +12353,8 @@ namespace
 
         std::string injectError;
         // live_preview=0: no bridge in the game at all, unless the live zone or Play From Here needs its zone module.
-        if (!g_playLiveBridgeInjected && (g_playLivePreview || g_playLiveZone || g_playFromCamera || g_playJoinMode))   // Join Host: the bridge joins the host
+        const bool scriptHooks = g_playAutoRestart || g_playInstantStart;   // their GSC blocks wait for br_play_session from the mailbox
+        if (!g_playLiveBridgeInjected && (g_playLivePreview || g_playLiveZone || g_playFromCamera || g_playJoinMode || scriptHooks))   // Join Host: the bridge joins the host
         {
             if (PlayInjectLiveBridge(pid,injectError))
             {
@@ -12399,7 +12375,7 @@ namespace
         const bool liveZoneInjectWindowOpen = liveZoneGameWindow != nullptr &&
             (g_playLiveZoneLaunchMs == 0 || GetTickCount64() - g_playLiveZoneLaunchMs >= 20000);
         // Play From Here needs the mailbox too: the module leaves the table alone without patch fastfiles (the slot is only written while both exist), so it may run with live mode off.
-        if ((g_playLiveZone || g_playFromCamera || g_playDisableAi || g_playFly || g_playGod || g_playJoinMode || g_playLanWanted) && g_playLiveBridgeInjected && !g_playLiveZoneArmed && liveZoneInjectWindowOpen)
+        if ((g_playLiveZone || g_playFromCamera || g_playDisableAi || g_playFly || g_playGod || g_playJoinMode || g_playLanWanted || scriptHooks) && g_playLiveBridgeInjected && !g_playLiveZoneArmed && liveZoneInjectWindowOpen)
         {
             // The module reads the usermap name from its ini (it writes that name into the engine's patchable-map table).
             const std::wstring ini = PlayJoin(PlayThisModuleDir(), L"BO3LiveZone.ini");
@@ -12577,7 +12553,7 @@ namespace
                     }
                     else
                     {
-                        PlayAppendLog("[TEXTURED] " + std::to_string(added) + " material(s) the level lacks (" + addedNames + "): carrier queued for the patch zone, in the game from the next UPDATE / RELOAD on (preload_materials=<prefix,...> in PlayTest.ini makes a whole material set available from the start).");
+                        PlayAppendLog("[TEXTURED] " + std::to_string(added) + " material(s) the level lacks (" + addedNames + "): queued for the patch zone, in the game from the next UPDATE / RELOAD on (preload_materials=<prefix,...> in PlayTest.ini makes a whole material set available from the start).");
                         PlayNote(std::to_string(added) + " material(s) are not in the level yet (" + addedNames + "): they show in the game from the next Play.");
                     }
                 }
@@ -12615,7 +12591,7 @@ namespace
                         {
                             PlayLiveMatResult r; r.zoneName = PlayWideToUtf8(zoneName); r.count = (int)names.size();
                             const uint64_t t0 = GetTickCount64();
-                            g_playRunBelowNormal = true;   // export2bin, gdtdb and the linker yield to the running game
+                            g_playRunBelowNormal = true;   // the linker yields to the running game
                             g_playRunJobCancel = &g_playLiveMatCancel;
                             r.ok = PlayLiveMaterialsLinkZone(m, names, zoneName, r.error);
                             r.seconds = (GetTickCount64() - t0) / 1000;
@@ -13329,6 +13305,8 @@ namespace
         g_playLiveZone = rp::ConfigGetBool("playtest", "live_zone", false);
         g_playAutoLinkMaterials = rp::ConfigGetBool("playtest", "auto_link_materials", true);
         g_playHangKillSeconds = rp::ConfigGetInt("playtest", "hang_kill_seconds", 12);
+        g_playHangFullDumps = rp::ConfigGetBool("playtest", "hang_full_dumps", false);
+        if (unsigned n = PlayPruneHangDumps()) rp::Log("PlayTest: %u old hang dump(s) removed", n);
         g_playLiveMaterialLoad = rp::ConfigGetBool("playtest", "live_material_load", true);
         {
             g_playPreloadMaterials.clear();
@@ -13344,7 +13322,7 @@ namespace
                 start = comma + 1;
             }
         }
-        g_playAutoRestart = rp::ConfigGetBool("playtest", "auto_restart_gameover", true);
+        g_playAutoRestart = rp::ConfigGetBool("playtest", "restart_on_gameover", false);
         // One-time migration of the old startup-fade bypass setting (it could send otherwise-good maps to the frontend).
         if (!rp::ConfigGetBool("playtest", "v17_safe_start_migrated", false))
         {
@@ -13392,6 +13370,7 @@ namespace
         g_playExtraArgs = rp::ConfigGet("playtest", "extra_args", "");
         PlayDvarsLoad();
         PlayLiveMaterialsRemoveAllZones("Radiant started");
+        PlayRemoveOldCarriers();
         PlayCreateUi();
         rp::Log("play: v1.9.8 Native Solid Live Edit ready; v1.9.7 persistent registry semantics, verified main-frame IPC, typed sv_running/mapname state, resident runtime, and green native outlines are preserved; protocol-10 carries outward-wound exact convex face triangles to BO3's guarded renderer-context solid path; patches remain diagnostic wire/AABB only; BeginPlay/EndPlay remain fail-closed pending verified phase contracts (F8 remains Radiant Built Lighting)");
     }
@@ -13489,6 +13468,7 @@ namespace
         g_playPrefabScopeText.clear(); g_playPrefabScopeHash.clear();   // Radiant re-read every prefab file
         g_playScopeDepth=0; g_playScopeKey.clear(); g_playScopeDirty=false;
         PlayClearLiveRegistry("Radiant map loaded or reloaded");
+        PlayUpgradeGscHooks();
     }
     void OnBeforeScopeChange(void)
     {
@@ -13740,6 +13720,7 @@ namespace
         {
             PlayShowPane(); reply = PlayStatusText(); return reply.c_str();
         }
+        if (c == "unhook") { reply = PlayRemoveGscHooks(); return reply.c_str(); }
         if (c == "check")
         {
             PlayCheckMapOnly(); reply = g_playPreflightSummary; return reply.c_str();
@@ -13957,7 +13938,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.apiVersion = MODTOOLS_PLUGIN_API_VERSION;
     api.name = "PlayTest";
     api.displayName = "Play Test";
-    api.version = "1.0.0";
+    api.version = "1.0.1";
     api.author = "Figglebottom and SaintVertigo";
     api.description = "Play test your maps within Radiant, see edits live while playing, and join a Team Create host's game.";
     api.url = "https://github.com/Aidan601/MTPlugins/tree/main/plugins/PlayTest";

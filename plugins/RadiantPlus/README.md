@@ -5,12 +5,13 @@ Fixes and improvements for Radiant, the Black Ops III map editor. Nothing in Rad
 ## Speed and stability
 
 - The 60 FPS cap is gone. Set your limit under Preferences > Camera > Max FPS (144 by default), and every view keeps to it.
-- Maps load faster.
+- Maps load faster, big ones most of all.
+- Higher frame rates in the 3D view on big maps.
 - Smoother camera movement in the 3D view, without the short stall about once a second.
 - A faster 3D view when Game View is off.
 - Smoother 2D views on big maps: small objects are left out while you pan, zoom or drag, and the full view comes back as soon as you stop.
-- Guards against crashes Radiant is known for. An assert box lets you continue instead of closing Radiant.
-
+- Guards against crashes Radiant is known for. When Radiant would crash, a box lets you keep it open to save your work.
+- Maps with more than about a million brushes and meshes load: Radiant's own limit of 1,048,576 is raised to 4,194,304. Maps that big also need a lot of memory.
 - An APE save no longer freezes Radiant: the gdt.db reload drops its old copies on a background thread, and a save that rewrites gdt.db several times reloads it once.
 
 ## Lighting
@@ -30,8 +31,10 @@ Fixes and improvements for Radiant, the Black Ops III map editor. Nothing in Rad
 - A rotation gizmo for rotating objects, toggled under Preferences > Selection > Rotation gizmo rings.
 - In Radiant's own FX Browser (Previews unticked), a click on an effect sets it on the selected fx entities.
 - The Icon Size sliders of the Models, Textures and FX Browser panes resize the tiles while you drag them, without the lag.
+- The Step and Repeats in boxes of the Surface Inspector grow with the pane, so their values can be read and edited.
 - A selected model shows just its outline in the 3D view, seen through walls. Alt+J or View > Toggle Model Outline switches to Radiant's wireframe and back.
 - Right-click a prefab or folder in the Prefab Browser > Show in Explorer.
+- File > New Map asks what to start from: an empty map or any installed map template (the launcher's templates and the ones packs add to `rex\templates`).
 - The color dialog (Entity Color and the other color prompts) takes hex and 0-1 colors, sets light colors by Kelvin, copies the color, shows its eyedropper with an icon and keeps the recent colors row between sessions.
 - The Log actions box beside Clear in the Output pane lists what you did and how.
 - Auto LODs shown in the views match the ones Launcher+ builds, so what you see is what the game gets.

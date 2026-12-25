@@ -1,13 +1,28 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstdarg>
+#include <cstring>
 #include <mutex>
 #include "log.h"
+#include "../plugins/common/diskcap.h"
 
 namespace
 {
     FILE*      g_file = nullptr;
     std::mutex g_mutex;
+    std::wstring g_path;
+    uint64_t   g_bytes = 0;                       // written since the last size check
+
+    const uint64_t kStartMax = 16ull << 20, kSessionMax = 64ull << 20;
+    const uint32_t kTail = 4u << 20;
+
+    // _SH_DENYNO: the log stays readable while open
+    void Open(uint64_t max)
+    {
+        diskcap::TrimLog(g_path, max, kTail);
+        g_file = _wfsopen(g_path.c_str(), L"a", _SH_DENYNO);
+        g_bytes = 0;
+    }
 
     void WriteLine(const char* prefix, const char* line)
     {
@@ -17,6 +32,8 @@ namespace
 
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_file) { fputs(stamp, g_file); if (prefix) { fputs(prefix, g_file); fputc(' ', g_file); } fputs(line, g_file); fputc('\n', g_file); fflush(g_file); }
+        g_bytes += strlen(stamp) + (prefix ? strlen(prefix) : 0) + strlen(line) + 3;
+        if (g_file && g_bytes > kSessionMax) { fclose(g_file); Open(kSessionMax); }
         OutputDebugStringA(prefix ? prefix : "[RadiantPlugins]"); OutputDebugStringA(" "); OutputDebugStringA(line); OutputDebugStringA("\n");
     }
 
@@ -35,8 +52,9 @@ namespace rtclog
     void Init(const std::wstring& logPath)
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        // _SH_DENYNO: the log stays readable while open
-        if (!g_file) g_file = _wfsopen(logPath.c_str(), L"a", _SH_DENYNO);
+        if (g_file) return;
+        g_path = logPath;
+        Open(kStartMax);
     }
 
     void Shutdown()

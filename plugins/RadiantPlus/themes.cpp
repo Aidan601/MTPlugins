@@ -7,6 +7,7 @@
 #include "gamefov.h"
 #include "dxvk.h"
 #include "discordrpc.h"
+#include "holiday.h"
 #include "filedialogs.h"
 #include "themeicons.h"
 #include "themeeditor.h"
@@ -1616,7 +1617,7 @@ namespace
 
     // ---- Discord presence (System tab) ----
     // A label and a combo under the file dialogs box (runs after PatchFileDialogs). OK or Apply stores it.
-    struct DiscordRow { void* dialog = nullptr; void* box = nullptr; } g_discordRow;
+    struct DiscordRow { void* dialog = nullptr; void* box = nullptr; void* holiday = nullptr; } g_discordRow;
     std::string g_discordError;   // declared above hk_PrefsCtor
     void OnDiscordCommit(void* dialog)
     {
@@ -1624,6 +1625,7 @@ namespace
         if (!ui || !dialog || dialog != g_discordRow.dialog || !g_discordRow.box) return;
         const int mode = ui->ComboCurrent(g_discordRow.box);
         if (mode >= 0 && mode != discordrpc::GetMode()) discordrpc::SetMode(discordrpc::Mode(mode));
+        if (g_discordRow.holiday) holiday::Set(ui->IsChecked(g_discordRow.holiday) != 0);
     }
     void PatchDiscord(void* dialog)
     {
@@ -1647,6 +1649,13 @@ namespace
         const int top = bottom + (above ? 6 : 14);
         qt.setGeometry(label, left + 10, top, 120, 24);
         qt.setGeometry(box, left + 132, top, 240, 24);
+        void* festive = nullptr;
+        if (const int on = holiday::Get(); on >= 0 && (festive = ui->CheckBox(holiday::kLabel, page)))
+        {
+            ui->SetChecked(festive, on);
+            ui->SetToolTip(festive, holiday::kTip);
+            qt.setGeometry(festive, left + 10, top + 28, 362, 24);
+        }
         int hooked = 0;
         for (size_t off : { off_Ui_Ok, off_Ui_Apply })
         {
@@ -1654,7 +1663,7 @@ namespace
             if (b && IsA(b, "QAbstractButton") && rp::host->OnClicked(rp::self, b, OnDiscordCommit, dialog)) ++hooked;
         }
         g_discordError = hooked ? "" : "no OK or Apply button found";
-        g_discordRow.dialog = dialog; g_discordRow.box = box;
+        g_discordRow.dialog = dialog; g_discordRow.box = box; g_discordRow.holiday = festive;
     }
     bool PatchDiscordGuarded(void* dialog)
     {
@@ -2171,6 +2180,14 @@ void Shutdown()
 }
 
 bool PrefsOpen() { return PrefsWindowOpen(); }
+
+void* FindWidgetOfClass(const char* className)
+{
+    if (!qt.bound) return nullptr;
+    for (void* w : AllWidgets()) if (strcmp(ClassName(w), className) == 0) return w;
+    return nullptr;
+}
+std::string ObjectName(void* widget) { return qt.objectName ? TakeString(qt.objectName, widget) : std::string(); }
 
 bool Command(const std::string& c, std::string& reply)
 {

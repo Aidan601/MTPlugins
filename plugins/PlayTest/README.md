@@ -12,7 +12,8 @@ Live Edit and a few other features need BO3 Enhanced; Play itself works with the
 - Restart Map and Fast Restart in the pane.
 - Boxes in the pane: Full build (rebuild everything), Live Edit, Disable AI, Fly and God.
 - Play From Here: you spawn where Radiant's 3D camera is, looking the same way.
-- Instant start: the zombies intro fade is skipped, and a game over restarts the map instead of going back to the menu.
+- Instant start: the zombies intro fade is skipped.
+- A game over can restart the map instead of going back to the menu (`[playtest] restart_on_gameover=1` in PlayTest.ini, off by default).
 - Lighting baked in Radiant's 3D view is exported before the build, so the game shows the light you see.
 - Join Host: with Team Create, join the host's game to play the map together.
 
@@ -29,7 +30,7 @@ While the game runs, settled edits in Radiant show in the game without a rebuild
 ## What it touches outside Radiant
 
 - It builds with the same tools as the launcher and writes the usual map outputs in `usermaps\<map>\zone`.
-- It adds marked blocks to your map's GSC script for the test features (instant start, Play From Here, Live Edit), with a backup next to the file. They are only active in test builds.
+- It adds marked blocks to your map's GSC script for the test features (instant start, restart on game over, Play From Here, Live Edit), with a backup next to the file. They do nothing in a game that Play Test did not start, so launcher builds and published maps behave as written.
 - It keeps its own state in `<Black Ops III>\radiant\betterradiant_playtest`.
 
 ## Settings

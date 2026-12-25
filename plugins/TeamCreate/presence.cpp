@@ -12,6 +12,7 @@
 #include "mapsync.h"
 #include "savesync.h"
 #include "zonesync.h"
+#include "blobs.h"
 #include "lightsync.h"
 #include "assets.h"
 #include "diag.h"
@@ -625,9 +626,12 @@ namespace
         case net::MSG_ZONE_REQUEST2:
         case net::MSG_ZONE_MANIFEST2:
         case net::MSG_ZONE_ANNOUNCE:
-        case net::MSG_DIRECT_OFFER:
+        case net::MSG_DIRECT_OFFER: zonesync::OnMessage(m); blobs::OnMessage(m); break;
         case net::MSG_DIRECT_PUNCH:
         case net::MSG_PLAY_STATE: zonesync::OnMessage(m); break;
+        case net::MSG_BLOB_GET:
+        case net::MSG_BLOB_DATA:
+        case net::MSG_BLOB_LINK: blobs::OnMessage(m); break;
         case net::MSG_LIGHT_BUILD: lightsync::OnMessage(m); break;
         case net::MSG_LOG_LINES:
         case net::MSG_FILE_PART:

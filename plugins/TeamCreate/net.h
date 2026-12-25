@@ -63,6 +63,10 @@ namespace net
         MSG_DIRECT_OFFER   = 58,  // host -> client: str ip, u16 port, blob token, u8 mode (0 = a port the router opened, 1 = the listener's public endpoint for hole punching)
         MSG_DIRECT_HELLO   = 59,  // first frame on a direct link: blob token, answered with u8 1. Then MSG_ZONE_GET and MSG_ZONE_CHUNK as on the session
         MSG_DIRECT_PUNCH   = 60,  // client -> host: str ip, u16 port (the public endpoint the client dials from, the host dials it too)
+        // File transfer by content (blobs.cpp): a file is asked for by hash and size, on the session or a direct link. Not relayed.
+        MSG_BLOB_GET       = 61,  // str hash, u32 size, u32 offset, u8 flags (bit 0: status 2 accepted). One 256 KB piece
+        MSG_BLOB_DATA      = 62,  // str hash, u32 size, u32 offset, u8 status (0 raw, 1 not here, 2 XPRESS-Huffman: u32 rawSize first), blob
+        MSG_BLOB_LINK      = 63,  // client -> host: (empty) the client dials a direct link, answered with MSG_DIRECT_OFFER
     };
 
     constexpr uint16_t kProtocolVersion = 2;   // 2: scope field on the sync messages

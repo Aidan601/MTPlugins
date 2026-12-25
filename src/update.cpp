@@ -22,6 +22,7 @@
 #include "hooks.h"
 #include "log.h"
 #include "../plugins/common/json.h"
+#include "../plugins/common/diskcap.h"
 
 #pragma comment(lib, "shell32.lib")
 
@@ -90,9 +91,18 @@ namespace
         return true;
     }
 
+    // Installers of earlier updates in %TEMP%. A day old at least: a fresh one may be waiting to run.
+    void RemoveOldSetups()
+    {
+        wchar_t tmp[MAX_PATH + 1] = {};
+        const DWORD n = GetTempPathW(MAX_PATH, tmp);
+        if (n > 1 && n < MAX_PATH) diskcap::Prune(std::wstring(tmp, n - 1), L"MTPlugins-Setup-*.exe", SIZE_MAX, 1);
+    }
+
     // ---- workers ----------------------------------------------------------------------------------------------
     void CheckWorker(void* arg)
     {
+        RemoveOldSetups();
         std::string* src = static_cast<std::string*>(arg);
         bool local = _strnicmp(src->c_str(), "https://", 8) != 0;
         std::string body, err;

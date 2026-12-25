@@ -4,7 +4,7 @@ A plugin system for the Black Ops III mod tools editors. Works with Radiant (map
 
 ## Installing
 
-Download `MTPlugins-Setup-<version>.exe` from the Releases page and run it. It finds your Black Ops III folder, lets you pick the plugins, and adds them to the mod tools without replacing anything; start Radiant or APE as usual and press Ctrl+Shift+P for the Plugins window. Uninstall it from Windows Settings > Apps.
+Download `MTPlugins-Setup-<version>.exe` from the Releases page and run it. It finds your Black Ops III folder, lets you pick the plugins, and adds them to the mod tools without replacing anything; start Radiant or APE as usual and press Ctrl+Shift+P for the Plugins window, where you can turn plugins on and off and change their settings. Setup can also add the launcher, Radiant and APE to the Start menu. Uninstall it from Windows Settings > Apps.
 
 ## Plugins
 
@@ -26,7 +26,7 @@ In the Plugins window, **Browse plugins** lists every plugin in the public plugi
 
 ## Writing a plugin
 
-`sdk\` holds the plugin interface (`modtools_plugin.h`, `modtools_plugin.hpp`), the `HelloPlugin` and `MapEditExample` examples and `NewPlugin.bat`. Start with `sdk\GETTING_STARTED.md`. To hook the editors' own code, read `sdk\ADVANCED.md`, `sdk\MODTOOLS_REFERENCE.md` and the full address list `sdk\MODTOOLS_ADDRESSES.md`.
+`sdk\` holds the plugin interface (`modtools_plugin.h`, `modtools_plugin.hpp`), the `HelloPlugin`, `MapEditExample`, `CameraDofExample` and `CanvasExample` examples and `NewPlugin.bat`. Start with `sdk\GETTING_STARTED.md`. To hook the editors' own code, read `sdk\ADVANCED.md`, `sdk\MODTOOLS_REFERENCE.md` and the full address list `sdk\MODTOOLS_ADDRESSES.md`.
 
 ## Reporting problems
 

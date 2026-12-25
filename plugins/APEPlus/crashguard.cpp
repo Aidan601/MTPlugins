@@ -75,11 +75,18 @@ namespace
         return out;
     }
 
+    const char* BaseName(const char* path)
+    {
+        const char* base = path;
+        for (const char* c = path; *c; ++c) if (*c == '\\' || *c == '/') base = c + 1;
+        return base;
+    }
+
     bool AskContinue(const char* text)
     {
         int shown = 0;
         for (;;) { const int c = ShowCursor(TRUE); ++shown; if (c >= 0 || shown >= 8) break; }
-        const int r = MessageBoxA(GetActiveWindow(), text, "APE internal check failed (APE+ crash guard)",
+        const int r = MessageBoxA(GetActiveWindow(), text, "APE crashed",
                                   MB_YESNO | MB_ICONERROR | MB_TASKMODAL | MB_SETFOREGROUND | MB_DEFBUTTON1);
         for (int i = 0; i < shown; ++i) ShowCursor(FALSE);
         return r != IDNO;
@@ -115,12 +122,10 @@ namespace
         if (InterlockedCompareExchange(&g_inBox, 1, 0) != 0) return 1;   // another assert while the box is up
         char text[2048];
         _snprintf(text, sizeof text - 1,
-                  "APE hit an internal check (%s) and would normally close here.\n\n%s\n%s\n%s\n\n"
-                  "Yes: keep working. Save your work now (File > Save), then restart APE. "
-                  "This check will not ask again this session.\n"
-                  "No: close APE now (unsaved work is lost).\n\n"
-                  "Logged by the APE+ plugin (RadiantPlugins.ape.log).",
-                  KindName(kind), expr ? expr : "?", msg, key);
+                  "APE has crashed.\n\n%s (%s)\n\n"
+                  "Would you like to save your work before APE closes?\n\n"
+                  "Details are in RadiantPlugins.ape.log.",
+                  msg[0] ? msg : (expr ? expr : "?"), BaseName(key));
         text[sizeof text - 1] = 0;
         const bool go = AskContinue(text);
         InterlockedExchange(&g_inBox, 0);

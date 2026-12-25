@@ -22,7 +22,8 @@
 //   namespace commit .......... Feature 2, the directory rescan after a committed value (detour of kRefresh)
 //     detours ................. hk_Refresh (g_orig, g_minS, g_runs, g_skipped), hk_FindFirstFileExA (g_origFind,
 //                               g_trace, g_traceDirs under g_traceMutex)
-//     change watcher .......... WatchMain (own std::thread g_watchThread, ReadDirectoryChangesW), Ignored,
+//     change watcher .......... WatchMain (own std::thread g_watchThread, ReadDirectoryChangesW), Ignored, Relevant,
+//                               NewFolder, CheckNewFolders (a new folder counts when a GDT is in it, gdtfolders.cpp),
 //                               StartWatcher, StopWatcher, g_changed, g_changeCount, g_watchRoot, g_ignore
 //     install / status ........ Install, InstallTrace, Status, TraceReport
 //   namespace reloadbatch ..... Feature 18, a reload that adds many assets (new GDT files): hk_Add (detour of the tree's add
@@ -76,13 +77,17 @@
 #include "colorpicker.h"
 #include "crashguard.h"
 #include "filesearch.h"
+#include "gdtfolders.h"
 #include "notesounds.h"
 #include "notefx.h"
+#include "previewbar.h"
 #include "previewfix.h"
 #include "weaponpreview.h"
 #include "discordrpc.h"
+#include "holiday.h"
 #include "meshlod.h"
 #include "vcache.h"
+#include "settingslist.h"
 #include <windows.h>
 #include <dbghelp.h>
 #include <mmsystem.h>
@@ -1725,6 +1730,7 @@ namespace
         // Same exit trap for the watcher (detached at static destruction, else ~thread terminates). Destroyed before g_watchThread.
         struct ExitThreadGuard { ~ExitThreadGuard() { if (g_watchThread.joinable()) g_watchThread.detach(); } } g_exitThreadGuard;
         HANDLE g_watchDir = INVALID_HANDLE_VALUE;
+        HANDLE g_watchEvent = nullptr, g_watchQuit = nullptr;   // a finished read, StopWatcher
         std::atomic<bool> g_watchAlive{ false }, g_watchStop{ false };
         std::atomic<bool> g_changed{ true };            // true until the first scan after a change completes
         std::atomic<int>  g_changeCount{ 0 };
@@ -1740,20 +1746,41 @@ namespace
         }
         // The scan only looks for *.gdt files, so only a .gdt change or a folder appearing, going or renamed counts.
         bool g_gdtOnly = true;   // [commit] gdt_only
+        // Watcher thread only: new folders (relative path) and when to look at them, late enough for a junction to have its target.
+        const uint64_t kNewFolderWaitMs = 700;
+        std::map<std::wstring, uint64_t> g_newFolders;
+        std::atomic<int> g_foldersChecked{ 0 };
+        void NewFolder(std::wstring rel)
+        {
+            DWORD a = GetFileAttributesW((g_watchRoot + L"\\" + rel).c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) g_newFolders[std::move(rel)] = GetTickCount64() + kNewFolderWaitMs;
+        }
         bool Relevant(DWORD action, const wchar_t* rel, size_t n)
         {
             if (!g_gdtOnly) return true;
-            if (n >= 4 && rel[n - 4] == L'.' && _wcsnicmp(rel + n - 3, L"gdt", 3) == 0) return true;
+            if (n >= 4 && rel[n - 4] == L'.' && _wcsnicmp(rel + n - 3, L"gdt", 3) == 0) { ba::gdtfolders::NoteGdt(rel, n); return true; }
             if (action == FILE_ACTION_MODIFIED) return false;
-            if (action == FILE_ACTION_ADDED || action == FILE_ACTION_RENAMED_NEW_NAME)
+            // a folder that appeared is looked at a moment later, one that went counts when APE knew a GDT in it
+            if (action == FILE_ACTION_ADDED || action == FILE_ACTION_RENAMED_NEW_NAME) { NewFolder(std::wstring(rel, n)); return false; }
+            return ba::gdtfolders::LedToGdt(rel, n);
+        }
+        void Changed(const wchar_t* rel, size_t n)
+        {
+            { std::lock_guard<std::mutex> lock(g_lastChangeMutex); g_lastChange.assign(rel, n); }
+            g_changed = true; ++g_changeCount;
+        }
+        // Looks at the folders whose wait is over, returns the ms until the next one (INFINITE when none is left).
+        DWORD CheckNewFolders()
+        {
+            const uint64_t now = GetTickCount64(); uint64_t next = UINT64_MAX;
+            for (auto it = g_newFolders.begin(); it != g_newFolders.end() && !g_watchStop;)
             {
-                DWORD a = GetFileAttributesW((g_watchRoot + L"\\" + std::wstring(rel, n)).c_str());
-                if (a != INVALID_FILE_ATTRIBUTES) return (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if (it->second > now) { next = (std::min)(next, it->second); ++it; continue; }
+                if (ba::gdtfolders::HoldsGdt(it->first)) Changed(it->first.c_str(), it->first.size());
+                ++g_foldersChecked;
+                it = g_newFolders.erase(it);
             }
-            // removed, renamed away or already gone again: it cannot be looked at, so a name without an extension counts as a folder
-            size_t last = n; while (last > 0 && rel[last - 1] != L'\\' && rel[last - 1] != L'/') --last;
-            for (size_t i = last; i < n; ++i) if (rel[i] == L'.') return false;
-            return true;
+            return next == UINT64_MAX ? INFINITE : DWORD(next - now);
         }
         void WatchMain()
         {
@@ -1761,20 +1788,24 @@ namespace
             while (!g_watchStop)
             {
                 DWORD got = 0;
+                OVERLAPPED ov = {}; ov.hEvent = g_watchEvent;
                 BOOL ok = ReadDirectoryChangesW(g_watchDir, buf.data(), DWORD(buf.size()), TRUE,
-                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION, &got, nullptr, nullptr);
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION, nullptr, &ov, nullptr);
+                if (ok)
+                {
+                    HANDLE waits[2] = { g_watchQuit, g_watchEvent }; DWORD w;
+                    while ((w = WaitForMultipleObjects(2, waits, FALSE, CheckNewFolders())) == WAIT_TIMEOUT) {}
+                    if (w == WAIT_OBJECT_0) CancelIoEx(g_watchDir, &ov);
+                    ok = GetOverlappedResult(g_watchDir, &ov, &got, TRUE);
+                }
                 if (!ok) { if (g_watchStop) break; g_changed = true; g_watchAlive = false; rp::Log("commit: watcher stopped (error %lu); every commit scans again", GetLastError()); return; }
-                if (got == 0) { g_changed = true; ++g_changeCount; continue; }   // buffer overflow: assume changes
+                if (got == 0) { ba::gdtfolders::NeedFullWalk(); Changed(L"(events lost)", 13); continue; }   // buffer overflow: assume changes
                 size_t off = 0;
                 for (;;)
                 {
                     const FILE_NOTIFY_INFORMATION* fi = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buf.data() + off);
                     size_t n = fi->FileNameLength / sizeof(wchar_t);
-                    if (!Ignored(fi->FileName, n) && Relevant(fi->Action, fi->FileName, n))
-                    {
-                        g_changed = true; ++g_changeCount;
-                        std::lock_guard<std::mutex> lock(g_lastChangeMutex); g_lastChange.assign(fi->FileName, n);
-                    }
+                    if (!Ignored(fi->FileName, n) && Relevant(fi->Action, fi->FileName, n)) Changed(fi->FileName, n);
                     if (!fi->NextEntryOffset) break;
                     off += fi->NextEntryOffset;
                 }
@@ -1786,7 +1817,7 @@ namespace
             const wchar_t* root = rp::host->RadiantRoot(rp::self);
             if (!root || !*root) return false;
             g_watchRoot = root;
-            g_watchDir = CreateFileW(root, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            g_watchDir = CreateFileW(root, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
             if (g_watchDir == INVALID_HANDLE_VALUE) { rp::Log("commit: cannot watch %S (error %lu)", root, GetLastError()); return false; }
             std::string ig = rp::ConfigGet("commit", "ignore_dirs", "radiant,bin,gdtdb,share");
             size_t st = 0; while (st <= ig.size()) { size_t c = ig.find(',', st); std::string part = ig.substr(st, c == std::string::npos ? std::string::npos : c - st); if (!part.empty()) g_ignore.emplace_back(part.begin(), part.end()); if (c == std::string::npos) break; st = c + 1; }
@@ -1796,6 +1827,7 @@ namespace
             // The host's GDT check (src/ape_gdtscan.cpp) covers the gap before this watcher, so the first rescan has nothing to find.
             wchar_t hostCheck[8] = {};
             bool covered = GetEnvironmentVariableW(L"RADIANTPLUGINS_APE_GDT_CHECK", hostCheck, 8) && hostCheck[0] == L'1';
+            g_watchEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); g_watchQuit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             g_watchStop = false; g_watchAlive = true; g_changed = !covered;
             g_watchThread = std::thread([] { __try { WatchMain(); } __except (EXCEPTION_EXECUTE_HANDLER) { g_watchAlive = false; g_changed = true; } });
             rp::Log("commit: watching %S for changes (%zu ignored top-level folders, %s%s)", root, g_ignore.size(), g_gdtOnly ? "only .gdt files and folders count" : "every change counts",
@@ -1805,8 +1837,10 @@ namespace
         void StopWatcher()
         {
             g_watchStop = true;
-            if (g_watchDir != INVALID_HANDLE_VALUE) { CancelIoEx(g_watchDir, nullptr); CloseHandle(g_watchDir); g_watchDir = INVALID_HANDLE_VALUE; }
+            if (g_watchQuit) SetEvent(g_watchQuit);
             if (g_watchThread.joinable()) g_watchThread.join();
+            if (g_watchDir != INVALID_HANDLE_VALUE) { CloseHandle(g_watchDir); g_watchDir = INVALID_HANDLE_VALUE; }
+            for (HANDLE* h : { &g_watchEvent, &g_watchQuit }) if (*h) { CloseHandle(*h); *h = nullptr; }
             g_watchAlive = false;
         }
 
@@ -1832,10 +1866,12 @@ namespace
             std::string change;
             if (hadChange) { std::lock_guard<std::mutex> lock(g_lastChangeMutex); change = ", disk changed: " + Narrow(g_lastChange); }
             uint64_t t0 = Now();
+            ba::gdtfolders::BeginRefresh(!fromTimer || !g_watchAlive || !hadChange);
             g_orig(a, b, c, d);
+            std::string walk = ba::gdtfolders::EndRefresh(a);
             reloadbatch::Flush();
             g_lastRun = Now(); g_lastMs = Ms(g_lastRun - t0); ++g_runs;
-            if (g_lastMs > 50.0 || !fromTimer) rp::Log("commit: file scan ran in %.0f ms (%s%s)", g_lastMs, fromTimer ? "commit timer" : "other caller", change.c_str());
+            if (g_lastMs > 50.0 || !fromTimer) rp::Log("commit: file scan ran in %.0f ms (%s%s)%s%s", g_lastMs, fromTimer ? "commit timer" : "other caller", change.c_str(), walk.empty() ? "" : ": ", walk.c_str());
         }
         bool Install()
         {
@@ -1848,6 +1884,7 @@ namespace
             if (!rp::host->Detour(rp::self, target, reinterpret_cast<void*>(&hk_Refresh), reinterpret_cast<void**>(&g_orig))) { rp::Log("commit: detour failed"); return false; }
             g_hooked = true;
             rp::Log("commit: hooked the file scan at %p (scan_min_s=%d)", target, g_minS);
+            ba::gdtfolders::Setup();
             StartWatcher();
             return true;
         }
@@ -3277,7 +3314,7 @@ namespace
         int g_patched = 0;
         std::string g_patchError;
 
-        struct Dialog { void* dialog = nullptr; void* box = nullptr; void* combo = nullptr; void* dxvkBox = nullptr; void* dxvkNow = nullptr; void* discordBox = nullptr; bool okHooked = false; std::vector<std::string> names; };
+        struct Dialog { void* dialog = nullptr; void* holidayBox = nullptr; void* box = nullptr; void* combo = nullptr; void* dxvkBox = nullptr; void* dxvkNow = nullptr; void* discordBox = nullptr; bool okHooked = false; std::vector<std::string> names; };
         Dialog g_dlg;
 
 
@@ -3604,6 +3641,7 @@ namespace
                 const int mode = rp::host->ui->ComboCurrent(g_dlg.discordBox);
                 if (mode >= 0 && mode != discordrpc::GetMode()) discordrpc::SetMode(discordrpc::Mode(mode));
             }
+            if (g_dlg.holidayBox && rp::host->ui) holiday::Set(rp::host->ui->IsChecked(g_dlg.holidayBox) != 0);
             if (!g_dlg.combo) return;
             int i = qt.comboCurrentIndex(g_dlg.combo);
             if (i < 0 || size_t(i) >= g_dlg.names.size()) return;
@@ -3784,6 +3822,13 @@ namespace
                 ui->BoxAddStretch(discordRow, 1);
                 ui->BoxAddLayout(lay, discordRow, 0);
             }
+            void* holidayBox = nullptr;
+            if (const int on = holiday::Get(); on >= 0 && (holidayBox = ui->CheckBox(holiday::kLabel, group)))
+            {
+                ui->SetChecked(holidayBox, on);
+                ui->SetToolTip(holidayBox, holiday::kTip);
+                ui->BoxAddWidget(lay, holidayBox, 0);
+            }
 
             bool okHooked = false;
             for (void* child : Children(dialog))
@@ -3793,7 +3838,7 @@ namespace
             if (!okHooked) g_patchError = "no OK button found; the choice cannot be applied";
             else g_patchError.clear();
 
-            g_dlg.dialog = dialog; g_dlg.box = box; g_dlg.combo = combo; g_dlg.dxvkBox = dxvkBox; g_dlg.discordBox = discordBox; g_dlg.okHooked = okHooked; g_dlg.names = std::move(names);
+            g_dlg.dialog = dialog; g_dlg.box = box; g_dlg.combo = combo; g_dlg.dxvkBox = dxvkBox; g_dlg.discordBox = discordBox; g_dlg.holidayBox = holidayBox; g_dlg.okHooked = okHooked; g_dlg.names = std::move(names);
             if (rp::Has(&rp::host->OnChanged)) rp::host->OnChanged(rp::self, combo, OnThemeComboChanged, dialog);   // the editor shows the pick
             ++g_patched;
         }
@@ -4322,6 +4367,7 @@ namespace
         ba::weaponpreview::Install();
         ba::notefx::Install();
         discordrpc::Setup("ape", "APE (Asset Property Editor)");
+        ba::settingslist::Register();
         return 1;
     }
 
@@ -4331,6 +4377,7 @@ namespace
         ba::crashguard::Shutdown();
         ba::actionlog::Shutdown();
         ba::colorpicker::Shutdown();
+        ba::previewbar::Shutdown();
         ba::notefx::Shutdown();
         ba::notesounds::Shutdown();
         ba::previewfix::Shutdown();
@@ -4359,6 +4406,7 @@ namespace
         ba::filesearch::Tick();
         ba::notesounds::Tick();
         ba::weaponpreview::Tick();
+        ba::previewbar::Tick();
         if (discordrpc::Due()) discordrpc::Update(DiscordActivity());
         uint64_t now = Now();
         if (g_tickPrev) { uint64_t gap = now - g_tickPrev; if (gap > g_tickMaxGap) { g_tickMaxGap = gap; g_tickMaxAt = now; } }
@@ -4400,6 +4448,7 @@ namespace
         if (ba::vcache::Command(c, reply)) return reply.c_str();
         if (ba::notesounds::Command(c, reply)) return reply.c_str();
         if (ba::notefx::Command(c, reply)) return reply.c_str();
+        if (ba::previewbar::Command(c, reply)) return reply.c_str();
         if (ba::previewfix::Command(c, reply)) return reply.c_str();
         if (ba::weaponpreview::Command(c, reply)) return reply.c_str();
         if (discordrpc::Command(c, reply)) return reply.c_str();
@@ -4494,7 +4543,7 @@ namespace
             reply = "no asset named '" + want + "' in the tree"; return reply.c_str();
         }
         if (c == "filter audit") { void* tree = FindTree(); reply = tree ? filt::Audit(tree) : "no tree"; return reply.c_str(); }
-        if (c == "commit" || c == "commit status") { reply = commit::Status(); return reply.c_str(); }
+        if (c == "commit" || c == "commit status") { reply = commit::Status() + " new_folders_checked=" + std::to_string(commit::g_foldersChecked.load()) + "\n" + ba::gdtfolders::Status(); return reply.c_str(); }
         if (c == "reload" || c == "reload status") { reply = reloadbatch::Status(); return reply.c_str(); }
         if (c == "reload on" || c == "reload off") { reloadbatch::g_on = c == "reload on"; if (reloadbatch::g_on) reloadbatch::Install(); reply = reloadbatch::Status(); return reply.c_str(); }
         if (c == "reload models" || c == "reload models dump") { reply = reloadbatch::Models(c == "reload models dump"); return reply.c_str(); }
@@ -4599,6 +4648,7 @@ namespace
             rp::ConfigSet("commit", "scan_min_s", std::to_string(commit::g_minS));
             reply = commit::Status(); return reply.c_str();
         }
+        if (c == "commit check") { reply = ba::gdtfolders::Check(); return reply.c_str(); }
         if (c == "files 1") { commit::InstallTrace(); { std::lock_guard<std::mutex> lock(commit::g_traceMutex); commit::g_traceDirs.clear(); } commit::g_traceCalls = 0; commit::g_trace = commit::g_origFind != nullptr; reply = commit::g_trace ? "file trace on" : "trace hook failed"; return reply.c_str(); }
         if (c == "files 0") { commit::g_trace = false; reply = "file trace off"; return reply.c_str(); }
         if (c == "files") { reply = commit::TraceReport(); return reply.c_str(); }
@@ -4664,7 +4714,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.apiVersion = MODTOOLS_PLUGIN_API_VERSION;
     api.name = "APEPlus";
     api.displayName = "APE+";
-    api.version = "1.1.3";
+    api.version = "1.2.0";
     api.author = "Figglebottom";
     api.description = "QOL fixes and improvements to APE.";
     api.url = "https://github.com/Aidan601/MTPlugins/tree/main/plugins/APEPlus";
@@ -4672,6 +4722,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.OnUnload = OnUnload;
     api.OnTick = OnTick;
     api.OnCommand = OnCommand;
+    api.OnSettingChanged = [](const char* section, const char* key, const char* value) { return ba::settingslist::Changed(section, key, value, OnCommand); };
     api.apps = MODTOOLS_APP_APE;
     return &api;
 }

@@ -21,17 +21,27 @@
 #include "loadprefetch.h"
 #include "assettouch.h"
 #include "filesearch.h"
+#include "meshload.h"
+#include "lightbounds.h"
+#include "lightpairs.h"
+#include "facearray.h"
+#include "matpin.h"
+#include "reccull.h"
+#include "recordarena.h"
 #include "filtercache.h"
 #include "fxswap.h"
 #include "fxpreview.h"
 #include "iconsize.h"
+#include "surfaceinsp.h"
 #include "prefabexplore.h"
 #include "gdtreload.h"
 #include "colorpicker.h"
 #include "filedialogs.h"
+#include "newmap.h"
 #include "dynbuffers.h"
 #include "prefswindow.h"
 #include "actionlog.h"
+#include "settingslist.h"
 #include "rotgizmo.h"
 #include "dxvk.h"
 #include "discordrpc.h"
@@ -5225,6 +5235,32 @@ namespace
         return r;
     }
 
+    std::atomic<long> g_v6DecompOomSkips{0};
+
+    int V6NullWriteFilter(unsigned code, EXCEPTION_POINTERS* ep)
+    {
+        if (code != EXCEPTION_ACCESS_VIOLATION || !ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+        const EXCEPTION_RECORD* r = ep->ExceptionRecord;
+        if (r->NumberParameters < 2 || r->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;   // writes only
+        return r->ExceptionInformation[1] < 0x10000 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    // Radiant hands malloc's result to its LZ4 block decompressor unchecked, so a refused allocation writes the
+    // block to address 0.
+    // No C++ objects in this frame: __try needs a frame without unwinding.
+    __int64 V6CallAssetDecomp(__int64 a1, void* file, bool* faulted)
+    {
+        __try
+        {
+            return g_oDeepAssetDecomp(a1, file);
+        }
+        __except (V6NullWriteFilter(GetExceptionCode(), GetExceptionInformation()))
+        {
+            *faulted = true;
+            return a1;
+        }
+    }
+
     __int64 __fastcall hk_DeepAssetDecomp(__int64 a1, void* file)
     {
         const bool capture = g_deepCapture;
@@ -5252,7 +5288,29 @@ namespace
             return a1;
         }
 
-        const __int64 r = g_oDeepAssetDecomp(a1, file);
+        bool faulted = false;
+        const __int64 r = V6CallAssetDecomp(a1, file, &faulted);
+        if (faulted)
+        {
+            // An empty blob, what Radiant's own failed read leaves behind: the caller converts the asset again.
+            if (a1)
+            {
+                *reinterpret_cast<void**>(a1 + 16) = nullptr;
+                *reinterpret_cast<uint64_t*>(a1 + 24) = 0;
+            }
+            const long n = ++g_v6DecompOomSkips;
+            if (n <= 10)
+            {
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof(ms);
+                const unsigned long long freeMB = GlobalMemoryStatusEx(&ms) ? (ms.ullAvailPageFile >> 20) : 0;
+                rp::Log("crashguard: RADIANT IS OUT OF MEMORY (%llu MB free commit), asset cache entry '%s' dropped and "
+                        "converted again (#%ld; Radiant writes the block to address 0 and crashes here). "
+                        "Close other programs or raise the page file: the next refused allocation may be one nothing guards.",
+                        freeMB, g_v6AssetKey.c_str(), n);
+            }
+            return r;
+        }
         if (r && a1)
             V6AssetRamStore(a1, static_cast<HANDLE>(file));
 
@@ -5305,6 +5363,9 @@ namespace
         {
             if (rp::host && rp::host->RequestRedraw)
                 rp::host->RequestRedraw(rp::self, MODTOOLS_VIEW_3D | MODTOOLS_VIEW_2D);
+            if (const long dropped = g_v6DecompOomSkips.exchange(0))
+                rp::Log("crashguard: this map load dropped %ld asset cache entries for want of memory; "
+                        "models or textures can be missing and the next load may not survive it", dropped);
         }
         if (capture) DeepRecord(g_v6MapLoadTime, begin);
         return r;
@@ -8869,15 +8930,24 @@ namespace
         br::camwalk::Setup();
         br::loadpf::Setup(DxvkPluginDir());
         br::filesearch::Setup();
+        br::meshload::Setup();
+        br::lightbounds::Setup();
+        br::lightpairs::Setup();
+        br::facearray::Setup();
+        br::matpin::Setup();
+        br::recordarena::Setup();
+        br::reccull::Setup();
         br::filtercache::Setup();
         br::fxswap::Setup();
         br::fxpreview::Setup();
         br::prefabexplore::Setup();
         br::gdtreload::Setup();
         br::iconsize::Setup();
+        br::surfaceinsp::Setup();
         br::colorpicker::Setup();
         br::seloutline::Setup();
         br::filedialogs::Setup();
+        br::newmap::Setup();
         br::dynbuffers::Setup();
         br::prefswin::Setup();
         br::rotgizmo::Setup();
@@ -8890,6 +8960,7 @@ namespace
         rp::Log("fps-v7.3.3: queue compaction retired; +40 empty groups can carry visible brushes/patches");
         rp::Log("dxvk: %s", DxvkStatus().c_str());
         // no "Radiant+" menu: DXVK is in Preferences > Camera, the action log beside the Output pane's Clear button
+        br::settingslist::Register();
         g_statStart = GetTickCount64();
         return 1;
     }
@@ -8924,6 +8995,7 @@ namespace
         br::gdtreload::Shutdown();
         br::prefabexplore::Shutdown();
         br::iconsize::Shutdown();
+        br::surfaceinsp::Shutdown();
         br::colorpicker::Shutdown();
         br::seloutline::Shutdown();
         br::dynbuffers::Shutdown();
@@ -8938,6 +9010,9 @@ namespace
         br::loadpf::Shutdown();
         br::assettouch::Flush();
         br::assettouch::Shutdown();
+        br::matpin::Shutdown();
+        br::reccull::Shutdown();
+        br::recordarena::Shutdown();
         PerfV3Shutdown();
     }
 
@@ -8948,6 +9023,7 @@ namespace
         g_v6TouchTailUntil = 0;
         if (g_v6SkipLoadTimestamps) V6SetTimestampBypass(true);
         br::filesearch::LoadBegin();
+        br::matpin::LoadBegin();
         if (!g_v6LoadPassOpen)
         {
             br::filtercache::PassBegin();   // a whole load is one filter pass (AddNewEntity runs the filters outside BrushCache_Update)
@@ -8961,6 +9037,7 @@ namespace
         g_v6TouchTailUntil = GetTickCount64() + 3000;
         if (g_v6LoadPassOpen) { g_v6LoadPassOpen = false; br::filtercache::PassEnd(); }
         br::loadpf::MapLoadEnd();
+        br::matpin::LoadEnd();
         br::fxpreview::MapLoaded();
     }
     void OnBeforeScopeChange(void) { br::fxpreview::BeforeScopeChange(); }
@@ -8976,6 +9053,7 @@ namespace
         br::fxpreview::Tick();
         br::prefabexplore::Tick();
         br::iconsize::Tick();
+        br::surfaceinsp::Tick();
         br::dynbuffers::Tick();
         br::actionlog::Tick();
         br::loadpf::Tick();
@@ -9054,6 +9132,7 @@ namespace
     {
         static std::string reply;
         std::string c = cmd;
+        if (c == "reportinfo") { br::xylod::Command("xylod status", reply); return reply.c_str(); }   // the host's problem report
         if (br::crashguard::Command(c, reply)) return reply.c_str();
         if (br::formats::Command(c, reply)) return reply.c_str();
         if (br::theme::Command(c, reply)) return reply.c_str();
@@ -9067,14 +9146,23 @@ namespace
         if (br::camwalk::Command(c, reply)) return reply.c_str();
         if (br::loadpf::Command(c, reply)) return reply.c_str();
         if (br::filesearch::Command(c, reply)) return reply.c_str();
+        if (br::meshload::Command(c, reply)) return reply.c_str();
+        if (br::lightbounds::Command(c, reply)) return reply.c_str();
+        if (br::lightpairs::Command(c, reply)) return reply.c_str();
+        if (br::facearray::Command(c, reply)) return reply.c_str();
+        if (br::matpin::Command(c, reply)) return reply.c_str();
+        if (br::reccull::Command(c, reply)) return reply.c_str();
+        if (br::recordarena::Command(c, reply)) return reply.c_str();
         if (br::filtercache::Command(c, reply)) return reply.c_str();
         if (br::fxswap::Command(c, reply)) return reply.c_str();
         if (br::fxpreview::Command(c, reply)) return reply.c_str();
         if (br::prefabexplore::Command(c, reply)) return reply.c_str();
         if (br::gdtreload::Command(c, reply)) return reply.c_str();
         if (br::iconsize::Command(c, reply)) return reply.c_str();
+        if (br::surfaceinsp::Command(c, reply)) return reply.c_str();
         if (br::colorpicker::Command(c, reply)) return reply.c_str();
         if (br::filedialogs::Command(c, reply)) return reply.c_str();
+        if (br::newmap::Command(c, reply)) return reply.c_str();
         if (br::dynbuffers::Command(c, reply)) return reply.c_str();
         if (br::prefswin::Command(c, reply)) return reply.c_str();
         if (br::rotgizmo::Command(c, reply)) return reply.c_str();
@@ -9962,6 +10050,16 @@ namespace
         }
         return nullptr;
     }
+
+    int OnSettingChanged(const char* section, const char* key, const char* value)
+    {
+        static const br::settingslist::Hooks hooks{
+            [](const std::string& c) { const char* r = OnCommand(c.c_str()); return std::string(r ? r : ""); },
+            [] { LoadConfig(); },
+            [](float degrees) { br::gamefov::Set(degrees); },
+        };
+        return br::settingslist::Changed(section, key, value, hooks);
+    }
 }
 
 namespace br::dxvk
@@ -9978,7 +10076,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.apiVersion = MODTOOLS_PLUGIN_API_VERSION;
     api.name = "RadiantPlus";
     api.displayName = "Radiant+";
-    api.version = "1.1.3";
+    api.version = "1.2.0";
     api.author = "Figglebottom";
     api.description = "QOL fixes and improvements to Radiant.";
     api.url = "https://github.com/Aidan601/MTPlugins/tree/main/plugins/RadiantPlus";
@@ -9992,5 +10090,6 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.OnDraw = OnDraw;
     api.OnCommand = OnCommand;
     api.apps = MODTOOLS_APP_RADIANT;
+    api.OnSettingChanged = OnSettingChanged;
     return &api;
 }

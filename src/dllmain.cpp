@@ -129,6 +129,7 @@ namespace
         LoadConfig(dir);
         if (app::Current() == app::Kind::Unknown) { LOG("init: not a supported mod tool; staying passive"); return 0; }
 
+        support::InstallVariantGuard();   // before the editor's graphics init reaches its video adapter query
         hooks::Install();          // Radiant only (MinHook is still initialised for plugin detours)
         if (app::IsApe()) ape::InstallStartupFixes();   // before APE's own startup reaches its GDT cache save
         support::StartGuardBegin();    // may ask "start without plugins?" (blocks this thread only, plugins wait for the answer)

@@ -22,6 +22,8 @@ write real ones. Allow about 30 minutes, most of it for installing Visual Studio
 | `modtools_plugin.hpp` | Optional C++ helpers on top of it (`rp::Log`, `rp::ConfigGet`, `rp::ForEachEntity`, ...). |
 | `example\HelloPlugin\` | A complete small plugin: a menu, a hotkey, a pane with a button, text in the 3D view, APE support. |
 | `example\MapEditExample\` | A Radiant plugin that edits the map: follows the selection, shows and changes an entity's keys with undo, adds an entity. |
+| `example\CameraDofExample\` | Depth of field in the 3D view through the host: a lens pane, live updates, the status. |
+| `example\CanvasExample\` | An interactive graph in a pane, drawn by the plugin: dragging, panning, zooming, keys, theme colors. Radiant and APE. |
 | `NewPlugin.bat` | Makes a new plugin project from HelloPlugin under the name you choose. |
 | `ADVANCED.md` | For experts: hooking and calling the editors' own code (`RadiantAddress`, `ApeAddress`, `Detour`) and how to find more of it. |
 | `MODTOOLS_REFERENCE.md` | What is known about the insides of Radiant, APE and the Mod Tools Launcher: functions, globals, layouts, traps. Goes with `ADVANCED.md`. |
@@ -179,8 +181,8 @@ another application is simply never called.
 | `OnLoad` | all | Once, after your plugin is loaded. Create your menus, panes and hotkeys here. |
 | `OnUnload` | all | Once, before your plugin is unloaded. Stop your own threads. Menus, panes and hotkeys are removed for you. |
 | `OnTick` | all | Continuously, hundreds of times per second, on the main thread. Keep it very cheap. |
-| `OnSettings` | all | The user clicked Settings for your plugin in the Plugins window. |
-| `OnCommand` | all | Optional text commands from other tools; most plugins leave it empty. |
+| `OnSettings` | all | The user clicked Settings for your plugin in the Plugins window ("Open its window" when it also registers settings). |
+| `OnCommand` | all | Optional text commands from other tools; most plugins leave it empty. The host sends `reportinfo` when the user saves a problem report: return a short status text and it is written into the report. |
 | `OnMapLoading` | Radiant | Radiant is about to load a map (every root load, the map Radiant was started with included). `OnMapLoaded` follows. |
 | `OnMapLoaded` | Radiant | Radiant loaded a map (also called once if your plugin loads after a map is already open). |
 | `OnMapSaved` | Radiant | Radiant saved the map. |
@@ -222,7 +224,31 @@ What `OnChanged` reports depends on the widget: a slider its value, a combo box 
 
 Every plugin can keep settings in `<Name>.ini` next to its DLL. Read them with `rp::ConfigGet`,
 `rp::ConfigGetInt` or `rp::ConfigGetBool` (each takes a default for when the key is missing) and write them with
-`rp::ConfigSet`. Ship an `.ini` with your defaults and comments if users are meant to edit it.
+`rp::ConfigSet`.
+
+To let users change them without editing the file, list them with `RegisterSettings` (host 1.3.0, check
+`rp::HasSettings()`). The Plugins window then shows them beside the plugin list when your plugin is selected: check
+boxes, numbers, drop-downs and text, grouped under headings, with a search box, "Show advanced" and "Restore defaults".
+
+```cpp
+static const ModToolsSetting kSettings[] = {
+    rp::Setting(MODTOOLS_SETTING_BOOL, "view", "grid", "1", "Show the grid", "Draw the grid in the 3D view", "View"),
+    rp::Setting(MODTOOLS_SETTING_INT, "view", "size", "16", "Grid size", nullptr, "View", 0, 1, 512),
+    rp::Setting(MODTOOLS_SETTING_CHOICE, "view", "mode", "fast", "Mode", nullptr, "View", 0, 0, 0, "fast=Fast|exact=Exact"),
+};
+// in OnLoad
+if (rp::HasSettings()) rp::host->RegisterSettings(rp::self, kSettings, sizeof kSettings / sizeof *kSettings);
+```
+
+- A registered key's default is what `ConfigGet` returns while the ini lacks the key, so keep the default in one place.
+- A value equal to the default is stored as no key: change a default in a new version and it reaches everyone who never set it.
+- `api.OnSettingChanged(section, key, value)` runs after the ini was written. Return 1 when the change took effect, 0 when it
+  needs a restart: the window then says "Restart ... to apply". `MODTOOLS_SETTING_RESTART` marks such a setting up front.
+- `MODTOOLS_SETTING_ADVANCED` lists a setting only with "Show advanced" ticked.
+- The list is saved beside your DLL, so users can also change your settings while the plugin is disabled or from another
+  program. `OnSettingChanged` is not called then: every setting must also work when it is only read from the ini at load.
+- `host->ShowSettings(self)` opens the window on your plugin, for a "Settings..." entry in your own menu.
+- The command channel can drive them: `settings <Name> list|get|set|reset <section>.<key> [value]`.
 
 
 ## 7. Radiant plugins
@@ -383,6 +409,8 @@ thread and report back with `rp::PostToMainThread`. MTPlugins' own Launcher+ is 
 - Its log is `RadiantPlugins.launcher.log`; to debug, attach to `modlauncher.exe`.
 - The launcher's own controls are plain Qt widgets: `host->MainWindow`, `host->MenuEntries` and
   `host->TriggerMenuAction` reach its window and menus without knowing its code.
+- Its output pane: `rp::PlainText(host->ui->FindChild(NULL, "QPlainTextEdit", 0))` on the main
+  thread returns everything the pane shows (MTPlugins 1.2.0 and newer, "" on older ones). Read it again on a timer to follow a build.
 
 
 ## 10. When something goes wrong

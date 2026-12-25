@@ -1,4 +1,4 @@
-// Interactive 2D detail: while a mouse button is held, input waits or 2D frames follow closely, objects smaller than
+// Interactive 2D detail: while a view drag runs, the view moves or input waits, objects smaller than
 // a few pixels (prefab interiors included) are left out. The pixel limit follows the measured frame time, the selection
 // is always whole, and one full frame is drawn when the interaction stops.
 #include "modtools_plugin.hpp"
@@ -35,7 +35,7 @@ namespace
 
     const int kLevels[] = { 0, 3, 6, 12, 24, 48, 96, 192 };
     const int kLevelCount = int(sizeof kLevels / sizeof kLevels[0]);
-    const uint64_t kBurstMs = 120;      // a 2D frame this soon after the last one belongs to the same interaction
+    const uint64_t kBurstMs = 120;      // a 2D frame this soon after an input-driven one belongs to the same interaction
     const uint64_t kSettleMs = 250;     // quiet time before the full frame
 
     const int kZoomBuckets = 40;        // scale 2^-12 .. 2^8
@@ -59,6 +59,7 @@ namespace
         bool     needSettle = false;    // the last frame left objects out
         uint64_t forceFullUntil = 0;    // the settle frame: draw whole until this time
         uint64_t lastEndMs = 0;
+        uint64_t lastInputMs = 0;       // end of the last frame that input or a view move made interactive
         double   lastMs = 0;            // the last frame, any kind
         float    drawnScale = 0;        // the view scale and origin of the last frame, any kind
         float    drawnOrigin[3] = {};
@@ -89,6 +90,7 @@ namespace
     // the frame being drawn (main thread, t_* guard the hooks that other threads reach too)
     int      g_frameType = -1;
     bool     g_frameInteractive = false;
+    bool     g_frameInput = false;      // input or a view move made this frame interactive, not the burst rule
     bool     g_frameReduced = false;    // this frame culls and limits
     int      g_framePx = 0;
     float    g_frameScale = 0;
@@ -121,9 +123,31 @@ namespace
         return uint64_t(t.QuadPart * 1000 / freq.QuadPart);
     }
 
+    bool OnView(HWND under, HWND view)
+    {
+        return view && (view == under || IsChild(view, under));
+    }
+
+    bool CursorOnAnyView()
+    {
+        POINT pt;
+        if (!GetCursorPos(&pt)) return false;
+        const HWND under = WindowFromPoint(pt);
+        if (!under) return false;
+        if (rp::host->CamWindow && OnView(under, static_cast<HWND>(rp::host->CamWindow(rp::self)))) return true;
+        for (int type = 0; type < 3 && rp::host->XYWindow; ++type)
+            if (OnView(under, static_cast<HWND>(rp::host->XYWindow(rp::self, type)))) return true;
+        return false;
+    }
+
+    // A mouse button held since a press on a 2D or 3D view. Presses on panes, menus or other programs do not count.
     bool ButtonHeld()
     {
-        return ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0;
+        static bool wasHeld = false, inView = false;
+        const bool held = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0;
+        if (!held) wasHeld = inView = false;
+        else if (!wasHeld) { wasHeld = true; inView = CursorOnAnyView(); }
+        return inView;
     }
 
     bool InputWaiting()
@@ -281,6 +305,7 @@ void RenderBegin()
 {
     g_frameType = -1;
     g_frameInteractive = false;
+    g_frameInput = false;
     g_framePx = 0;
     g_frameSeen = g_frameSkipped = g_frameCulled = 0;
 }
@@ -306,6 +331,7 @@ void PassBegin(const void* xy)
         const bool moved = v.lastEndMs && (v.drawnScale != scale || v.drawnOrigin[0] != origin[0] ||
                                            v.drawnOrigin[1] != origin[1] || v.drawnOrigin[2] != origin[2]);
         g_frameInteractive = false;
+        g_frameInput = false;
         g_frameReduced = false;
         g_framePx = 0;
         if (g_forcePx)
@@ -317,8 +343,9 @@ void PassBegin(const void* xy)
             v.forceFullUntil = 0;
         else if (g_benchUntil)
             ;
-        else if (moved || ButtonHeld() || (v.lastEndMs && now - v.lastEndMs < kBurstMs) || InputWaiting())
+        else if (const bool input = moved || ButtonHeld() || InputWaiting(); input || (v.lastInputMs && now - v.lastInputMs < kBurstMs))
         {
+            g_frameInput = input;
             g_frameInteractive = true;
             g_frameReduced = true;
             g_frameBucket = ZoomBucket(scale);
@@ -438,6 +465,7 @@ void RenderEnd(double ms)
     View& v = g_views[g_frameType];
     const uint64_t now = NowMs();
     v.lastEndMs = now;
+    if (g_frameInput) v.lastInputMs = now;
     v.lastMs = ms;
     v.drawnScale = g_frameScale;
     for (int a = 0; a < 3; ++a) v.drawnOrigin[a] = g_frameOrigin[a];
@@ -490,9 +518,10 @@ void Tick()
         rp::Log("xylod: bench: %llu 2D frames, %.2f ms average (forced limit %d px)",
                 (unsigned long long)g_benchFrames, g_benchFrames ? g_benchMs / double(g_benchFrames) : 0.0, g_forcePx);
     }
+    const bool held = ButtonHeld();     // every tick, so the press is seen where it happened
     bool any = false;
     for (const View& v : g_views) any = any || v.needSettle;
-    if (!any || ButtonHeld() || InputWaiting()) return;
+    if (!any || held || InputWaiting()) return;
     const uint64_t now = NowMs();
     for (const View& v : g_views)
         if (v.needSettle && now - v.lastEndMs < kSettleMs) return;
@@ -514,10 +543,7 @@ bool CursorOn2DView()
     const HWND under = WindowFromPoint(pt);
     if (!under) return false;
     for (int type = 0; type < 3; ++type)
-    {
-        const HWND view = static_cast<HWND>(rp::host->XYWindow(rp::self, type));
-        if (view && (view == under || IsChild(view, under))) return true;
-    }
+        if (OnView(under, static_cast<HWND>(rp::host->XYWindow(rp::self, type)))) return true;
     return false;
 }
 

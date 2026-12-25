@@ -12,11 +12,12 @@ namespace direct
     using Sock = uintptr_t;
     constexpr Sock kNoSock = ~Sock(0);
     struct Offer { std::string ip; uint16_t port = 0; std::string token; uint8_t mode = 0; };   // mode 0 = dial the open port, 1 = hole punching
-    // Answers one request frame of an accepted link, false closes the link. Called on that link's thread.
+    // Answers one request frame of an accepted link, false closes the link. Called on that link's thread, several links at once.
     using Serve = std::function<bool(uint16_t type, const std::vector<uint8_t>& payload, uint16_t& replyType, std::vector<uint8_t>& reply)>;
     using OfferFn = std::function<void(uint32_t peer, const Offer&)>;   // sends an offer to one peer, called on the server thread
 
-    void HostEnsure(Serve serve, OfferFn send);                    // host, any thread: listener plus router port or public endpoint, once per session
+    void AddServe(uint16_t type, Serve serve);                     // any thread: who answers request frames of that type on every link
+    void HostEnsure(OfferFn send);                                 // host, any thread: listener plus router port or public endpoint, once per session
     void HostAsk(uint32_t peer);                                   // host: an offer for this peer as soon as there is one
     void HostPunch(const std::string& ip, uint16_t port);          // host: a client dials from that public endpoint, dial it too
     void HostStop(bool wait);                                      // session end (wait=false) or unload (wait=true)

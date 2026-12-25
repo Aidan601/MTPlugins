@@ -25,7 +25,8 @@ namespace qt
     bool  Bind();                              // resolve every export below (logs what is missing), false = do not use qt
     bool  Bound();
     void* New(size_t bytes);                   // zeroed, from Qt's CRT heap
-    void  DeleteLater(void* qobject);          // QObject::deleteLater
+    void  DeleteLater(void* qobject);          // deleted by the next FlushDeletes, hide it first
+    void  FlushDeletes();                      // host tick, no plugin code on the stack
 
     void* Widget(void* parent);
     void* Label(const char* text, void* parent);
@@ -49,6 +50,7 @@ namespace qt
     void  LayoutMargins(void* layout, int l, int t, int r, int b);
     bool  LayoutFixedSize(void* layout);                // the widget keeps its layout's size hint, the user cannot resize it
     std::string AppStyleSheet();                        // QApplication's style sheet, empty when none
+    bool  AppStyleSheetIfChanged(std::string& out);     // true on the first call and after a new sheet. One caller only (theme.cpp)
     void  LayoutSpacing(void* layout, int s);
     void  SetLayout(void* widget, void* layout);
 
@@ -181,6 +183,7 @@ namespace qt
     using FilterFn = bool (*)(void* user, void* watched, int type);
     void* MakeEventFilter(FilterFn fn, void* user);
     void  DisarmEventFilter(void* filter);      // fn is never called again (plugin unload)
+    bool  PassWheelWhenUnfocused(void* widget); // the wheel over it goes to its parent unless it has focus (combos in a scroll area)
     void  InstallFilter(void* obj, void* filter);
     void  RemoveFilter(void* obj, void* filter);
     bool  CursorInside(void* widget);           // the Win32 cursor is over the widget's rectangle
@@ -201,6 +204,7 @@ namespace qt
     void* ScrollArea(void* content, void* parent);   // frameless, content resizes with the area, vertical scrolling only
     void* Splitter(bool horizontal, void* parent);
     void  SplitterAdd(void* splitter, void* widget, int stretch);
+    void  SplitterSetSizes(void* splitter, int first, int second);   // two widgets
     void* TreeWidget(int columns, void* parent);   // header hidden
     void  TreeClear(void* tree);
     void* TreeAddItem(void* tree, void* parentItemOrNull, const char* tabSeparatedColumns);

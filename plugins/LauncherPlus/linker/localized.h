@@ -265,6 +265,16 @@ namespace localized
         return "";
     }
 
+    // "" = the child's last snd_convert run succeeded or none is recorded (soundskip.h writes failed=)
+    inline std::string SoundFailed(const Job& job)
+    {
+        const std::wstring tail = L"_" + Widen(job.language) + L".txt";
+        if (job.statePath.size() <= tail.size()) return "";
+        std::string text;
+        if (!ReadAll(job.statePath.substr(0, job.statePath.size() - tail.size()) + L"_snd" + tail, text)) return "";
+        return text.compare(0, 7, "failed=") == 0 || text.find("\nfailed=") != std::string::npos ? "its last sound conversion failed" : "";
+    }
+
     inline void Remember(const Job& job)
     {
         const Deps deps = ParseDeps(job.deps);
@@ -289,7 +299,8 @@ namespace localized
         if (!Parse(argv, job)) return g_spawnv(mode, path, argv);
         const ULONGLONG t0 = GetTickCount64();
         size_t checked = 0;
-        const std::string why = Decide(job, checked);
+        std::string why = Decide(job, checked);
+        if (why.empty() && g_afterChild) why = SoundFailed(job);   // g_afterChild is set only with skip_sound_convert
         if (why.empty())
         {
             fprintf(stdout, "[BetterBuild] Localized fastfile kept: none of its %zu inputs changed since the last link (checked in %llu ms; skip_localized=0 in LauncherPlus.ini always relinks it).\n",

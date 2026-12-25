@@ -5,6 +5,7 @@
 #include "launchertheme.h"
 #include "themeicons.h"
 #include "discordrpc.h"
+#include "holiday.h"
 #include <windows.h>
 #include <algorithm>
 #include <cctype>
@@ -238,7 +239,7 @@ namespace
     struct Options
     {
         void* dialog = nullptr; void* check = nullptr; void* buttons = nullptr; void* row = nullptr; void* combo = nullptr;
-        void* discord = nullptr;
+        void* discord = nullptr; void* holiday = nullptr;
         std::vector<size_t> rows;
         std::string before;                // g_applied when the dialog opened: put back unless OK
         bool previewed = false, ok = false;
@@ -273,6 +274,7 @@ namespace
         if (!g_opt.combo) return;
         if (g_opt.discord)
             if (int d = rp::host->ui->ComboCurrent(g_opt.discord); d >= 0 && d < 3 && d != discordrpc::GetMode()) discordrpc::SetMode(discordrpc::Mode(d));
+        if (g_opt.holiday) holiday::Set(rp::host->ui->IsChecked(g_opt.holiday) != 0);
         int i = rp::host->ui->ComboCurrent(g_opt.combo);
         if (i < 0 || size_t(i) >= g_opt.rows.size()) return;
         const Entry& e = g_list[g_opt.rows[size_t(i)]];
@@ -330,10 +332,17 @@ namespace
         ui->BoxAddWidget(dh, discord, 1);
         ui->SetLayout(drow, dh);
         qt.boxInsertWidget(layout, 1, drow, 0, 0);
+        void* festive = nullptr;
+        if (const int on = holiday::Get(); on >= 0 && (festive = ui->CheckBox(holiday::kLabel, dialog)))
+        {
+            ui->SetChecked(festive, on);
+            ui->SetToolTip(festive, holiday::kTip);
+            qt.boxInsertWidget(layout, 2, festive, 0, 0);
+        }
         rp::host->OnClicked(rp::self, ok, OnOptionsOk, nullptr);
         if (rp::Has(&rp::host->OnChanged)) rp::host->OnChanged(rp::self, combo, OnOptionsPick, nullptr);   // after the fill: no pick yet
         g_opt.before = g_applied;
-        g_opt.check = check; g_opt.buttons = buttons; g_opt.row = row; g_opt.combo = combo; g_opt.discord = discord;
+        g_opt.check = check; g_opt.buttons = buttons; g_opt.row = row; g_opt.combo = combo; g_opt.discord = discord; g_opt.holiday = festive;
         g_optLast = "open, showing " + shown;
         rp::Log("theme: Options dialog extended (%zu themes, showing %s)", g_opt.rows.size(), shown.c_str());
     }
