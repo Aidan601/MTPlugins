@@ -86,6 +86,7 @@ xcopy /y /i /d /e "$(SolutionDir)themes" "$(SolutionDir)build\$(Configuration)\p
     <ClCompile Include="bake_guiding.cpp" />
     <ClCompile Include="cone_correct.cpp" />
     <ClCompile Include="bake_fill.cpp" />
+    <ClCompile Include="bake_worldspawn.cpp" />
     <ClCompile Include="bake_gather.cpp" />
     <ClCompile Include="bake_tracecache.cpp" />
     <ClCompile Include="bake_lowrays.cpp" />
@@ -141,6 +142,7 @@ xcopy /y /i /d /e "$(SolutionDir)themes" "$(SolutionDir)build\$(Configuration)\p
     <ClInclude Include="bake_guiding.h" />
     <ClInclude Include="cone_correct.h" />
     <ClInclude Include="bake_fill.h" />
+    <ClInclude Include="bake_worldspawn.h" />
     <ClInclude Include="bake_gather.h" />
     <ClInclude Include="bake_tracecache.h" />
     <ClInclude Include="bake_lowrays.h" />

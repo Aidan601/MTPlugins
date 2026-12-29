@@ -10,6 +10,7 @@
 #include "../../../src/third_party/minhook/include/MinHook.h"
 #include "../../RadiantPlus/bake_guiding.h"
 #include "../../RadiantPlus/bake_fill.h"
+#include "../../RadiantPlus/bake_worldspawn.h"
 #include "../../RadiantPlus/bake_gather.h"
 #include "../../RadiantPlus/bake_tracecache.h"
 #include "../../RadiantPlus/bake_lowrays.h"
@@ -251,6 +252,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI BuildPlusLightStart(void*)
         // the draft tier changes the ray tables of every quality, so only Low bakes get it
         if (wcsstr(GetCommandLineW(), L"+low")) br::bakell::Setup(env);
         br::bakeguide::Setup(env);
+        br::bakeworld::Setup(env);
         br::bakefill::Setup(env);
         br::bakegather::Setup(env);
         br::baketrace::Setup(env, dir + L"\\trace_cache");
@@ -277,6 +279,7 @@ namespace
         if (!g_started || InterlockedExchange(&done, 1)) return;
         const std::string summary = br::bakeguide::Summary();
         Log(summary.c_str());
+        Log(br::bakeworld::Status().c_str());
         Log(br::bakefill::Status().c_str());
         Log(br::bakegather::Status().c_str());
         Log(br::baketrace::Status().c_str());
