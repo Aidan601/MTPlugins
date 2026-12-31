@@ -1,0 +1,18 @@
+{
+  "tag_name": "1.2.1.1",
+  "html_url": "https://github.com/Aidan601/MTPlugins/releases/tag/experimental-1.2.1.1",
+  "body": "- New: Walk Mode in Play Test. Press Walk in the Play Test pane to walk through your map in Radiant's 3D view, with the game's movement and the map's own scripts, without building or starting BO3.\n- Walk Mode with Team Create: people who walk through the same map see each other.\n- APE+: lights in effects light the preview's models, and effect trails are drawn.\n- APE+: beams repeat their texture and hide behind models, and effects start, move and turn more like in the game.",
+  "assets": [
+    {
+      "name": "MTPlugins-Setup-1.2.1.1.exe",
+      "browser_download_url": "https://github.com/Aidan601/MTPlugins/releases/download/experimental-1.2.1.1/MTPlugins-Setup-1.2.1.1.exe",
+      "digest": "sha256:24b07bc67a560ed0f351c92e41810d0afa85af56a3b0e7ea39e4632f2a9c7225"
+    }
+  ],
+  "files": {
+    "url": "https://github.com/Aidan601/MTPlugins/releases/download/experimental-1.2.1.1/MTPlugins-files-1.2.1.1.json",
+    "sha256": "380722d88e69159d8316523c955aa8c4c05219dce613494805a5cbff23aa904d",
+    "from": "1.2.1.1",
+    "setup": "d632311c589cefc2"
+  }
+}
