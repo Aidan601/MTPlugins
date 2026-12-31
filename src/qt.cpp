@@ -695,6 +695,41 @@ namespace qt
         p_QVariant_dtor(var);
         return out;
     }
+    void* SelectedSourceNode(void* view, void* proxy)
+    {
+        struct Index { int row, column; void* internal; const void* model; };
+        struct ListData { int ref, alloc, begin, end; void* node[1]; };       // a node is a QItemSelectionRange: two QPersistentModelIndex
+        static void* (*selectionModel)(void*);
+        static ListData** (*selection)(void*, ListData**);
+        static void (*freeSelection)(ListData**);
+        static const Index* (*toIndex)(const void*);
+        static Index* (*mapToSource)(void*, Index*, const Index*);
+        static int resolved = -1;
+        if (resolved < 0)
+        {
+            bool ok = Bound();
+            Res(selectionModel, kWidgets, "?selectionModel@QAbstractItemView@@QEBAPEAVQItemSelectionModel@@XZ", ok);
+            Res(selection, kCore, "?selection@QItemSelectionModel@@QEBA?BVQItemSelection@@XZ", ok);
+            Res(freeSelection, kCore, "??1?$QList@VQItemSelectionRange@@@@QEAA@XZ", ok);
+            Res(toIndex, kCore, "??BQPersistentModelIndex@@QEBAAEBVQModelIndex@@XZ", ok);
+            Res(mapToSource, kCore, "?mapToSource@QSortFilterProxyModel@@UEBA?AVQModelIndex@@AEBV2@@Z", ok);
+            resolved = ok ? 1 : 0;
+        }
+        void* model = resolved == 1 && view && proxy ? selectionModel(view) : nullptr;
+        if (!model) return nullptr;
+        ListData* ranges = nullptr;
+        selection(model, &ranges);
+        void* node = nullptr;
+        if (ranges->end > ranges->begin)
+        {
+            const Index in = *toIndex(ranges->node[ranges->begin]);
+            Index out{ -1, -1, nullptr, nullptr };
+            if (in.model == proxy) mapToSource(proxy, &out, &in);
+            if (out.row >= 0) node = out.internal;
+        }
+        freeSelection(&ranges);
+        return node;
+    }
     bool  IsA(void* obj, const char* className)
     {
         for (const void* m = MetaObjectOf(obj); m; m = p_QMetaObject_superClass(m))

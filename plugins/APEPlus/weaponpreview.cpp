@@ -6,6 +6,7 @@
 #include "playeranim.h"
 #include "notefx.h"
 #include "notesounds.h"
+#include "fxlights.h"
 #include "fxplayer.h"
 #include "playspeed.h"
 #include "previewbar.h"
@@ -3786,6 +3787,7 @@ bool EnsureFx()
     ba::fxplayer::SetResolver(&ResolveMaterial);
     ba::fxplayer::SetBeamResolver(&ResolveBeam);
     g_fxReady = ba::fxplayer::Install();
+    if (g_fxReady) ba::fxlights::Install();
     const uint8_t* clears[2] = {static_cast<const uint8_t*>(Ape(kClearSkeleton)), static_cast<const uint8_t*>(Ape(kClearFrameNumber))};
     const bool known = clears[0] && clears[1] && *clears[0] == 0xE8 && *clears[1] == 0xE8;
     if (!known) rp::Log("weaponpreview: APE's overlay depth clears not found, fx may show over the models");
@@ -3871,6 +3873,7 @@ void Shutdown()
     DropShells();
     g_overRecord = nullptr;
     ba::camopreview::Shutdown();
+    ba::fxlights::Shutdown();
     ba::fxplayer::Shutdown();
     if (g_bar.toolbar && qf.deleteLater) { rp::host->ui->SetVisible(g_bar.toolbar, 0); qf.deleteLater(g_bar.toolbar); }
     g_bar = Bar{};
@@ -4582,6 +4585,7 @@ bool Command(const std::string& command, std::string& reply)
         return true;
     }
     if (arg == "trace") { reply = g_trace; g_trace.clear(); return true; }
+    if (arg.compare(0, 8, "fxorbit ") == 0) { ba::fxplayer::SetOrbit(float(atof(arg.c_str() + 8))); reply = "fx orbit " + arg.substr(8); return true; }
     if (arg.compare(0, 7, "fxslow ") == 0) { ba::fxplayer::SetTimeScale(atof(arg.c_str() + 7)); reply = "fx time scale " + arg.substr(7); return true; }
     if (arg == "play" || arg == "pause")   // test harness: the preview's pause flag (the tool bar icon is not updated)
     {
@@ -4795,7 +4799,7 @@ bool Command(const std::string& command, std::string& reply)
         reply += b;
     }
     reply += "3P set: Player Anim Type '" + g_tp.type + "', prefix '" + g_tp.prefix + "', found [" + g_tp.found + "], missing [" + g_tp.missing + "]; shell entries " + std::to_string(g_shells.size()) + "\n";
-    reply += ba::fxplayer::Status() + "\n";
+    reply += ba::fxplayer::Status() + "\n" + ba::fxlights::Status() + "\n";
     return true;
 }
 }

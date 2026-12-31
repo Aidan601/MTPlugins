@@ -511,6 +511,16 @@ namespace
             p.hasCamera = r.ok; p.lastSeenTick = now;
             break;
         }
+        case net::MSG_WALKER:
+        {
+            if (m.from == net::LocalPeerId() || m.from == 0) break;
+            net::Reader r(m.payload); std::string map = r.str(), scope = r.str(); const bool on = r.u8() != 0; std::string state = r.str();
+            if (!r.ok || state.size() > 400) break;
+            for (char& c : state) if (static_cast<unsigned char>(c) < 32) c = ' ';
+            presence::Peer& p = PeerRef(m.from);
+            p.walkMap = map; p.walkScope = scope; p.walk = on ? state : std::string(); p.walkTick = GetTickCount64();
+            break;
+        }
         case net::MSG_SELECTION:
         {
             if (m.from == net::LocalPeerId() || m.from == 0) break;
@@ -1151,6 +1161,34 @@ namespace presence
         for (int i = 0; i < 3; ++i) w.f32(o[i]);
         for (int i = 0; i < 3; ++i) w.f32(a[i]);
         net::Send(net::MSG_CAMERA, w.buf);
+    }
+
+    static std::string WalkScope() { std::string s; for (const std::string& k : LocalPrefabChain()) s += k + ">"; return s; }
+    bool WalksHere(const Peer& p)
+    {
+        const std::string root = mapsync::RootKey();
+        return !p.walk.empty() && GetTickCount64() - p.walkTick < 3000 && !root.empty() && mapsync::SameMap(p.walkMap, root) && p.walkScope == WalkScope();
+    }
+    std::string WalkCommand(const std::string& arg)
+    {
+        if (arg == "peers")
+        {
+            std::string out;
+            for (const Peer& p : Snapshot())
+            {
+                if (!WalksHere(p)) continue;
+                std::string name = p.name; for (char& c : name) if (static_cast<unsigned char>(c) < 32) c = ' ';
+                char b[64]; _snprintf_s(b, _TRUNCATE, "\t%08X\t%llu\t", p.color, static_cast<unsigned long long>(GetTickCount64() - p.walkTick));
+                out += std::to_string(p.id) + "\t" + name + b + p.walk + "\n";
+            }
+            return out;
+        }
+        const bool on = arg.rfind("me ", 0) == 0;
+        if (!on && arg != "off") return "usage: walk me <state> | off | peers";
+        if (!net::IsConnected()) return "no session";
+        net::Writer w; w.str(mapsync::RootKey()); w.str(WalkScope()); w.u8(on ? 1 : 0); w.str(on ? arg.substr(3) : std::string());
+        net::Send(net::MSG_WALKER, w.buf);
+        return "sent";
     }
 
     std::vector<Peer> Snapshot()

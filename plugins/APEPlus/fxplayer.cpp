@@ -73,13 +73,21 @@ namespace
     // ---- an element, interpreted ----
     struct Curve { std::vector<float> k; int width = 2; };   // keys of (t, v...) rows
     struct Graph { float scale = 0; Curve a, b; bool set = false; };
-    enum VisType { kNone, kBillboard, kRotated, kOriented, kLine, kTail, kRunner, kCloud, kModel, kBeamSource, kBeamTarget, kOther };
+    enum Run { kRunWorld, kRunSpawn, kRunEffect, kRunOffset, kRunOffsetNow };   // the frame an element moves in
+    enum VisType { kNone, kBillboard, kRotated, kOriented, kLine, kTail, kRunner, kCloud, kModel, kBeamSource, kBeamTarget, kOther, kLight, kTrail};
 
+    // a dynamicLight2 block, the parts the graphs do not replace
+    struct LightDef { bool spot = false; float falloff = 0, cutOn = 0, nearEdge = 0, farEdge = 0, radius = 0, roundness = 0.5f, ortho = 0, bulb = 0.01f, super[4] = {}; };
+    struct TrailDef { std::vector<float> verts; std::vector<int> index; float split = 1, scroll = 0, repeat = 0, fadeIn = 0, fadeOut = 0; };   // verts: x y u rows
     struct Elem
     {
         std::string name;
-        bool eventOnly = false;          // playOnTouch, playOnDeath, playOnRun: spawned by another element's event, not at start
-        bool looping = false, relEffect = true, nonUniform = false, randVel0 = false, randVel1 = false, randSize0 = false, randSize1 = false;
+        bool eventRef = false;           // playOnTouch, playOnDeath, playOnRun: the element starts another effect at that event
+        bool viewModel = false;          // drawWithViewModel
+        bool twin = false;               // the second model of a shell eject, not spawned (DropShellTwins)
+        Run run = kRunEffect;
+        bool spawnRel = true, runnerRandRot = false, absVel0 = false, absVel1 = false;
+        bool looping = false, nonUniform = false, randVel0 = false, randVel1 = false, randSize0 = false, randSize1 = false;
         bool randColor = false, randAlpha = false, randRot = false, randScale = false, sphere = false, cylinder = false;
         float delay[2] = {0, 0}, life[2] = {1000, 0}, loopInterval[2] = {100, 0}, loopCount[2] = {1, 0}, oneShot[2] = {1, 0};
         float org[3][2] = {}, offRadius[2] = {}, offHeight[2] = {}, angle[3][2] = {}, angleVel[3][2] = {}, initialRot[2] = {}, gravity[2] = {};
@@ -89,6 +97,10 @@ namespace
         bool atlasRandom = false, atlasOverLife = false;
         VisType vis = kNone;
         std::vector<std::string> visuals;   // materials or runner effects
+        LightDef light;
+        TrailDef trail;
+        Graph intensity, radius, fov;
+        bool randIntensity = false, randRadius = false, randFov = false, gameplayIntensity = false;
         std::string spawnSound, followSound;   // elemSpawnSound, elemFollowSound aliases
     };
     struct Effect { std::vector<Elem> elems; std::string error, loopSound; };   // loopSound: efLoopedSound
@@ -146,6 +158,32 @@ namespace
         return false;
     }
 
+    LightDef ReadLight(const std::vector<Item>& v)
+    {
+        LightDef l;
+        const Item* outer = nullptr; const Item* body = nullptr;
+        for (const Item& it : v) if (it.isGroup) { outer = &it; break; }
+        if (outer) for (const Item& it : outer->group) if (it.isGroup) { body = &it; break; }
+        if (!body) return l;
+        auto at = [&](const char* k) -> size_t { for (size_t i = 0; i + 1 < body->group.size(); ++i) if (!body->group[i].isGroup && body->group[i].tok == k) return i + 1; return 0; };
+        auto num = [&](const char* k, float def, size_t n = 0) { const size_t i = at(k); return i && i + n < body->group.size() ? float(atof(body->group[i + n].tok.c_str())) : def; };
+        if (const size_t i = at("PRIMARY_TYPE")) l.spot = body->group[i].tok.find("SPOT") != std::string::npos;
+        l.radius = num("radius", 0);
+        l.falloff = std::clamp(num("ENABLE_FALLOFF", 0) != 0 ? num("falloffdistance", 0) : l.radius * 2, 0.0f, 65504.0f);
+        l.cutOn = std::max(0.0f, num("cut_on", 0));
+        l.nearEdge = std::clamp(num("near_edge", 0), 0.0f, 1.0f);
+        l.farEdge = std::max(l.nearEdge, std::min(1.0f, num("far_edge", 0)));
+        l.roundness = std::clamp(num("roundness", 0.5f), 0.0f, 1.0f);
+        l.ortho = std::clamp(num("ortho_effect", 0), 0.0f, 1.0f);
+        l.bulb = std::clamp(num("bulbRadius", 0.01f), 0.01f, 100.0f);
+        if (at("superellipse"))
+        {
+            for (size_t i = 0; i < 4; ++i) l.super[i] = std::clamp(num("superellipse", 0, i), 0.0f, 1.0f);
+            for (int i = 0; i < 2; ++i) l.super[i * 2] = std::max(0.01f, std::min(l.super[i * 2], l.super[i * 2 + 1] - 0.01f));
+        }
+        return l;
+    }
+
     Elem ReadElem(const Emitter& e)
     {
         Elem el;
@@ -156,13 +194,18 @@ namespace
             el.looping = Has(*v, "looping"); el.randVel0 = Has(*v, "useRandVel0"); el.randVel1 = Has(*v, "useRandVel1");
             el.randSize0 = Has(*v, "useRandSize0"); el.randSize1 = Has(*v, "useRandSize1"); el.randColor = Has(*v, "useRandColor");
             el.randAlpha = Has(*v, "useRandAlpha"); el.randRot = Has(*v, "useRandRotDelta"); el.randScale = Has(*v, "useRandScale");
-            el.eventOnly = Has(*v, "playOnTouch") || Has(*v, "playOnDeath") || Has(*v, "playOnRun");
+            el.eventRef = Has(*v, "playOnTouch") || Has(*v, "playOnDeath") || Has(*v, "playOnRun");
+            el.absVel0 = Has(*v, "absVel0"); el.absVel1 = Has(*v, "absVel1");
+            el.randIntensity = Has(*v, "useRandIntensity"); el.randRadius = Has(*v, "useRandRadius"); el.randFov = Has(*v, "useRandFov");
         }
         if (auto v = get("flags"))
         {
-            el.relEffect = !(Has(*v, "runRelToSpawn") || Has(*v, "runRelToWorld"));
+            el.run = Has(*v, "runRelToWorld") ? kRunWorld : Has(*v, "runRelToSpawn") ? kRunSpawn : Has(*v, "runRelToOffsetEffectNow") ? kRunOffsetNow
+                   : Has(*v, "runRelToOffset") ? kRunOffset : kRunEffect;
+            el.spawnRel = Has(*v, "spawnRelative"); el.viewModel = Has(*v, "drawWithViewModel"); el.runnerRandRot = Has(*v, "runnerUsesRandRot");
             el.nonUniform = Has(*v, "nonUniformScale"); el.sphere = Has(*v, "spawnOffsetSphere"); el.cylinder = Has(*v, "spawnOffsetCylinder");
         }
+        if (auto v = get("extraFlags")) el.gameplayIntensity = Has(*v, "gameplayIntensity");
         auto pair = [&](const char* k, float* out) { if (auto v = get(k)) ReadPair(*v, out); };
         pair("spawnDelayMsec", el.delay); pair("lifeSpanMsec", el.life); pair("spawnLooping", el.loopInterval);
         pair("spawnLoopingSpawnCount", el.loopCount); pair("spawnOneShot", el.oneShot);
@@ -184,6 +227,29 @@ namespace
         if (auto v = get("scaleGraph")) el.scale = ReadGraph(*v, 2);
         if (auto v = get("colorGraph")) el.color = ReadGraph(*v, 4);
         if (auto v = get("alphaGraph")) el.alpha = ReadGraph(*v, 2);
+        if (auto v = get("lightIntensityGraph")) el.intensity = ReadGraph(*v, 2);
+        if (auto v = get("lightRadiusGraph")) el.radius = ReadGraph(*v, 2);
+        if (auto v = get("lightFovGraph")) el.fov = ReadGraph(*v, 2);
+        if (auto v = get("dynamicLight2")) el.light = ReadLight(*v);
+        if (auto v = get("trailDef"))
+        {
+            int n = 0;
+            for (const Item& g : *v)
+            {
+                if (!g.isGroup || n > 1) continue;
+                for (const Item& it : g.group)
+                    if (!it.isGroup) { if (n == 0) el.trail.verts.push_back(float(atof(it.tok.c_str()))); else el.trail.index.push_back(atoi(it.tok.c_str())); }
+                ++n;
+            }
+            const int rows = int(el.trail.verts.size() / 3);
+            if (el.trail.index.size() % 2) el.trail.index.pop_back();
+            for (int i : el.trail.index) if (i < 0 || i >= rows) { el.trail.index.clear(); break; }
+        }
+        auto val = [&](const char* k, float& out) { float p[2] = {out, 0}; pair(k, p); out = p[0]; };
+        val("trailSplitDist", el.trail.split); val("trailScrollTime", el.trail.scroll); val("trailRepeatDist", el.trail.repeat);
+        val("trailFadeInDist", el.trail.fadeIn); val("trailFadeOutDist", el.trail.fadeOut);
+        el.trail.split = std::max(1.0f, el.trail.split);
+        el.color.scale = el.alpha.scale = 1;   // the linker drops the scale of these two graphs
         auto num = [&](const char* k, int def) { auto v = get(k); return v && !v->empty() && !(*v)[0].isGroup ? atoi((*v)[0].tok.c_str()) : def; };
         el.atlasCols = 1 << std::clamp(num("atlasColIndexBits", 0), 0, 8);
         el.atlasRows = 1 << std::clamp(num("atlasRowIndexBits", 0), 0, 8);
@@ -193,8 +259,8 @@ namespace
         auto str = [&](const char* k) { std::string r; if (auto v = get(k)) for (const Item& it : *v) if (it.isGroup) for (const Item& s : it.group) if (!s.isGroup && s.tok.size() > 1 && s.tok[0] == '"') r = s.tok.substr(1); return r; };
         el.spawnSound = str("elemSpawnSound"); el.followSound = str("elemFollowSound");
         static const std::pair<const char*, VisType> kVis[] = {{"billboardSprite", kBillboard}, {"rotatedSprite", kRotated}, {"orientedSprite", kOriented},
-            {"line", kLine}, {"tail", kTail}, {"runner", kRunner}, {"cloud", kCloud}, {"model", kModel}, {"dynamicLight2", kOther}, {"dynamicLight", kOther},
-            {"light", kOther}, {"lensFlare", kOther}, {"decal", kOther}, {"trail", kOther}, {"beamSource", kBeamSource}, {"beamTarget", kBeamTarget}};
+            {"line", kLine}, {"tail", kTail}, {"runner", kRunner}, {"cloud", kCloud}, {"model", kModel}, {"dynamicLight2", kLight}, {"dynamicLight", kOther},
+            {"light", kOther}, {"lensFlare", kOther}, {"decal", kOther}, {"trail", kTrail}, {"beamSource", kBeamSource}, {"beamTarget", kBeamTarget}};
         for (const auto& [k, t] : kVis)
         {
             auto v = get(k);
@@ -206,6 +272,14 @@ namespace
             break;
         }
         return el;
+    }
+
+    // Shell ejects carry each shell twice, the plain one and a blurred one with a landing effect. One of each is enough here.
+    void DropShellTwins(Effect& fx)
+    {
+        bool viewModel = false, plain = false;
+        for (const Elem& el : fx.elems) if (el.vis == kModel) { viewModel |= el.viewModel; plain |= !el.eventRef; }
+        if (viewModel && plain) for (Elem& el : fx.elems) if (el.vis == kModel && el.eventRef) el.twin = true;
     }
 
     std::string g_root;
@@ -260,6 +334,7 @@ namespace
             ++i;
             fx->elems.push_back(ReadElem(e));
         }
+        DropShellTwins(*fx);
         return fx;
     }
 
@@ -357,6 +432,28 @@ namespace
         return r;
     }
     Xform Identity() { Xform x{}; x.a[0] = x.a[4] = x.a[8] = 1; return x; }
+    // a world direction in the frame's axes, the inverse of ApplyDir for perpendicular axes
+    void DirToLocal(const Xform& x, const float* d, float* out)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            const float* a = x.a + i * 3;
+            const float n = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+            out[i] = n > 1e-12f ? (d[0] * a[0] + d[1] * a[1] + d[2] * a[2]) / n : 0.0f;
+        }
+    }
+    void PosToLocal(const Xform& x, const float* w, float* out)
+    {
+        const float d[3] = {w[0] - x.o[0], w[1] - x.o[1], w[2] - x.o[2]};
+        DirToLocal(x, d, out);
+    }
+    Xform Relative(const Xform& world, const Xform& parent)   // the local that Compose turns back into world
+    {
+        Xform r{};
+        PosToLocal(parent, world.o, r.o);
+        for (int i = 0; i < 3; ++i) DirToLocal(parent, world.a + i * 3, r.a + i * 3);
+        return r;
+    }
 
     // ---- beam defs (gdt.db through the resolver), facts: HydraxT8 ----
     struct Grad { float p[4] = {0, 0.333f, 0.666f, 1}, v[4] = {1, 1, 1, 1}; };
@@ -455,6 +552,17 @@ namespace
         return d.slackMin;
     }
 
+    struct Trail
+    {
+        struct Point { float at[3], left[3], up[3], rnd[13], pos[3] = {}, dist = 0, roll = 0, grav = 0; double age = 0, life = 1; bool cut = false; };   // cut: no segment to the point before
+        const Elem* el = nullptr;
+        std::shared_ptr<Effect> keep;
+        int anchor = 0, owner = 0;
+        std::shared_ptr<Tex> tex;
+        std::vector<Point> pts;         // oldest first, the last one is at the effect while it plays
+        float dist = 0;                 // travelled so far
+        double time = 0;
+    };
     struct Inst
     {
         std::shared_ptr<Effect> fx;
@@ -465,6 +573,7 @@ namespace
         double age = 0;
         std::vector<double> next;       // per elem: next looping spawn, or <0 when done
         std::vector<double> delay;
+        std::vector<std::shared_ptr<Trail>> trails;   // per elem, trail elements only
         bool alive = true;
     };
     struct Part
@@ -472,10 +581,10 @@ namespace
         const Elem* el = nullptr;
         std::shared_ptr<Effect> keep;
         int anchor = 0, owner = 0, root = 0;
-        Xform local = Identity();       // the instance's frame in anchor space
-        Xform spawn{};                  // world frame at spawn (runRelToSpawn / World)
+        Xform local = Identity();       // the live frame in anchor space (kRunEffect, kRunOffsetNow)
+        Xform fixed = Identity();       // the world frame of the other run modes
         double age = 0, life = 1;
-        float pos[3] = {}, rnd[8] = {}, roll = 0, angles[3] = {}, angVel[3] = {}, grav = 0;
+        float pos[3] = {}, rnd[13] = {}, roll = 0, angles[3] = {}, angVel[3] = {}, grav = 0;
         int frame0 = 0;
         std::shared_ptr<Tex> tex;
         const std::string* model = nullptr;   // a model element's xmodel (in el.visuals, kept by keep)
@@ -483,11 +592,13 @@ namespace
     std::vector<Inst> g_insts;
     std::vector<Inst> g_newInsts;       // runner children, joined after the step (g_insts must not grow while it is walked)
     std::vector<Part> g_parts;
+    std::vector<std::shared_ptr<Trail>> g_trails;   // also held by their Inst while it plays
     bool g_stepping = false, g_stopPending = false;   // Play and StopAll during Step: staged or deferred
     Xform g_anchors[kAnchors];          // identity until SetAnchor, set in Install
     int AnchorIdx(int a) { return a < 0 || a >= kAnchors ? 0 : a; }
     LARGE_INTEGER g_last{}, g_freq{};
     double g_timeScale = 1.0;           // test harness: slow motion
+    float g_orbit = 0;                  // test harness: SetOrbit
     uint64_t g_played = 0, g_spawned = 0, g_drawn = 0, g_presents = 0;
     SoundFn g_sound = nullptr;
     std::vector<std::string> g_liveSounds;   // follow and looped sound aliases started and not stopped
@@ -501,8 +612,136 @@ namespace
     {
         if (!fx || fx->elems.empty() || g_insts.size() + g_newInsts.size() > 64) return;
         Inst in; in.fx = fx; in.anchor = anchor; in.local = local; in.loopFor = loopFor; in.owner = owner; in.root = root ? root : g_nextRoot++;
-        for (const Elem& el : fx->elems) { in.delay.push_back(Range(el.delay) / 1000.0); in.next.push_back(el.eventOnly ? -1 : 0); }
+        for (const Elem& el : fx->elems) { in.delay.push_back(Range(el.delay) / 1000.0); in.next.push_back(el.twin ? -1 : 0); }
         g_newInsts.push_back(std::move(in));
+    }
+
+    Xform FrameOf(const Part& p)   // the world frame a particle moves in now
+    {
+        const bool live = p.el->run == kRunEffect || p.el->run == kRunOffsetNow;
+        return live ? Compose(p.local, g_anchors[AnchorIdx(p.anchor)]) : p.fixed;
+    }
+    // the particle's velocity in its frame and along the world axes, each axis with its own random blend
+    void Velocity(const Part& p, float t, float* local, float* world)
+    {
+        const Elem& el = *p.el;
+        const float rnd[3] = {p.rnd[0], p.rnd[8], p.rnd[9]};
+        for (int i = 0; i < 3; ++i)
+        {
+            const float v0 = Eval(el.vel0[i], t, el.randVel0 ? rnd[i] : -1), v1 = Eval(el.vel1[i], t, el.randVel1 ? rnd[i] : -1);
+            local[i] = (el.absVel0 ? 0 : v0) + (el.absVel1 ? 0 : v1);
+            world[i] = (el.absVel0 ? v0 : 0) + (el.absVel1 ? v1 : 0);
+        }
+    }
+    // The frame of the offset run modes: forward points from the spawn origin outward.
+    Xform OffsetFrame(const Xform& effect, const float* offset, const float* at)
+    {
+        Xform x = Identity();
+        memcpy(x.o, at, sizeof x.o);
+        const float n = sqrtf(offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]);
+        if (n > 1e-6f) for (int i = 0; i < 3; ++i) x.a[i] = offset[i] / n;
+        const float* f = x.a;
+        const float d = f[0] * effect.a[0] + f[1] * effect.a[1] + f[2] * effect.a[2];
+        const float* s = fabsf(d) >= 0.9999f ? effect.a + 3 : effect.a;
+        float l[3] = {s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0]};
+        const float ln = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+        for (int i = 0; i < 3; ++i) x.a[3 + i] = ln > 1e-6f ? l[i] / ln : effect.a[3 + i];
+        const float* v = x.a + 3;
+        x.a[6] = f[1] * v[2] - f[2] * v[1]; x.a[7] = f[2] * v[0] - f[0] * v[2]; x.a[8] = f[0] * v[1] - f[1] * v[0];
+        return x;
+    }
+
+    // a new particle's world position and the offset part of it
+    void SpawnPos(const Elem& el, const Xform& effect, float* at, float* off)
+    {
+        float org[3];
+        off[0] = off[1] = off[2] = 0;
+        for (int i = 0; i < 3; ++i) org[i] = Range(el.org[i]);
+        if (el.spawnRel) Apply(effect, org, at);
+        else for (int i = 0; i < 3; ++i) at[i] = effect.o[i] + org[i];
+        if (el.sphere || el.cylinder)
+        {
+            const float radius = Range(el.offRadius), a = Rand01() * 6.2831853f;
+            if (el.sphere)
+            {
+                const float z = Rand01() * 2 - 1, s = sqrtf(std::max(0.0f, 1 - z * z));
+                off[0] = radius * s * cosf(a); off[1] = radius * s * sinf(a); off[2] = radius * z;
+            }
+            else
+            {
+                float o[3];
+                const int h = el.cylAxis, u = (h + 1) % 3, v = (h + 2) % 3;
+                o[u] = radius * cosf(a); o[v] = radius * sinf(a); o[h] = Range(el.offHeight);
+                ApplyDir(effect, o, off);
+            }
+            for (int i = 0; i < 3; ++i) at[i] += off[i];
+        }
+    }
+
+    const float kTrailJump = 128;       // units in one step: the anim started over, the trail is not drawn across
+
+    void AddPoint(Trail& tr, const Xform& effect)
+    {
+        Trail::Point p;
+        float off[3];
+        SpawnPos(*tr.el, effect, p.at, off);
+        memcpy(p.left, effect.a + 3, 12); memcpy(p.up, effect.a + 6, 12);
+        for (float& r : p.rnd) r = Rand01();
+        p.life = std::max(0.001, double(Range(tr.el->life)) / 1000.0);
+        p.age = -std::max(0.0, double(Range(tr.el->delay)) / 1000.0);
+        p.roll = Range(tr.el->initialRot);
+        p.grav = Range(tr.el->gravity) * 8.0f;
+        p.dist = tr.dist;
+        tr.pts.push_back(p);
+    }
+
+    // The effect moved: its newest point follows it and is left behind every split distance.
+    void FeedTrail(Trail& tr, const Xform& effect)
+    {
+        if (tr.pts.empty()) { AddPoint(tr, effect); AddPoint(tr, effect); return; }
+        float at[3], off[3];
+        SpawnPos(*tr.el, effect, at, off);
+        const float from[3] = {tr.pts.back().at[0], tr.pts.back().at[1], tr.pts.back().at[2]};
+        const float d[3] = {at[0] - from[0], at[1] - from[1], at[2] - from[2]};
+        const float moved = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (moved > kTrailJump) { AddPoint(tr, effect); tr.pts.back().cut = true; AddPoint(tr, effect); return; }
+        const float start = tr.dist;
+        tr.dist += moved;
+        auto place = [&](float dist)
+        {
+            const float f = moved > 1e-6f ? (dist - start) / moved : 1.0f;
+            Trail::Point& h = tr.pts.back();
+            for (int i = 0; i < 3; ++i) h.at[i] = from[i] + d[i] * f;
+            memcpy(h.left, effect.a + 3, 12); memcpy(h.up, effect.a + 6, 12);
+            h.dist = dist;
+        };
+        while (tr.pts.size() < 512)
+        {
+            const float next = tr.pts.size() > 1 ? tr.pts[tr.pts.size() - 2].dist + tr.el->trail.split : tr.dist;
+            if (next >= tr.dist) break;
+            place(next);
+            AddPoint(tr, effect);
+        }
+        place(tr.dist);
+    }
+
+    void StepTrail(Trail& tr, double dt)
+    {
+        const Elem& el = *tr.el;
+        tr.time += dt;
+        for (Trail::Point& p : tr.pts)
+        {
+            p.age += dt;
+            if (p.age <= 0) continue;
+            const float t = float(std::min(1.0, p.age / p.life)), rnd[3] = {p.rnd[0], p.rnd[8], p.rnd[9]};
+            for (int i = 0; i < 3; ++i) p.pos[i] += float(dt) * (Eval(el.vel0[i], t, el.randVel0 ? rnd[i] : -1) + Eval(el.vel1[i], t, el.randVel1 ? rnd[i] : -1));
+            p.roll += float(dt) * Eval(el.rot, t, el.randRot ? p.rnd[2] : -1);
+        }
+        // the last dead point stays while the one after it lives: the end of the trail lies between them
+        size_t dead = 0;
+        while (dead < tr.pts.size() && tr.pts[dead].age >= tr.pts[dead].life) ++dead;
+        if (dead == tr.pts.size()) tr.pts.clear();
+        else if (dead > 1) tr.pts.erase(tr.pts.begin(), tr.pts.begin() + (dead - 1));
     }
 
     void Spawn(Inst& in, const Elem& el, int count)
@@ -513,34 +752,27 @@ namespace
             Part p; p.el = &el; p.keep = in.fx; p.anchor = in.anchor; p.owner = in.owner; p.root = in.root; p.local = in.local;
             p.life = std::max(0.001, double(Range(el.life)) / 1000.0);
             for (float& r : p.rnd) r = Rand01();
-            for (int i = 0; i < 3; ++i) p.pos[i] = Range(el.org[i]);
-            if (el.sphere || el.cylinder)
-            {
-                const float radius = Range(el.offRadius);
-                if (el.sphere)
-                {
-                    const float z = Rand01() * 2 - 1, a = Rand01() * 6.2831853f, s = sqrtf(std::max(0.0f, 1 - z * z));
-                    p.pos[0] += radius * s * cosf(a); p.pos[1] += radius * s * sinf(a); p.pos[2] += radius * z;
-                }
-                else
-                {
-                    const float a = Rand01() * 6.2831853f;
-                    const int h = el.cylAxis, u = (h + 1) % 3, v = (h + 2) % 3;
-                    p.pos[u] += radius * cosf(a); p.pos[v] += radius * sinf(a); p.pos[h] += Range(el.offHeight);
-                }
-            }
+            const Xform anchor = g_anchors[AnchorIdx(in.anchor)], effect = Compose(in.local, anchor);
+            float at[3], off[3];
+            SpawnPos(el, effect, at, off);
+            if (el.run == kRunSpawn) p.fixed = effect;
+            else if (el.run == kRunOffset) p.fixed = OffsetFrame(effect, off, at);
+            else if (el.run == kRunOffsetNow) p.local = Relative(OffsetFrame(effect, off, at), anchor);
+            PosToLocal(FrameOf(p), at, p.pos);
             for (int i = 0; i < 3; ++i) { p.angles[i] = Range(el.angle[i]); p.angVel[i] = Range(el.angleVel[i]); }
             p.roll = Range(el.initialRot);
             p.frame0 = el.atlasRandom ? int(Rand01() * el.atlasCount) % el.atlasCount : el.atlasIndex % el.atlasCount;
-            p.spawn = Compose(in.local, g_anchors[AnchorIdx(in.anchor)]);
             if (el.vis == kRunner)
             {
                 if (!el.visuals.empty())
                 {
                     const std::string& child = el.visuals[size_t(Rand01() * el.visuals.size()) % el.visuals.size()];
-                    Xform l{}; AnglesAxis(p.angles[0], p.angles[1], p.angles[2], l.a);
-                    memcpy(l.o, p.pos, sizeof l.o);
-                    StartInst(Load("fx\\" + child + ".efx"), in.anchor, Compose(l, in.local), in.loopFor, in.owner, in.root);
+                    // the child takes the effect's axes, the element's spawn angles do not turn it
+                    Xform spin = Identity();
+                    if (el.runnerRandRot) AnglesAxis(0, 0, Rand01() * 360.0f, spin.a);
+                    Xform w = Compose(spin, effect);
+                    memcpy(w.o, at, sizeof w.o);
+                    StartInst(Load("fx\\" + child + ".efx"), in.anchor, Relative(w, anchor), in.loopFor, in.owner, in.root);
                 }
                 continue;
             }
@@ -552,7 +784,7 @@ namespace
                 ++g_spawned;
                 continue;
             }
-            if (el.vis == kBeamSource || el.vis == kBeamTarget) { g_parts.push_back(std::move(p)); ++g_spawned; continue; }   // drawn as a beam pair
+            if (el.vis == kBeamSource || el.vis == kBeamTarget || el.vis == kLight) { g_parts.push_back(std::move(p)); ++g_spawned; continue; }   // not a sprite
             if (el.vis == kOther || el.vis == kNone || el.visuals.empty()) continue;
             p.tex = Material(el.visuals[size_t(Rand01() * el.visuals.size()) % el.visuals.size()]);
             g_parts.push_back(std::move(p));
@@ -588,6 +820,23 @@ namespace
             {
                 const Elem& el = in.fx->elems[e];
                 if (in.next[e] < 0) continue;
+                if (el.vis == kTrail)
+                {
+                    if (in.age > in.loopFor || el.visuals.empty() || el.trail.index.empty()) { in.next[e] = -1; continue; }
+                    pending = true;
+                    if (in.trails.empty()) in.trails.resize(in.fx->elems.size());
+                    std::shared_ptr<Trail>& tr = in.trails[e];
+                    if (!tr)
+                    {
+                        if (g_trails.size() >= 64) { in.next[e] = -1; continue; }
+                        tr = std::make_shared<Trail>();
+                        tr->el = &el; tr->keep = in.fx; tr->anchor = in.anchor; tr->owner = in.owner;
+                        tr->tex = Material(el.visuals[size_t(Rand01() * el.visuals.size()) % el.visuals.size()]);
+                        g_trails.push_back(tr);
+                    }
+                    FeedTrail(*tr, Compose(in.local, g_anchors[AnchorIdx(in.anchor)]));
+                    continue;
+                }
                 if (in.age < in.delay[e]) { pending = true; continue; }
                 if (!el.looping) { Spawn(in, el, std::max(0, int(std::lround(Range(el.oneShot))))); in.next[e] = -1; continue; }
                 const double since = in.age - in.delay[e];
@@ -609,20 +858,24 @@ namespace
             p.age += dt;
             const float t = float(std::min(1.0, p.age / p.life));
             const Elem& el = *p.el;
-            for (int i = 0; i < 3; ++i)
-                p.pos[i] += float(dt) * (Eval(el.vel0[i], t, el.randVel0 ? p.rnd[0] : -1) + Eval(el.vel1[i], t, el.randVel1 ? p.rnd[1] : -1));
+            float local[3], world[3], add[3] = {};
+            Velocity(p, t, local, world);
+            if (el.absVel0 || el.absVel1) DirToLocal(FrameOf(p), world, add);
+            for (int i = 0; i < 3; ++i) p.pos[i] += float(dt) * (local[i] + add[i]);
             p.roll += float(dt) * Eval(el.rot, t, el.randRot ? p.rnd[2] : -1);
             for (int i = 0; i < 3; ++i) p.angles[i] += float(dt) * p.angVel[i];
         }
         g_parts.erase(std::remove_if(g_parts.begin(), g_parts.end(), [](const Part& p) { return p.age >= p.life; }), g_parts.end());
+        for (const std::shared_ptr<Trail>& t : g_trails) StepTrail(*t, dt);
+        g_trails.erase(std::remove_if(g_trails.begin(), g_trails.end(), [](const std::shared_ptr<Trail>& t) { return t->pts.empty() && t.use_count() == 1; }), g_trails.end());
         g_stepping = false;
-        if (g_stopPending) { g_stopPending = false; g_insts.clear(); g_newInsts.clear(); g_parts.clear(); }
+        if (g_stopPending) { g_stopPending = false; g_insts.clear(); g_newInsts.clear(); g_parts.clear(); g_trails.clear(); }
         SyncSounds();
     }
 
     // ---- the sprite list ----
     struct Vtx { float x, y, u, v, r, g, b, a, z; };   // z: view depth, tested against the scene depth
-    struct Batch { std::shared_ptr<Tex> tex; bool additive; UINT first, count; };
+    struct Batch { std::shared_ptr<Tex> tex; bool additive, wrap; UINT first, count; };
     struct Cam { float o[3], f[3], r[3], u[3], ty = 0.4f, tx = 0.7f; HWND hwnd = nullptr; bool set = false; } g_cam;
     SRWLOCK g_drawLock = SRWLOCK_INIT;   // g_verts, g_batches, g_drawWnd, g_drawStamp (Present thread vs main thread)
     std::vector<Vtx> g_verts;           // under g_drawLock
@@ -641,7 +894,7 @@ namespace
         return true;
     }
 
-    struct Sprite { float z; std::shared_ptr<Tex> tex; Vtx v[6]; };
+    struct Sprite { float z; std::shared_ptr<Tex> tex; Vtx v[6]; bool wrap = false; };   // wrap: the texture repeats (beams, trails)
 
     void Quad(Sprite& s, const float* c0, const float* c1, const float* c2, const float* c3, const float* uv, const float* col)
     {
@@ -659,8 +912,7 @@ namespace
     bool Normalize(float* v) { const float n = sqrtf(Dot(v, v)); if (n < 1e-6f) return false; for (int i = 0; i < 3; ++i) v[i] /= n; return true; }
     void PartWorld(const Part& p, float* w)
     {
-        const Xform frame = p.el->relEffect ? Compose(p.local, g_anchors[AnchorIdx(p.anchor)]) : p.spawn;
-        Apply(frame, p.pos, w);
+        Apply(FrameOf(p), p.pos, w);
         w[2] -= 0.5f * p.grav * float(p.age * p.age);
     }
 
@@ -678,9 +930,10 @@ namespace
         float uv[4][2] = {{ua, 1.0f}, {ub, 1.0f}, {ub, 0.0f}, {ua, 0.0f}};   // U along the beam, V across
         if (!uAlong) for (float* q : uv) std::swap(q[0], q[1]);
         const float* col[4] = {ca, cb, cb, ca};
-        Sprite s; s.z = (az + bz) * 0.5f; s.tex = tex;
+        const float zs[4] = {az, bz, bz, az};
+        Sprite s; s.z = (az + bz) * 0.5f; s.tex = tex; s.wrap = true;
         const int idx[6] = {0, 1, 2, 0, 2, 3};
-        for (int i = 0; i < 6; ++i) { const int k = idx[i]; s.v[i] = Vtx{c[k][0], c[k][1], uv[k][0], uv[k][1], col[k][0], col[k][1], col[k][2], col[k][3], 0.0f}; }
+        for (int i = 0; i < 6; ++i) { const int k = idx[i]; s.v[i] = Vtx{c[k][0], c[k][1], uv[k][0], uv[k][1], col[k][0], col[k][1], col[k][2], col[k][3], zs[k]}; }
         out.push_back(std::move(s));
     }
 
@@ -759,19 +1012,127 @@ namespace
         }
     }
 
+    // the cross-section of a trail point: world position per vertex, texture U and color
+    struct Section { std::vector<float> xyz; float u = 0, col[4] = {1, 1, 1, 1}; };
+    Section TrailSection(const Trail& tr, const Trail::Point& p, float t, const float* at, float dist)
+    {
+        const Elem& el = *tr.el; const TrailDef& d = el.trail;
+        Section s;
+        const float s0 = Eval(el.size0, t, el.randSize0 ? p.rnd[4] : -1);
+        const float s1 = el.nonUniform && el.size1.set ? Eval(el.size1, t, el.randSize1 ? p.rnd[5] : -1) : s0;
+        const float r = p.roll * 0.017453292f, c = cosf(r), n = sinf(r);
+        for (size_t i = 0; i + 2 < d.verts.size(); i += 3)
+        {
+            const float x = d.verts[i] * s0, y = d.verts[i + 1] * s1, l = x * c - y * n, u = x * n + y * c;
+            for (int k = 0; k < 3; ++k) s.xyz.push_back(at[k] + p.left[k] * l + p.up[k] * u);
+        }
+        const float scroll = d.scroll != 0 ? float(fmod(tr.time / fabs(d.scroll), 1.0)) : 0.0f;
+        s.u = (d.repeat > 0 ? dist / d.repeat : 0.0f) + (d.scroll < 0 ? 1.0f - scroll : scroll);
+        if (el.color.set) for (int i = 0; i < 3; ++i) s.col[i] = Eval(el.color, t, el.randColor ? p.rnd[6] : -1, i + 1);
+        if (el.alpha.set) s.col[3] = std::clamp(Eval(el.alpha, t, el.randAlpha ? p.rnd[7] : -1), 0.0f, 1.0f);
+        if (d.fadeIn > 0) s.col[3] *= std::clamp(dist / d.fadeIn, 0.0f, 1.0f);
+        if (d.fadeOut > 0) s.col[3] *= std::clamp((tr.dist - dist) / d.fadeOut, 0.0f, 1.0f);
+        if (tr.tex) for (int i = 0; i < 3; ++i) s.col[i] *= tr.tex->boost;
+        return s;
+    }
+
+    void PointWorld(const Trail::Point& p, float* w)
+    {
+        for (int i = 0; i < 3; ++i) w[i] = p.at[i] + p.pos[i];
+        const float a = float(std::max(0.0, p.age));
+        w[2] -= 0.5f * p.grav * a * a;
+    }
+
+    void BuildTrails(std::vector<Sprite>& sprites)
+    {
+        for (const std::shared_ptr<Trail>& tp : g_trails)
+        {
+            const Trail& tr = *tp; const TrailDef& d = tr.el->trail;
+            Section prev; bool have = false;
+            for (size_t i = 0; i < tr.pts.size(); ++i)
+            {
+                const Trail::Point& p = tr.pts[i];
+                if (p.age < 0) break;
+                float w[3]; PointWorld(p, w);
+                float t = float(p.age / p.life), dist = p.dist;
+                if (t >= 1 && i + 1 < tr.pts.size() && !tr.pts[i + 1].cut)
+                {
+                    const Trail::Point& q = tr.pts[i + 1];
+                    const float tq = float(std::max(0.0, q.age) / q.life), f = tq < 1 && t > tq ? (t - 1) / (t - tq) : 1.0f;
+                    float b[3]; PointWorld(q, b);
+                    for (int k = 0; k < 3; ++k) w[k] += (b[k] - w[k]) * f;
+                    dist += (q.dist - dist) * f;
+                }
+                Section s = TrailSection(tr, p, std::min(1.0f, t), w, dist);
+                if (have && !p.cut)
+                    for (size_t k = 0; k + 1 < d.index.size(); k += 2)
+                    {
+                        const int a = d.index[k], b = d.index[k + 1];
+                        const Section* sec[4] = {&prev, &s, &s, &prev};
+                        const int row[4] = {a, a, b, b};
+                        Vtx c[4]; bool vis = true;
+                        for (int m = 0; m < 4 && vis; ++m)
+                        {
+                            const Section& q = *sec[m];
+                            vis = Project(&q.xyz[size_t(row[m]) * 3], c[m].x, c[m].y, c[m].z);
+                            c[m].u = q.u; c[m].v = d.verts[size_t(row[m]) * 3 + 2];
+                            c[m].r = q.col[0]; c[m].g = q.col[1]; c[m].b = q.col[2]; c[m].a = q.col[3];
+                        }
+                        if (!vis) continue;
+                        Sprite sp; sp.z = (c[0].z + c[1].z + c[2].z + c[3].z) * 0.25f; sp.tex = tr.tex; sp.wrap = true;
+                        const int idx[6] = {0, 1, 2, 0, 2, 3};
+                        for (int m = 0; m < 6; ++m) sp.v[m] = c[idx[m]];
+                        sprites.push_back(std::move(sp));
+                    }
+                prev = std::move(s); have = true;
+            }
+        }
+    }
+
+    float Linear(float c) { return c <= 0.04045f ? std::max(0.0f, c) / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); }
+
+    // a light element's values now.
+    bool LightOf(const Part& p, float t, const float* at, const Xform& frame, Light& l)
+    {
+        const Elem& el = *p.el; const LightDef& d = el.light;
+        const float intensity = Eval(el.intensity, t, el.randIntensity ? p.rnd[10] : -1);
+        l.radius = Eval(el.radius, t, el.randRadius ? p.rnd[11] : -1);
+        if (intensity <= 0 || l.radius <= 0) return false;
+        for (int i = 0; i < 3; ++i) l.color[i] = Linear(el.color.set ? Eval(el.color, t, el.randColor ? p.rnd[6] : -1, i + 1) : 1.0f) * intensity;
+        memcpy(l.origin, at, sizeof l.origin);
+        l.spot = d.spot;
+        Xform turn{}; AnglesAxis(p.angles[0], p.angles[1], p.angles[2], turn.a);
+        const Xform placed = Compose(turn, frame);
+        for (int i = 0; i < 3; ++i) l.dir[i] = -placed.a[i];
+        l.cosHalfFov = cosf(std::clamp(0.5f * Eval(el.fov, t, el.randFov ? p.rnd[12] : -1), 1.0f, 89.0f) * 0.017453292f);   // the graph holds the full angle
+        l.falloff = d.falloff; l.cutOn = std::min(d.cutOn, l.radius); l.nearEdge = d.nearEdge; l.farEdge = d.farEdge;
+        l.roundness = d.roundness; l.ortho = d.ortho; l.bulb = d.bulb;
+        memcpy(l.super, d.super, sizeof l.super);
+        l.exposed = el.gameplayIntensity;
+        return true;
+    }
+
     std::vector<ModelPart> g_models;    // main thread
+    std::vector<Light> g_lights;        // main thread
     void Build()
     {
         std::vector<ModelPart> models;
+        g_lights.clear();
         std::vector<Sprite> sprites;
         sprites.reserve(g_parts.size());
         for (const Part& p : g_parts)
         {
             const Elem& el = *p.el;
             const float t = float(std::min(1.0, p.age / p.life));
-            const Xform frame = el.relEffect ? Compose(p.local, g_anchors[AnchorIdx(p.anchor)]) : p.spawn;
+            const Xform frame = FrameOf(p);
             float w[3]; Apply(frame, p.pos, w);
             w[2] -= 0.5f * p.grav * float(p.age * p.age);
+            if (el.vis == kLight)
+            {
+                Light l;
+                if (g_lights.size() < 64 && LightOf(p, t, w, frame, l)) g_lights.push_back(l);
+                continue;
+            }
             if (p.model)
             {
                 Xform l{}; AnglesAxis(p.angles[0], p.angles[1], p.angles[2], l.a);
@@ -812,10 +1173,11 @@ namespace
                 float dir[3];
                 if (el.vis == kTail)
                 {
-                    float v[3] = {};
-                    for (int i = 0; i < 3; ++i) v[i] = Eval(el.vel0[i], t, el.randVel0 ? p.rnd[0] : -1) + Eval(el.vel1[i], t, el.randVel1 ? p.rnd[1] : -1);
-                    if (Dot(v, v) < 1e-6f) v[0] = 1;
+                    float v[3], world[3];
+                    Velocity(p, t, v, world);
+                    if (Dot(v, v) + Dot(world, world) < 1e-6f) v[0] = 1;
                     ApplyDir(frame, v, dir);
+                    for (int i = 0; i < 3; ++i) dir[i] += world[i];
                 }
                 else
                 {
@@ -854,12 +1216,14 @@ namespace
             sprites.push_back(std::move(s));
         }
         BuildBeams(sprites);
+        BuildTrails(sprites);
         std::sort(sprites.begin(), sprites.end(), [](const Sprite& a, const Sprite& b) { return a.z > b.z; });
         std::vector<Vtx> verts; std::vector<Batch> batches;
         verts.reserve(sprites.size() * 6);
         for (const Sprite& s : sprites)
         {
-            if (batches.empty() || batches.back().tex != s.tex) batches.push_back(Batch{s.tex, s.tex->additive, UINT(verts.size()), 0});
+            if (!s.tex) continue;
+            if (batches.empty() || batches.back().tex != s.tex || batches.back().wrap != s.wrap) batches.push_back(Batch{s.tex, s.tex->additive, s.wrap, UINT(verts.size()), 0});
             verts.insert(verts.end(), s.v, s.v + 6);
             batches.back().count += 6;
         }
@@ -886,7 +1250,7 @@ namespace
         ID3D11VertexShader* vs = nullptr; ID3D11PixelShader* ps = nullptr; ID3D11InputLayout* layout = nullptr;
         ID3D11Buffer* vb = nullptr; UINT vbVerts = 0;
         ID3D11BlendState* blendAlpha = nullptr; ID3D11BlendState* blendAdd = nullptr;
-        ID3D11RasterizerState* raster = nullptr; ID3D11DepthStencilState* depth = nullptr; ID3D11SamplerState* sampler = nullptr;
+        ID3D11RasterizerState* raster = nullptr; ID3D11DepthStencilState* depth = nullptr; ID3D11SamplerState* sampler = nullptr; ID3D11SamplerState* samplerWrap = nullptr;
         ID3D11ShaderResourceView* noDepth = nullptr;
         ID3D11ShaderResourceView* sceneSrv = nullptr; ID3D11Texture2D* sceneTex = nullptr;   // view of g_snap (sceneTex = the g_snap it was made for)
         bool failed = false;
@@ -897,7 +1261,7 @@ namespace
     {
         for (auto& [k, t] : g_tex) Rel(t->srv);
         Rel(g_gpu.state); Rel(g_gpu.vs); Rel(g_gpu.ps); Rel(g_gpu.layout); Rel(g_gpu.vb); Rel(g_gpu.blendAlpha); Rel(g_gpu.blendAdd);
-        Rel(g_gpu.raster); Rel(g_gpu.depth); Rel(g_gpu.sampler); Rel(g_gpu.noDepth); Rel(g_gpu.sceneSrv); g_gpu.sceneTex = nullptr;
+        Rel(g_gpu.raster); Rel(g_gpu.depth); Rel(g_gpu.sampler); Rel(g_gpu.samplerWrap); Rel(g_gpu.noDepth); Rel(g_gpu.sceneSrv); g_gpu.sceneTex = nullptr;
         g_gpu.dev = nullptr; g_gpu.vbVerts = 0; g_gpu.failed = false;
     }
 
@@ -965,7 +1329,9 @@ namespace
         dev->CreateDepthStencilState(&dd, &g_gpu.depth);
         D3D11_SAMPLER_DESC sd{}; sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D11_FLOAT32_MAX;
         dev->CreateSamplerState(&sd, &g_gpu.sampler);
-        g_gpu.failed = !(g_gpu.vs && g_gpu.ps && g_gpu.layout && g_gpu.blendAlpha && g_gpu.blendAdd && g_gpu.raster && g_gpu.depth && g_gpu.sampler);
+        sd.AddressU = sd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
+        dev->CreateSamplerState(&sd, &g_gpu.samplerWrap);
+        g_gpu.failed = !(g_gpu.vs && g_gpu.ps && g_gpu.layout && g_gpu.blendAlpha && g_gpu.blendAdd && g_gpu.raster && g_gpu.depth && g_gpu.sampler && g_gpu.samplerWrap);
         if (g_gpu.failed) rp::Log("fxplayer: GPU objects failed");
         return !g_gpu.failed;
     }
@@ -1190,6 +1556,7 @@ namespace
             ID3D11ShaderResourceView* srv = b.tex ? Srv(*b.tex) : nullptr;
             if (!srv) continue;
             ctx->PSSetShaderResources(0, 1, &srv);
+            ctx->PSSetSamplers(0, 1, b.wrap ? &g_gpu.samplerWrap : &g_gpu.sampler);
             ctx->OMSetBlendState(b.additive ? g_gpu.blendAdd : g_gpu.blendAlpha, blendFactor, 0xFFFFFFFF);
             ctx->Draw(b.count, b.first);
         }
@@ -1372,9 +1739,11 @@ void Shutdown()
     KeepLive(nullptr);
     ReleaseSRWLockExclusive(&g_dsvLock);
     g_models.clear();
+    g_lights.clear();
 }
 
 const std::vector<ModelPart>& Models() { return g_models; }
+const std::vector<Light>& Lights() { return g_lights; }
 
 namespace
 {
@@ -1395,7 +1764,7 @@ namespace
         if (!fx || depth > 3) return;
         for (const Elem& el : fx->elems)
         {
-            if (el.vis == kModel && !el.eventOnly) for (const std::string& m : el.visuals) if (std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+            if (el.vis == kModel && !el.twin) for (const std::string& m : el.visuals) if (std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
             if (el.vis == kRunner) for (const std::string& c : el.visuals) CollectModels(Load("fx\\" + c + ".efx"), out, depth + 1);
         }
     }
@@ -1427,7 +1796,7 @@ void Play(const std::string& path, int anchor, double loopFor, int owner)
 void StopAll()
 {
     if (g_stepping) { g_stopPending = true; return; }
-    g_insts.clear(); g_newInsts.clear(); g_parts.clear(); g_models.clear();
+    g_insts.clear(); g_newInsts.clear(); g_parts.clear(); g_trails.clear(); g_models.clear(); g_lights.clear();
     SyncSounds();
     ClearDraw();
 }
@@ -1443,8 +1812,9 @@ void Stop(const std::string& path, int anchor, int owner)
     g_insts.erase(std::remove_if(g_insts.begin(), g_insts.end(), [&](const Inst& i) { return gone(i.owner, i.anchor, i.fx); }), g_insts.end());
     g_newInsts.erase(std::remove_if(g_newInsts.begin(), g_newInsts.end(), [&](const Inst& i) { return gone(i.owner, i.anchor, i.fx); }), g_newInsts.end());
     g_parts.erase(std::remove_if(g_parts.begin(), g_parts.end(), [&](const Part& p) { return gone(p.owner, p.anchor, p.keep); }), g_parts.end());
+    g_trails.erase(std::remove_if(g_trails.begin(), g_trails.end(), [&](const std::shared_ptr<Trail>& t) { return gone(t->owner, t->anchor, t->keep); }), g_trails.end());
     SyncSounds();
-    if (g_insts.empty() && g_parts.empty()) { g_models.clear(); ClearDraw(); }
+    if (g_insts.empty() && g_parts.empty() && g_trails.empty()) { g_models.clear(); g_lights.clear(); ClearDraw(); }
 }
 
 void SetSoundSink(SoundFn fn) { g_sound = fn; }
@@ -1463,7 +1833,17 @@ void RestartSounds()
     PauseSounds(false);
 }
 
-void SetAnchor(int anchor, const Xform& x) { g_anchors[AnchorIdx(anchor)] = x; }
+void SetOrbit(float radius) { g_orbit = radius; }
+
+void SetAnchor(int anchor, const Xform& x)
+{
+    Xform& a = g_anchors[AnchorIdx(anchor)];
+    a = x;
+    if (g_orbit <= 0) return;
+    const float turn = float(fmod(double(g_last.QuadPart) / double(g_freq.QuadPart) * g_timeScale, 1.0)) * 6.2831853f;
+    a.o[1] += g_orbit * cosf(turn);
+    a.o[2] += g_orbit * sinf(turn);
+}
 
 void SetOverlayClears(const void* skeleton, const void* frameNumber) { g_overlaySites[0] = skeleton; g_overlaySites[1] = frameNumber; }
 
@@ -1503,9 +1883,10 @@ void UpdateInner()
     g_last = now;
     if (dt > 0.1) dt = 0.1;
     dt *= g_timeScale * ba::playspeed::Speed();
-    if (g_insts.empty() && g_parts.empty())
+    if (g_insts.empty() && g_parts.empty() && g_trails.empty())
     {
         g_models.clear();
+        g_lights.clear();
         SyncSounds();
         ClearDraw();
         return;
@@ -1517,22 +1898,42 @@ void UpdateInner()
 std::string Dump()
 {
     std::string r;
-    char b[400];
+    char b[600];
     for (const Part& p : g_parts)
     {
         const Elem& el = *p.el;
         const float t = float(std::min(1.0, p.age / p.life));
-        const Xform frame = el.relEffect ? Compose(p.local, g_anchors[AnchorIdx(p.anchor)]) : p.spawn;
+        const Xform frame = FrameOf(p);
         float w[3]; Apply(frame, p.pos, w);
         float x = 0, y = 0, z = 0;
         const bool vis = Project(w, x, y, z);
         const float scale = el.scale.set && el.scale.scale != 0 ? Eval(el.scale, t, el.randScale ? p.rnd[3] : -1) : 1.0f;
         const float s0 = Eval(el.size0, t, el.randSize0 ? p.rnd[4] : -1) * scale;
         const float a = el.alpha.set ? Eval(el.alpha, t, el.randAlpha ? p.rnd[7] : -1) : 1.0f;
-        snprintf(b, sizeof b, "%s vis %d t %.2f size %.2f (graph %d scale %.2f keys %zu) alpha %.2f (graph %d) screen %d %.2f %.2f z %.1f tex %ux%u%s\n",
-                 el.name.c_str(), int(el.vis), t, s0, el.size0.set ? 1 : 0, el.size0.scale, el.size0.a.k.size(), a, el.alpha.set ? 1 : 0, vis ? 1 : 0, x, y, z,
+        float vl[3], vw[3], vd[3];
+        Velocity(p, t, vl, vw); ApplyDir(frame, vl, vd);
+        snprintf(b, sizeof b, "%s vis %d run %d%s t %.2f at %.1f %.1f %.1f vel %.1f %.1f %.1f local %.1f %.1f %.1f world %.1f %.1f %.1f size %.2f (graph %d scale %.2f keys %zu) alpha %.2f (graph %d) screen %d %.2f %.2f z %.1f tex %ux%u%s\n",
+                 el.name.c_str(), int(el.vis), int(el.run), el.eventRef ? " ref" : "", t, w[0], w[1], w[2], vd[0] + vw[0], vd[1] + vw[1], vd[2] + vw[2], vl[0], vl[1], vl[2], vw[0], vw[1], vw[2], s0, el.size0.set ? 1 : 0, el.size0.scale, el.size0.a.k.size(), a, el.alpha.set ? 1 : 0, vis ? 1 : 0, x, y, z,
                  p.tex ? p.tex->w : 0, p.tex ? p.tex->h : 0, p.tex && p.tex->additive ? " add" : "");
         r += b;
+    }
+    for (const Light& l : g_lights)
+    {
+        snprintf(b, sizeof b, "light %s at %.1f %.1f %.1f dir %.2f %.2f %.2f color %.3g %.3g %.3g radius %.1f falloff %.1f cos %.3f%s\n", l.spot ? "spot" : "omni", l.origin[0], l.origin[1], l.origin[2],
+                 l.dir[0], l.dir[1], l.dir[2], l.color[0], l.color[1], l.color[2], l.radius, l.falloff, l.cosHalfFov, l.exposed ? " exposed" : "");
+        r += b;
+    }
+    for (const std::shared_ptr<Trail>& t : g_trails)
+    {
+        snprintf(b, sizeof b, "trail %s %zu points travelled %.1f", t->el->name.c_str(), t->pts.size(), t->dist);
+        r += b;
+        if (!t->pts.empty())
+        {
+            const Trail::Point &o = t->pts.front(), &n = t->pts.back();
+            snprintf(b, sizeof b, " oldest age %.2f/%.2f dist %.1f at %.1f %.1f %.1f newest dist %.1f at %.1f %.1f %.1f", o.age, o.life, o.dist, o.at[0], o.at[1], o.at[2], n.dist, n.at[0], n.at[1], n.at[2]);
+            r += b;
+        }
+        r += "\n";
     }
     return r.empty() ? "no particles" : r;
 }
@@ -1565,7 +1966,7 @@ std::string DepthReport()
 
 void SetTimeScale(double s) { g_timeScale = s >= 0 ? s : 1.0; }
 
-bool Active() { return !g_insts.empty() || !g_parts.empty() || !g_newInsts.empty(); }
+bool Active() { return !g_insts.empty() || !g_parts.empty() || !g_trails.empty() || !g_newInsts.empty(); }
 
 std::string Status()
 {

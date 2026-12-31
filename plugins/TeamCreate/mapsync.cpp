@@ -1143,6 +1143,7 @@ namespace
             if (now - lastNote > 5000) { lastNote = now; LOG("sync: reload path (%s) waits for the mouse button to be released", why); }
             return;
         }
+        if (hooks::Walking()) { SetStatus("WAITING: WALK MODE"); return; }   // a reload would end the walk
         // the reload reads the prefab files again: edits that are only in Radiant go into them first
         for (const auto& u : std::map<std::string, Unsaved>(g_unsaved))
         {

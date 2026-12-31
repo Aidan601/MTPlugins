@@ -39,7 +39,7 @@ for /f "delims=" %%f in ('dir /b /s /o-n "C:\Program Files (x86)\Windows Kits\10
 if not defined SIGNTOOL (echo INSTALLER FAILED: signtool.exe not found in the Windows SDK & exit /b 1)
 set SIGNCMD="%SIGNTOOL%" sign %SIGNARGS% /fd SHA256 /tr http://timestamp.digicert.com /td SHA256
 for %%f in (build\Release\d3d9.dll build\Release\RadiantPlugins.dll) do %SIGNCMD% "%%f" >nul || (echo INSTALLER FAILED: signing %%f & exit /b 1)
-for %%d in (TeamCreate RadiantPlus APEPlus LauncherPlus PlayTest) do (
+for %%d in (TeamCreate RadiantPlus APEPlus LauncherPlus PlayTest WalkMode) do (
     for %%f in (build\Release\plugins\%%d\*.dll build\Release\plugins\%%d\*.exe) do %SIGNCMD% "%%f" >nul || (echo INSTALLER FAILED: signing %%f & exit /b 1)
 )
 "%ISCC%" /Q /DAppVersion=%VER% /DSign "/Smtsign=%SIGNCMD% $f" installer\MTPlugins.iss || (echo INSTALLER FAILED & exit /b 1)

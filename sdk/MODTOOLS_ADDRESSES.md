@@ -8,7 +8,7 @@ Names come from Treyarch's log texts and id's Q3Radiant where known, else from w
 Every function address below is a real function start (listed in the exe's exception table). This file is
 generated from the addresses the host and the shipped plugins use: do not edit it by hand.
 
-## Radiant functions (332)
+## Radiant functions (336)
 
 | Address | Name | Prototype (x64) | Notes |
 | ------- | ---- | --------------- | ----- |
@@ -25,11 +25,14 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x1401406E0` | `FxDefChanged` | `(def handle)` | the same for one def and its children |
 | `0x140159060` | `FxKillOne` | `(sys, effect)` | kills one effect and its children, the kill-all's per-effect call |
 | `0x14015B9F0` | `Fx_CullForSpawn` | `bool (FxCamera*, elemDef, const float origin[3])` | spawn range and spawn frustum radius |
-| `0x140160490` | `FxEffectPtr` | `(int client, unsigned effect)` | the live effect or NULL |
+| `0x140160490` | `Fx_ByHandle` | `(int client, unsigned effect)` | FxEffect* (int client, unsigned handle), null when gone |
+| `0x140160D00` | `Fx_SpawnOneShot` | `(FxSystem*, FxEffect*, def, frame, int ms)` |  |
 | `0x1401613A0` | `FxSetCamera` | `(int client, int which, const float* view)` | the camera a step culls spawns against, +148 = plane count |
 | `0x140162440` | `Fx_CullBox` | `unsigned (FxSystem*, mins, maxs, uchar flags)` | bit 0 = outside camera 0 |
+| `0x140162650` | `Fx_UpdateTrail` | `(FxSystem*, FxEffect*, trail, elemDef, + 7 stack arguments)` |  |
 | `0x140162E90` | `FxChildSpawns` | `(def, cap)` | spawn count of a child def: the step reads it without a null check |
-| `0x140167F00` | `FxEffectUpdate` | `(sys, effect, float)` | one effect from effect+200 (last update ms) to sys+2292, origin at effect+92 |
+| `0x1401632C0` | `Fx_SpawnLooping` | `(FxSystem*, FxEffect*, def, elemDef, + 6 stack arguments)` |  |
+| `0x140167F00` | `Fx_UpdateEffect` | `(FxSystem*, FxEffect*, float)` | bounds test and everything the effect emits |
 | `0x1401689F0` | `Fx_BuildCamera` | `(FxCamera*, const uint size[2], void*, origin, axis, tanX, tanY, zfar, int, uchar, int planes, const float*)` |  |
 | `0x14016DF00` | `Fx_BoxOutside` | `bool (FxCamera*, unsigned planes, mins, maxs)` |  |
 | `0x1401A1790` | `AddModels` |  | Anim_AddModelsToScene (pass, view, 7 more) |
@@ -109,6 +112,7 @@ generated from the addresses the host and the shipped plugins use: do not edit i
 | `0x140594BF0` | `NameMatch` |  | pattern test (pattern*, const char* name) |
 | `0x140594F10` | `EvalExpr` |  | expression evaluator (brush_t*, root node*) |
 | `0x140599930` | `BitResize` |  | bitset resize (bitset*, count, const bool* fill) |
+| `0x1405B16C0` | `Fx_EntityPlay` | `(EntityFx*, matrix, float scale)` | starts or moves the effect of an EntityInst |
 | `0x1405B28C0` | `FxRelease` | `(unsigned effect)` | drops the spawner's reference and the effect's own, the slot is freed |
 | `0x1405B29C0` | `FxKill` | `(unsigned effect)` | kills the effect and its children, the references stay |
 | `0x1405B2BD0` | `FxSpawn` | `(int def, const float origin[3], const float axis[9], int delayMs, float unused)` | effect handle, 0 = failed |

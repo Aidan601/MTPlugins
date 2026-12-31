@@ -20,7 +20,7 @@ Fixes and improvements for APE, the Black Ops III Asset Property Editor. Nothing
 - The Log actions box in the Output pane's title bar lists what you changed: each property with its old and new value.
 - The Select Color dialog takes hex and 0-1 colors, sets light colors by Kelvin and copies the color as hex or 0-1.
 - The Preview window plays an animation's sound notetracks (GDT Sound notes and exported `sndnt#` notes) from your alias csv files and `sound_assets`. Looped sounds play their start, sustain and release files. Edits to the alias files and sound files are picked up on the next play.
-- The Preview window also plays an animation's fx notetracks (Play Fx, Stop Fx, Kill Fx) on the bone they name, following the animation and its root motion, with the effects' own sounds. Sprites, and beams whose source and target are in the same effect: lights, decals and trails are left out.
+- The Preview window also plays an animation's fx notetracks (Play Fx, Stop Fx, Kill Fx) on the bone they name, following the animation and its root motion, with the effects' own sounds. Sprites, trails, lights that light up the model, and beams whose source and target are in the same effect: decals and lens flares are left out.
 - Preview sounds follow the alias contexts as in game: pick Outdoor, Indoor or Underwater in the weapon preview bar, and first or third person picks the player or npc sounds.
 - Two buttons in the Preview bar, before the play controls, turn all preview sounds and all preview fx off and on. The choice is remembered.
 - A speed box beside them plays any animation from 0.1x to 2x, effects included. Sounds keep their length and pitch.

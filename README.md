@@ -1,3 +1,5 @@
+> **Experimental branch.** This is the code of the newest experimental build (1.2.1.1), ahead of the 1.2.1 release. The released code is on [main](https://github.com/Aidan601/MTPlugins).
+
 <h1 align="center"><img src="assets/logo-wide.png" alt="MTPlugins" width="640"></h1>
 
 A plugin system for the Black Ops III mod tools editors. Works with Radiant (map editor) , APE (Asset Property Editor), and the Black Ops III Mod Tools Launcher. A host DLL is loaded into the editor, adds a Plugins window (Ctrl+Shift+P) and loads the plugins found in `<game>\bin\plugins`. Nothing in the mod tools is replaced.

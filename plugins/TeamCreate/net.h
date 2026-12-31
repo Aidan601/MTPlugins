@@ -86,6 +86,7 @@ namespace net
         // Join Host: what the host's running level was built from (zonesync.cpp). Not relayed.
         MSG_LEVEL_REQUEST  = 71,  // client -> host: str map
         MSG_LEVEL_TEXT     = 72,  // host -> client: str map, u32 raw size (0 = not known), blob XPRESS-Huffman of the .map text
+        MSG_WALKER         = 73,  // any -> all: str root map, str prefab chain, u8 walking, str state (Walk Mode's own text, walker.cpp)
     };
 
     constexpr uint16_t kProtocolVersion = 2;   // 2: scope field on the sync messages

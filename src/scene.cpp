@@ -186,7 +186,7 @@ namespace
             for (uint64_t id : r->ids)
             {
                 const size_t slot = size_t(id & (kSlots - 1));
-                if (!Live(slot) || IdOf(slot) != id) { ++st.unknown; continue; }
+                if (IdOf(slot) != id || !Live(slot)) { ++st.unknown; continue; }
                 const BYTE* inst = At<const BYTE*>(RecordAt(slot), rt::off_Rec_Inst);
                 if (!(r->flags & MODTOOLS_HIDE_SELECTED_TOO) && (Selected(inst) || Selected(RootOf(inst)))) { ++st.keptSelected; continue; }
                 const uint32_t w = uint32_t(slot >> 5);
@@ -469,6 +469,21 @@ namespace scene
             return fn(&o, user) != 0;
         });
         return count;
+    }
+
+    uint64_t IdOfInst(const void* inst)
+    {
+        const BYTE* record = inst && Install() ? At<const BYTE*>(inst, rt::off_BInst_RootCacheRecord) : nullptr;
+        const size_t slot = record ? SlotOf(record) : kSlots;
+        return slot < kSlots && Live(slot) && At<const void*>(record, rt::off_Rec_Inst) == inst ? IdOf(slot) : 0;
+    }
+
+    const void* InstOf(uint64_t id)
+    {
+        const size_t slot = size_t(id & (kSlots - 1));
+        if (!id || g_hooked != 1 || IdOf(slot) != id) return nullptr;
+        __try { return Live(slot) ? At<const void*>(RecordAt(slot), rt::off_Rec_Inst) : nullptr; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }      // a made-up id can name a slot the arena never committed
     }
 
     uint64_t Revision() { return Install() ? CurrentRevision() : 0; }

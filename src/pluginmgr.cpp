@@ -170,7 +170,7 @@ namespace
     // Setup's own plugins, for a copy that never ran here and has no catalogue beside it
     const char* ShippedTitle(const std::string& name)
     {
-        static const char* const names[][2] = { { "RadiantPlus", "Radiant+" }, { "APEPlus", "APE+" }, { "LauncherPlus", "Launcher+" }, { "TeamCreate", "Team Create" }, { "PlayTest", "Play Test" } };
+        static const char* const names[][2] = { { "RadiantPlus", "Radiant+" }, { "APEPlus", "APE+" }, { "LauncherPlus", "Launcher+" }, { "TeamCreate", "Team Create" }, { "PlayTest", "Play Test" }, { "WalkMode", "Walk Mode" } };
         for (auto& n : names) if (_stricmp(n[0], name.c_str()) == 0) return n[1];
         return nullptr;
     }

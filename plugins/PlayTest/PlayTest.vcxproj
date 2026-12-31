@@ -82,6 +82,9 @@ copy /y "$(ProjectDir)defender_playtest.ps1" "$(OutDir)defender_playtest.ps1" &g
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="playtest.cpp" />
+    <ClCompile Include="scripterrors.cpp" Condition="Exists('scripterrors.cpp')" />
+    <ClCompile Include="scriptdebugger.cpp" Condition="Exists('scriptdebugger.cpp')" />
+    <ClCompile Include="scriptvars.cpp" Condition="Exists('scriptvars.cpp')" />
     <ResourceCompile Include="PlayTest.rc" />
   </ItemGroup>
   <ItemGroup>

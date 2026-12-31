@@ -4,6 +4,7 @@
 #include "modtools_plugin.hpp"
 #include "BO3LiveShared.h"
 #include "ffread.h"
+#include <fstream>
 #include <windows.h>
 #include <tlhelp32.h>
 #include <shellapi.h>
@@ -2438,6 +2439,12 @@ namespace
         return PlayCurrentExeBuild() == PLAY_BUILD_ENHANCED && (g_playLivePreview || g_playLiveZone || g_playFromCamera) &&
                PlayFileExists(PlayJoin(PlayThisModuleDir(), L"BO3LiveBridge.dll"));
     }
+    // The level was up and the game has gone back to its menu.
+    bool PlayGameBackInMenu()
+    {
+        brlive::SharedState* sh = g_playLiveShared;
+        return sh && g_playLiveBridgePid == g_playGamePid && sh->mapGeneration > 0 && sh->engineState == brlive::ENGINE_FRONTEND && !_stricmp(sh->activeMap, "core_frontend");
+    }
     // The bridge's level start count, -1 when its lifecycle hooks are not in (no bridge, another build).
     LONG PlayLoadInitCount()
     {
@@ -2705,6 +2712,13 @@ namespace
         if (!g_playGameMap.empty() && _stricmp(g_playGameMap.c_str(), mapUtf8.c_str()) != 0)
         {
             PlayAppendLog("[WARM] A different map is loaded in the tracked BO3 process; doing a clean relaunch for the new fs_game.");
+            return false;
+        }
+        if (PlayGameBackInMenu())
+        {
+            // devmap from the menu does not find a usermap's fastfiles.
+            PlayAppendLog("[WARM] The match is over and BO3 is in its menu, where a map reload does not work: BO3 is relaunched.");
+            PlayNote("The match had ended: BO3 starts again with the map.");
             return false;
         }
         const PlayDvars dvars = PlayDvarsCopy();
@@ -7264,6 +7278,7 @@ namespace
         rp::host->OnClicked(rp::self, g_playEngineReloadButton, &PlayEngineReloadClicked, nullptr);
         rp::host->OnClicked(rp::self, g_playEngineFastRestartButton, &PlayEngineFastRestartClicked, nullptr);
 
+
         // Same actions from a small menu, with no keyboard shortcut: F8 belongs to Radiant's Built Lighting command.
         if (rp::host->AddMenu && rp::host->AddMenuItem)
         {
@@ -8010,6 +8025,7 @@ namespace
         stats.degenerateEdges=totalDegenerate;
         return false;
     }
+
 
     void PlayCloseLiveShared()
     {
@@ -14463,6 +14479,11 @@ namespace
         return ok;
     }
 
+    int OnSettingChanged(const char*, const char* key, const char*)
+    {
+        return 1;
+    }
+
     const char* OnCommand(const char* cmd)
     {
         static std::string reply;
@@ -14487,6 +14508,7 @@ namespace
         {
             g_playFromStartOnce = true; PlayStart(false); reply = PlayStatusText(); return reply.c_str();
         }
+        if (c == "restart") { PlayEngineFastRestartClicked(nullptr); reply = PlayStatusText(); return reply.c_str(); }   // the Restart button
         if (c == "stop" || c == "close")
         {
             PlayStop(); reply = PlayStatusText(); return reply.c_str();
@@ -14791,6 +14813,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.OnBeforeScopeChange = OnBeforeScopeChange;
     api.OnScopeChanged = OnScopeChanged;
     api.OnCommand = OnCommand;
+    api.OnSettingChanged = OnSettingChanged;
     api.apps = MODTOOLS_APP_RADIANT;
     return &api;
 }

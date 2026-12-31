@@ -105,6 +105,7 @@ xcopy /y /i /d "$(ProjectDir)deffiles" "$(SolutionDir)build\$(Configuration)\plu
     <ClCompile Include="xanimbin.cpp" />
     <ClCompile Include="playeranim.cpp" />
     <ClCompile Include="fxplayer.cpp" />
+    <ClCompile Include="fxlights.cpp" />
     <ClCompile Include="settingslist.cpp" />
     <ClCompile Include="..\common\themeicons.cpp" />
     <ClCompile Include="..\common\themeeditor.cpp" />

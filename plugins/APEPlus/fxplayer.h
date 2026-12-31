@@ -1,6 +1,6 @@
 #pragma once
-// A small .efx player for APE's preview (APE has no fx runtime): sprite, line and tail elements with their graphs, atlas
-// and runners, drawn over the preview at Present.
+// A small .efx player for APE's preview (APE has no fx runtime): sprites, lines, tails, beams, trails, lights and runners,
+// drawn over the preview at Present (lights by fxlights).
 #include <string>
 #include <vector>
 
@@ -43,12 +43,22 @@ bool Active();
 // The model elements alive this frame (shell ejects): xmodel and world transform. Drawn by the caller. Main thread.
 struct ModelPart { std::string model; Xform x; };
 const std::vector<ModelPart>& Models();
+// The light elements alive this frame, added to the preview's scene by fxlights. Main thread.
+struct Light
+{
+    float origin[3], dir[3], color[3];           // color: linear, times the intensity
+    float radius, falloff, cutOn, nearEdge, farEdge, cosHalfFov, roundness, ortho, bulb, super[4];
+    bool spot, exposed;                          // exposed: the intensity follows the scene exposure
+};
+const std::vector<Light>& Lights();
 // Decodes an effect's images (its runners' too) on worker threads, so its first Play does not wait for them. APE main thread.
 void Preload(const std::string& path);
 // Every xmodel an effect (and its runners) can spawn.
 std::vector<std::string> ModelNames(const std::string& path);
 // Test harness: particle time runs at this rate (1 = real time).
 void SetTimeScale(double s);
+// Test harness: every anchor circles at this radius, one turn a second (0 = off).
+void SetOrbit(float radius);
 std::string Dump();
 std::string DepthReport();
 void ProbeDepth(int anchor);

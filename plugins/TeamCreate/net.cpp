@@ -185,7 +185,7 @@ namespace
         if (!c->alive) return;
         std::lock_guard<std::mutex> lk(c->qmutex);
         uint16_t type = frame.size() >= 6 ? uint16_t(frame[4] | (frame[5] << 8)) : 0;
-        if (type == net::MSG_CAMERA && c->queuedBytes[0] > kQueueSoftLimit) return;   // stale by the time it goes out
+        if ((type == net::MSG_CAMERA || type == net::MSG_WALKER) && c->queuedBytes[0] > kQueueSoftLimit) return;   // stale by the time it goes out
         size_t total = c->queuedBytes[0] + c->queuedBytes[1] + c->queuedBytes[2];
         if (total > kQueueHardLimit) { LOG("net: peer %u is not reading (%zu bytes queued); dropping it", c->peerId, total); c->alive = false; c->qcv.notify_all(); return; }
         int t = Tier(type);

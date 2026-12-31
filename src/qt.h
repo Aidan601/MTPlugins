@@ -109,6 +109,7 @@ namespace qt
     std::vector<void*> Children(void* obj);
     void* FindChildByName(void* parent, const char* objectName);   // recursive, QObject::findChild<QObject*>
     void* MetaObjectOf(void* obj);
+    void* SelectedSourceNode(void* itemView, void* sortFilterProxy);   // internalPointer of the first selected row in the proxy's source
     // QTabWidget / QTreeWidget / text edits (APE's asset tabs, asset tree and Output pane)
     int   TabCount(void* tabs);
     int   TabCurrent(void* tabs);

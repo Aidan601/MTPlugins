@@ -216,6 +216,32 @@ namespace rt
     constexpr size_t    kFxCameraSize    = 368;
     constexpr size_t    off_FxCam_Valid  = 12;               // int
     constexpr size_t    off_FxCam_Planes = 148;              // int: plane count, planes at +16
+    // one placement's effect
+    constexpr uintptr_t Fx_UpdateEffect  = 0x140167F00;      // (FxSystem*, FxEffect*, float): bounds test and everything the effect emits
+    constexpr uintptr_t Fx_SpawnOneShot  = 0x140160D00;      // (FxSystem*, FxEffect*, def, frame, int ms)
+    constexpr uintptr_t Fx_SpawnLooping  = 0x1401632C0;      // (FxSystem*, FxEffect*, def, elemDef, + 6 stack arguments)
+    constexpr uintptr_t Fx_UpdateTrail   = 0x140162650;      // (FxSystem*, FxEffect*, trail, elemDef, + 7 stack arguments)
+    constexpr uintptr_t Fx_EntityPlay    = 0x1405B16C0;      // (EntityFx*, matrix, float scale): starts or moves the effect of an EntityInst
+    constexpr uintptr_t Fx_DefByHandle   = 0x14013B7F0;      // const FxDef* (int handle)
+    constexpr uintptr_t Fx_ByHandle      = 0x140160490;      // FxEffect* (int client, unsigned handle), null when gone
+    constexpr size_t    off_EInst_Fx     = 720;              // EntityFx: +0 EntityInst*, +8 playback handle
+    constexpr size_t    off_EntityFx_Handle = 8;
+    constexpr size_t    off_EClass_Flags = 384;              // int: 0x200 = plays an effect
+    constexpr size_t    off_Entity_FxClass = 256;            // the effect's own class, null without one
+    constexpr size_t    off_FxEffect_Root = 176;             // unsigned: handle of the effect that spawned it, its own at the top
+    constexpr size_t    off_FxEffect_Handle = 216;           // unsigned
+    constexpr size_t    off_FxEffect_Culled = 235;           // uchar: bit 0 = outside, the draw skips it
+    constexpr size_t    off_FxEffect_Def = 160;             // int: def handle
+    constexpr size_t    off_FxEffect_UpdatedMs = 200;        // int: fx time of its last update
+    constexpr size_t    off_FxDef_Flags = 8;                 // u16: 4 = has a bounding box
+    constexpr size_t    off_FxEffect_SpawnMs = 196;          // int: fx time it started at. A restart can get the same handle again
+    constexpr size_t    off_FxEffect_Status = 240;           // uint64: low 14 bits references (2 = nothing left but its two holders), 0x10000 looping
+    constexpr size_t    off_FxDraw_Effect = 56;              // FxEffect* of the fade's draw context
+    constexpr size_t    off_Children_FxOutline = 384;        // EffectOutlinePane*, in *(mainwin+64)
+    constexpr size_t    off_FxOutline_Ui = 120;              // its +16 = QTreeView*
+    constexpr size_t    off_FxOutline_Proxy = 136;           // QSortFilterProxyModel*
+    constexpr size_t    off_FxNode_Parent = 0;               // outline row: the row above it
+    constexpr size_t    off_FxNode_Inst = 8;                 // BrushInst*
 
     // --- paste / delete pipeline ---
     constexpr uintptr_t Map_ImportBuffer   = 0x140CD3E60;   // __int64 (char** text, uint flags, uchar regenerateGuids)

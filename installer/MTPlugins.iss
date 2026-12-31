@@ -184,6 +184,11 @@ Source: "..\plugins\PlayTest\PlayTest.ini"; DestDir: "{app}\bin\plugins\PlayTest
 Source: "..\plugins\PlayTest\README.md"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion; Check: Wanted('PlayTest')
 Source: "..\plugins\PlayTest\icon.png"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion; Check: Wanted('PlayTest')
 Source: "..\plugins\PlayTest\defender_playtest.ps1"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion; Check: Wanted('PlayTest')
+; Walk Mode, a part of Play Test: only experimental builds have these files
+Source: "{#Bin}\plugins\WalkMode\WalkMode.dll"; DestDir: "{app}\bin\plugins\WalkMode"; Components: playtest; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('PlayTest')
+Source: "..\plugins\WalkMode\WalkMode.ini"; DestDir: "{app}\bin\plugins\WalkMode"; Components: playtest; Flags: onlyifdoesntexist skipifsourcedoesntexist; Check: Wanted('PlayTest')
+Source: "..\plugins\WalkMode\README.md"; DestDir: "{app}\bin\plugins\WalkMode"; Components: playtest; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('PlayTest')
+Source: "..\plugins\WalkMode\player3p\*"; DestDir: "{app}\bin\plugins\WalkMode\player3p"; Components: playtest; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('PlayTest')
 ; run by SkipOwnedAssets
 Source: "skip_owned.ps1"; Flags: dontcopy
 ; ini templates for AddMissingKeys
@@ -225,6 +230,11 @@ Type: filesandordirs; Name: "{app}\xanim_export\_apeplus"; Components: not apepl
 Type: filesandordirs; Name: "{app}\model_export\_apeplus"; Components: not apeplus; Check: FullRun
 Type: files; Name: "{app}\bin\plugins\LauncherPlus\LauncherPlus.dll"; Components: not buildplus; Check: FullRun
 Type: files; Name: "{app}\bin\plugins\PlayTest\PlayTest.dll"; Components: not playtest; Check: FullRun
+Type: files; Name: "{app}\bin\plugins\WalkMode\WalkMode.dll"; Components: not playtest; Check: FullRun
+#if !FileExists(AddBackslash(SourcePath) + Bin + "\plugins\WalkMode\WalkMode.dll")
+; a release without Walk Mode over an experimental build that has it
+Type: files; Name: "{app}\bin\plugins\WalkMode\WalkMode.dll"; Check: FullRun
+#endif
 
 ; old per-plugin theme images (themes live in bin\themes)
 Type: files; Name: "{app}\bin\plugins\RadiantPlus\themes\images\*.png"; Components: radiantplus; Check: FullRun
@@ -249,6 +259,7 @@ Type: files; Name: "{app}\bin\plugins\RadiantPlugins.shortcuts.ini"
 Type: files; Name: "{app}\bin\plugins\plugins.ini"
 Type: files; Name: "{app}\bin\plugins\TeamCreate\*.settings"
 Type: files; Name: "{app}\bin\plugins\PlayTest\*.settings"
+Type: files; Name: "{app}\bin\plugins\WalkMode\*.settings"
 ; dumps, logs and caches, never the backups
 Type: files; Name: "{app}\bin\plugins\TeamCreate\crash-*.dmp"
 Type: files; Name: "{app}\bin\plugins\RadiantPlus\crash-*.dmp"
@@ -257,6 +268,7 @@ Type: filesandordirs; Name: "{app}\bin\plugins\APEPlus\skylight\cache"
 Type: files; Name: "{app}\bin\plugins\LauncherPlus\crash-*.dmp"
 Type: files; Name: "{app}\bin\plugins\PlayTest\crash-*.dmp"
 Type: files; Name: "{app}\bin\plugins\PlayTest\hang-*.dmp"
+Type: files; Name: "{app}\bin\plugins\WalkMode\crash-*.dmp"
 Type: files; Name: "{app}\bin\plugins\PlayTest\BO3Live*.log"
 Type: files; Name: "{app}\bin\plugins\PlayTest\BO3Live*.ini"
 Type: files; Name: "{app}\bin\plugins\PlayTest\BO3Live*.bin"

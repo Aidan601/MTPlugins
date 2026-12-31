@@ -100,9 +100,10 @@ namespace
             float po[3], pa[3];
             presence::InterpolatedPose(peer, po, pa);
             if (moved) { float o[3], a[3]; presence::XfPoint(xf, po, o); presence::XfCameraAngles(xf, pa, a); memcpy(po, o, sizeof po); memcpy(pa, a, sizeof pa); }
-            Glyph(po, pa, peer.color);
+            const bool body = hooks::Walking() && presence::WalksHere(peer);   // Walk Mode draws them as a player
+            if (!body) Glyph(po, pa, peer.color);
             float lx, ly;
-            if (rp::host->Project(rp::self, po, &lx, &ly))
+            if (!body && rp::host->Project(rp::self, po, &lx, &ly))
             {
                 float tw, th; Measure(peer.name, tw, th);
                 Text(lx + 10, ly - th - 6, peer.name, peer.color);

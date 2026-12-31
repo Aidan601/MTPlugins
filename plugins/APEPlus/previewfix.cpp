@@ -2658,6 +2658,8 @@ void ClearLayers()
 
 void BeforeFrame(void* widget) { g_widget = widget; g_inFrame = true; if (g_side.gun) SyncSide(); }
 
+bool InFrame() { return g_inFrame; }
+
 void AfterFrame()
 {
     for (auto& h : g_hidden) *reinterpret_cast<void**>(h.first + kInstAnim) = h.second;

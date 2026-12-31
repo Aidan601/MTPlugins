@@ -565,8 +565,12 @@ enum
     MODTOOLS_FX_CULLING_WAITING = 1,            /* accepted, effects have not been updated since */
     MODTOOLS_FX_CULLING_ACTIVE = 2,             /* effects are culled by your view */
     MODTOOLS_FX_CULLING_UNSUPPORTED = 3,
-    MODTOOLS_FX_CULLING_BUSY = 4                /* another plugin's view is used, yours follows when that one is cleared */
+    MODTOOLS_FX_CULLING_BUSY = 4,               /* another plugin's view is used, yours follows when that one is cleared */
+    MODTOOLS_FX_CULLING_NO_EFFECT = 5,          /* your placement plays nothing right now, its next start is frozen too */
+    MODTOOLS_FX_CULLING_EXPIRED = 6             /* your placement, the map or the prefab scope ended: the request is gone, pick again */
 };
+
+enum { MODTOOLS_FX_BOUNDS_UNTESTED = 0, MODTOOLS_FX_BOUNDS_INSIDE = 1, MODTOOLS_FX_BOUNDS_OUTSIDE = 2 };
 
 typedef struct ModToolsFxCullingStatus
 {
@@ -575,7 +579,22 @@ typedef struct ModToolsFxCullingStatus
     uint64_t steps;                             /* effect updates since the view was set */
     uint64_t spawnTests, boundsTests, fadeTests;/* tests answered with your view */
     uint64_t changed;                           /* of them, those the live camera would have answered differently */
+    /* host 1.5.0, only filled for a request with a placement and when size covers them */
+    uint64_t instance;                          /* the placement, 0 = all effects */
+    uint64_t otherTests;                        /* tests of other effects, left to the live camera */
+    uint32_t effectStarts;                      /* effects the placement has played since: goes up when it restarts */
+    uint32_t bounds;                            /* MODTOOLS_FX_BOUNDS_*: the last bounds test of its effect, by your view */
+    uint32_t boundsLive;                        /* the same test by the live camera */
+    uint32_t reserved;
 } ModToolsFxCullingStatus;
+
+typedef struct ModToolsFxInstance
+{
+    uint32_t size;                              /* set it to sizeof(ModToolsFxInstance) */
+    uint32_t playing;                           /* 0 = stopped or burnt out, the rest is 0 then */
+    uint32_t bounds;                            /* MODTOOLS_FX_BOUNDS_*: Radiant's last bounds test of the effect, UNTESTED without a box */
+    uint32_t overridden;                        /* 1 = that test uses a plugin's culling view, 0 = the live camera */
+} ModToolsFxInstance;
 
 /* ---- host services: the first argument is always your plugin handle ------------------------ */
 typedef struct ModToolsHostApi
@@ -834,6 +853,16 @@ typedef struct ModToolsHostApi
      * Returns 1 when accepted, 0 for a view that is not finite, not orthonormal or has no field of view. */
     int  (*SetFxCullingViewOverride)(ModToolsPlugin* p, const float view[14], uint32_t tests);
     int  (*FxCullingViewStatus)(ModToolsPlugin* p, ModToolsFxCullingStatus* out);   /* returns MODTOOLS_FX_CULLING_*, out may be NULL */
+    /* [Radiant] MAIN THREAD (check rp::HasFxPlacement): the render instance id of the placed effect selected in the FX Outline, also from
+     * the row of an element or a child effect. 0 = nothing selected. The outline does not list effects inside a prefab that is not entered,
+     * ForEachRenderInstance does. */
+    uint64_t (*FxOutlineInstance)(ModToolsPlugin* p);
+    /* [Radiant] MAIN THREAD: SetFxCullingViewOverride for one placed effect and the effects it spawns. `instance` is an id from
+     * FxOutlineInstance or ForEachRenderInstance, 0 = all effects. It replaces your last request, a restart of the effect stays frozen.
+     * Returns 0 as well when the id ended or its entity plays no effect. Facts: ADVANCED.md "Frozen culling view for map effects". */
+    int  (*SetFxCullingViewOverrideFor)(ModToolsPlugin* p, const float view[14], uint32_t tests, uint64_t instance);
+    /* [Radiant] MAIN THREAD: what a placed effect does right now, without a culling request. Returns 0 when the id ended or plays no effect. */
+    int  (*FxInstanceStatus)(ModToolsPlugin* p, uint64_t instance, ModToolsFxInstance* out);
 } ModToolsHostApi;
 
 /* ---- [APE] Asset Property Editor services: host->ape (NULL in Radiant and the launcher), MAIN THREAD unless noted ------------- */

@@ -500,6 +500,9 @@ namespace
     int H_HiddenInstancesStatus(ModToolsPlugin* p, ModToolsHiddenStatus* out) { return SceneCall(p) ? scene::HiddenStatus(p, out) : MODTOOLS_HIDDEN_OFF; }
     int H_GetFxCullingView(ModToolsPlugin* p, float out[14]) { return out && SceneCall(p) && fxcull::GetView(out) ? 1 : 0; }
     int H_SetFxCullingViewOverride(ModToolsPlugin* p, const float view[14], uint32_t tests) { return SceneCall(p) ? fxcull::Set(p, view, tests) : 0; }
+    uint64_t H_FxOutlineInstance(ModToolsPlugin* p) { return SceneCall(p) ? fxcull::OutlineInstance() : 0; }
+    int H_SetFxCullingViewOverrideFor(ModToolsPlugin* p, const float view[14], uint32_t tests, uint64_t instance) { return SceneCall(p) ? fxcull::Set(p, view, tests, instance) : 0; }
+    int H_FxInstanceStatus(ModToolsPlugin* p, uint64_t instance, ModToolsFxInstance* out) { return SceneCall(p) ? fxcull::InstanceStatus(instance, out) : 0; }
     int H_FxCullingViewStatus(ModToolsPlugin* p, ModToolsFxCullingStatus* out) { return SceneCall(p) ? fxcull::Status(p, out) : MODTOOLS_FX_CULLING_OFF; }
     int  H_MoveBrush(ModToolsPlugin* p, ModToolsBrush b, const float delta[3])
     {
@@ -875,7 +878,7 @@ namespace
     };
 
     ModToolsHostApi g_api = {
-        sizeof(ModToolsHostApi), MODTOOLS_PLUGIN_API_VERSION, (1u << 16) | (4u << 8) | 0u,   // 1.4.0
+        sizeof(ModToolsHostApi), MODTOOLS_PLUGIN_API_VERSION, (1u << 16) | (5u << 8) | 0u,   // 1.5.0
         PluginDir, PluginsRoot, RadiantRoot,
         Log, LogW,
         ConfigGet, ConfigGetInt, ConfigSet,
@@ -925,6 +928,7 @@ namespace
         H_RegisterSettings, H_ShowSettings,
         H_ForEachRenderInstance, H_MapRevision, H_SetHiddenInstances, H_HiddenInstancesStatus,
         H_GetFxCullingView, H_SetFxCullingViewOverride, H_FxCullingViewStatus,
+        H_FxOutlineInstance, H_SetFxCullingViewOverrideFor, H_FxInstanceStatus,
     };
 }
 

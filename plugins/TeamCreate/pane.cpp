@@ -568,6 +568,7 @@ namespace pane
         if (sp != std::string::npos) { arg = Trim(cmd.substr(sp + 1)); cmd = cmd.substr(0, sp); }
         if (cmd == "state") return std::string("visible=") + (dock::Visible() ? "True" : "False");
         if (cmd == "livemove") return presence::LiveMoveStatus();
+        if (cmd == "walk") return presence::WalkCommand(arg);   // Walk Mode: people who walk see each other
         if (cmd == "zonesync") return zonesync::Command(arg);   // fetch <map> | status | cancel (Play Test's Join Host)
         if (cmd == "hostplaying") return zonesync::Command(cmd);   // Play Test's Play button: "1 <map>" while the host's game is up (it becomes Join Host)
         if (cmd == "hostaddr")   // Play Test's Join Host: the host's IP while connected as a client, "host" on the host, else empty

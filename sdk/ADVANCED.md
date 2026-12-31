@@ -211,6 +211,17 @@ For plugins that apply other people's edits or preview geometry, the host has a 
 - It ends with NULL, an unload, a map load or a prefab scope change. Two plugins: the first one counts, the other gets BUSY.
 - `FxCullingViewStatus` proves it works: `steps` counts updates, `changed` the decisions the live camera would have made differently.
 
+One placed effect only (host API 1.5.0, check `rp::HasFxPlacement()`):
+
+- `FxOutlineInstance` gives the instance id of the effect selected in the FX Outline, `SetFxCullingViewOverrideFor` freezes that one and the effects it spawns. Every other effect, also a second copy of the same asset, keeps the live camera.
+- Ids of `ForEachRenderInstance` work too. Take them for effects inside a prefab that is not entered, the outline does not list those.
+- A plugin has one request. A new call replaces it, with or without a placement.
+- A restart of the effect stays frozen, its creation included, and `effectStarts` goes up. Clear the request there if you want to.
+- NO_EFFECT: stopped or burnt out, the next start is frozen again. EXPIRED: entity deleted, its move undone, map load or prefab scope change. The request is gone, take a new id.
+- `bounds` and `boundsLive` are the last box test by your view and by the live camera. They stay UNTESTED for an effect without a bounding box. `otherTests` counts the tests left to the live camera.
+- `FxInstanceStatus` reads the last box test of a placed effect without a request: `playing`, `bounds`, and `overridden` when a plugin's view decided it. It changes nothing and takes no slot.
+- Not covered: the box test at the creation of a child effect that is spawned by a particle.
+
 ### Canvas: your own 2D widget
 
 - `CreateCanvas` (host API 1.3.0, check `rp::HasCanvas()`) gives a widget you draw yourself: graphs, curves, timelines, previews. It goes into a `VBox`/`HBox` like any widget and works in panes, floating panes and dialogs, in Radiant and APE.

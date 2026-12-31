@@ -35,6 +35,8 @@ namespace presence
         uint32_t    liveMoveRetry = 0;           // ticks left to re-apply the last selection while a brush is missing here
         uint32_t    color = 0xFFFFFFFF;          // ARGB: the colour the peer picked, else the palette colour of its id
         std::string mapKey;                      // the root map they have open (scope key), empty = not loaded yet
+        std::string walkMap, walkScope, walk;    // Walk Mode (MSG_WALKER): where they walk and their state, empty = not walking
+        uint64_t    walkTick = 0;
         uint8_t     mapStage = 0;                // MSG_MAP_STAGE, 0 also from a version without it
         uint64_t    joinedTick = 0;              // when they joined, or when we learned of them
         bool        scopeKnown = false;          // they sent MSG_SCOPE
@@ -48,6 +50,9 @@ namespace presence
     std::vector<Conflict> Conflicts();          // any thread
     // Live peer drags (main thread, from Tick): what the tick did with the peers' selection bounds so far.
     std::string LiveMoveStatus();
+    // Walk Mode asks: walk me <state> | walk off | walk peers. Main thread
+    std::string WalkCommand(const std::string& arg);
+    bool WalksHere(const Peer& p);              // they walk where we are
     // Brush and entity GUIDs some peer holds selected right now (any thread). While a peer drags an object our copy
     // of it is moved live and differs from the sync model, the capture must not treat that as a local edit.
     std::set<std::string> HeldByPeers();

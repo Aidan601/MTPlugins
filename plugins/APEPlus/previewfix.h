@@ -14,6 +14,7 @@ void Install();
 void Shutdown();
 // Bracket APE's preview frame function: an attached model's anim is hidden from the frame label loop in between.
 void BeforeFrame(void* widget);
+bool InFrame();                               // between BeforeFrame and AfterFrame
 void AfterFrame();
 // Places a preview entry at xform12 (origin, three axis rows) every frame, null stops it. APE main thread.
 void SetFree(void* entry, const float* xform12);

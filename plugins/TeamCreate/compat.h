@@ -130,6 +130,16 @@ namespace hooks
     inline void PublishToPlayTest() { if (rp::host->Command) rp::host->Command(rp::self, "PlayTest", "live publish peer"); }
     // Changes without an import (deletes, entities Play Test does not draw as brushes)
     inline void TellPlayTest() { if (rp::host->Command) rp::host->Command(rp::self, "PlayTest", "live peer changed"); }
+    // The user walks through the map (Walk Mode), asked twice a second at most
+    inline bool Walking()
+    {
+        static uint64_t asked = 0; static bool walking = false;
+        const uint64_t now = GetTickCount64();
+        if (now - asked < 500) return walking;
+        asked = now;
+        const char* r = rp::host->Command ? rp::host->Command(rp::self, "WalkMode", "status") : nullptr;
+        return walking = r && !strncmp(r, "active=1", 8);
+    }
     inline bool DeleteBrushes(const std::vector<RadPtr>& brushes, const char* label)
     {
         std::vector<ModToolsBrush> v(brushes.begin(), brushes.end());

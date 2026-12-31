@@ -18,7 +18,7 @@ $sizes = [ordered]@{
     RadiantPlusSize  = (Programs "$plugins\RadiantPlus") + (Tree 'plugins\RadiantPlus\dxvk') + 2 * $themes
     APEPlusSize      = (Programs "$plugins\APEPlus") + (Tree 'plugins\APEPlus\player3p') + (Tree 'plugins\APEPlus\skylight') + (Tree 'plugins\APEPlus\deffiles') + $themes
     LauncherPlusSize = Programs "$plugins\LauncherPlus"
-    PlayTestSize     = Programs "$plugins\PlayTest"
+    PlayTestSize     = (Programs "$plugins\PlayTest") + $(if (Test-Path "$plugins\WalkMode") { (Programs "$plugins\WalkMode") + (Tree 'plugins\WalkMode\player3p') } else { 0 })
 }
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
 $sizes.GetEnumerator() | ForEach-Object { '#define {0} {1}' -f $_.Key, $_.Value } | Set-Content -LiteralPath $Out -Encoding ascii

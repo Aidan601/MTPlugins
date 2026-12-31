@@ -26,7 +26,9 @@
 namespace brlive
 {
     static constexpr uint32_t kMagic = 0x394C5242u; // "BRL9"
-    static constexpr uint32_t kVersion = 41u;  // bump on every layout change
+    // Bump on every layout change. The script tools make the memory longer, so a build with them has a number of its own.
+    static constexpr uint32_t kVersion = 44u
+        ;
     static constexpr int kMaxVertices = 96;
     static constexpr int kMaxEdges = 256;
     // A closed convex polyhedron with V vertices needs 2V-4 face triangles, plus spare room for patches.
@@ -430,6 +432,7 @@ namespace brlive
         // memory, a streamed tree cannot outgrow the address range the level reserved
         uint64_t mipsFileOffset;
     };
+
 
     struct LiveObjectRecord
     {
