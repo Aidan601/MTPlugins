@@ -12,6 +12,7 @@
 #include "../../RadiantPlus/bake_fill.h"
 #include "../../RadiantPlus/bake_export.h"
 #include "../../RadiantPlus/bake_sun.h"
+#include "../../RadiantPlus/bake_probes.h"
 #include "../../RadiantPlus/bake_worldspawn.h"
 #include "../../RadiantPlus/bake_gather.h"
 #include "../../RadiantPlus/bake_tracecache.h"
@@ -258,6 +259,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI BuildPlusLightStart(void*)
         br::bakeworld::Setup(env);
         br::bakeexport::Setup(env);
         br::bakesun::Setup(env, false);
+        br::bakeprobes::Setup(env);
         br::bakefill::Setup(env);
         br::bakegather::Setup(env);
         br::baketrace::Setup(env, dir + L"\\trace_cache");
@@ -287,6 +289,7 @@ namespace
         Log(br::bakeworld::Status().c_str());
         Log(br::bakeexport::Status().c_str());
         Log(br::bakesun::Status().c_str());
+        Log(br::bakeprobes::Status().c_str());
         Log(br::bakefill::Status().c_str());
         Log(br::bakegather::Status().c_str());
         Log(br::baketrace::Status().c_str());

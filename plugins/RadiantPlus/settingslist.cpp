@@ -56,6 +56,8 @@ namespace
         { C, "bake", "world_cache", "1", "Worldspawn search cache", "Large maps start baking sooner: the worldspawn is searched once per bake", "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
         { C, "bake", "export_lean", "1", "Lean light export", "Writes the finished light without extra copies in memory: gigabytes less at the end of a large bake", "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
         { B, "bake", "sun_memory", "1", "Let the sun's work go early", "The sun stage's tables take memory only where used and go once its result is written: gigabytes less through the bounces", "Light bake", A | R, 0, 0, nullptr, nullptr },
+        { B, "bake", "hits_memory", "1", "Free the lost copy of the traced hits", "Radiant packs each probe's traced hits twice and loses the first copy: a gigabyte less through a large map's bounces", "Light bake", A | R, 0, 0, nullptr, nullptr },
+        { B, "bake", "probe_pack", "1", "Probe arrays let go between jobs", "Same light, less memory through the bounces", "Light bake", A | R, 0, 0, nullptr, nullptr },
         { C, "bake", "fill_cache", "1", "Free-space fill neighbour cache", nullptr, "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
         { C, "bake", "fill_fast", "1", "Fast fill plane fits", nullptr, "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
         { C, "bake", "gather_fast", "1", "Fast voxel gather", "Bit-identical, about 30 % faster per bounce", "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
