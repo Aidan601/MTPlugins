@@ -3,7 +3,7 @@
 // the binary, logf/expf are MSVCR110's own.
 #include "bake_gather.h"
 #include <windows.h>
-#include <xmmintrin.h>
+#include <immintrin.h>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -103,21 +103,28 @@ bool BuildFrames(ProbeFrames& pf, const float* m9, uint32_t q, uint32_t rays, co
 }
 
 // ---- hit lookup ------------------------------------------------------------------------------------------------------
-// One bilinear tap: r0 = &texel[y][x], r1 = &texel[y + 1][x] (texels are float4), r1 null = a single texel.
-struct Tap { const float* r0; const float* r1; float w00, w10, w01, w11; };
+// One bilinear tap: r0 = &texel[y][x], r1 = &texel[y + 1][x], r1 null = a single texel. Texels are 4 floats of 32 or 16 bits (bake_halfimages.h).
+struct Tap { const uint8_t* r0; const uint8_t* r1; float w00, w10, w01, w11; bool half; };
 enum : uint8_t { kMiss = 0, kBlack = 1, kHit = 2 };
 struct RayLook { uint8_t kind, levels; float f, gain; Tap t[2]; };   // levels 0: one texel, 1: bilinear, 2: trilinear
 
-inline const float* Level(const uint8_t* cube, uint32_t face, uint32_t level)
+inline const uint8_t* Level(const uint8_t* cube, uint32_t face, uint32_t level, bool& half)
 {
-    return *reinterpret_cast<const float* const*>(cube + 24 * size_t(face + 6 * level));
+    const uint8_t* const* image = reinterpret_cast<const uint8_t* const*>(cube + 24 * size_t(face + 6 * level));   // begin, end, capacity
+    half = image[1] - image[0] == ptrdiff_t(8) << (2 * (8 - level));
+    return image[0];
+}
+inline __m128 Texel(const uint8_t* t, bool half)
+{
+    return half ? _mm_cvtph_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t))) : _mm_loadu_ps(reinterpret_cast<const float*>(t));
 }
 
 // Texel coordinates for one mip level (0x141190700's clamp: first against res - 1.001, then 0).
 inline void MakeTap(const uint8_t* cube, uint32_t face, int level, float u, float v, Tap& t)
 {
     const int res = 256 >> level;
-    const float* tex = Level(cube, face, uint32_t(level));
+    const uint8_t* tex = Level(cube, face, uint32_t(level), t.half);
+    const size_t size = t.half ? 8 : 16;
     if (res == 1) { t.r0 = tex; t.r1 = nullptr; return; }
     const float half = float(res - 1) * 0.5f;
     float X = ((u + 1.0f) * half) + 0.5f, Y = ((v + 1.0f) * half) + 0.5f;
@@ -130,19 +137,26 @@ inline void MakeTap(const uint8_t* cube, uint32_t face, int level, float u, floa
     t.w01 = (1.0f - fx) * fy;
     t.w00 = (1.0f - fy) * (1.0f - fx);
     t.w10 = (1.0f - fy) * fx;
-    t.r0 = tex + 4 * size_t(uint32_t(iy * res + ix));
-    t.r1 = tex + 4 * size_t(uint32_t((iy + 1) * res + ix));
+    t.r0 = tex + size * size_t(uint32_t(iy * res + ix));
+    t.r1 = tex + size * size_t(uint32_t((iy + 1) * res + ix));
     _mm_prefetch(reinterpret_cast<const char*>(t.r0), _MM_HINT_T0);
-    _mm_prefetch(reinterpret_cast<const char*>(t.r0 + 4), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(t.r0 + size), _MM_HINT_T0);
     _mm_prefetch(reinterpret_cast<const char*>(t.r1), _MM_HINT_T0);
-    _mm_prefetch(reinterpret_cast<const char*>(t.r1 + 4), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(t.r1 + size), _MM_HINT_T0);
 }
 
 inline void TapColor(const Tap& t, float c[3])
 {
-    if (!t.r1) { c[0] = t.r0[0]; c[1] = t.r0[1]; c[2] = t.r0[2]; return; }
-    const float* t00 = t.r0; const float* t10 = t.r0 + 4; const float* t01 = t.r1; const float* t11 = t.r1 + 4;
-    for (int k = 0; k < 3; ++k) c[k] = (((t00[k] * t.w00) + (t10[k] * t.w10)) + (t01[k] * t.w01)) + (t11[k] * t.w11);
+    const size_t size = t.half ? 8 : 16;
+    __m128 s = Texel(t.r0, t.half);
+    if (t.r1)
+    {
+        s = _mm_add_ps(_mm_mul_ps(s, _mm_set1_ps(t.w00)), _mm_mul_ps(Texel(t.r0 + size, t.half), _mm_set1_ps(t.w10)));
+        s = _mm_add_ps(s, _mm_mul_ps(Texel(t.r1, t.half), _mm_set1_ps(t.w01)));
+        s = _mm_add_ps(s, _mm_mul_ps(Texel(t.r1 + size, t.half), _mm_set1_ps(t.w11)));
+    }
+    alignas(16) float v[4]; _mm_store_ps(v, s);
+    c[0] = v[0]; c[1] = v[1]; c[2] = v[2];
 }
 
 // Face selection (0x14115D190): major axis, (first, second) in that face's frame.
@@ -206,7 +220,7 @@ inline void Look(const VoxelInputs& in, const Frame& fr, uint32_t j, RayLook& r)
     const uint8_t* cube = data + off_Data_Cube;
     r.kind = kHit;
     r.gain = At<float>(data, off_Data_Intensity);
-    if (!(mip < 8.0f)) { r.levels = 0; r.t[0].r0 = Level(cube, face, 8); r.t[0].r1 = nullptr; return; }
+    if (!(mip < 8.0f)) { r.levels = 0; r.t[0].r0 = Level(cube, face, 8, r.t[0].half); r.t[0].r1 = nullptr; return; }
     if (!(0.0f < mip)) { r.levels = 1; MakeTap(cube, face, 0, u, v, r.t[0]); return; }
     const int lv = int(mip);
     r.levels = 2;
@@ -492,6 +506,17 @@ bool Resolve()
     if (!g_ready) Log("bake: fast gather unavailable (addresses or MSVCR110 logf/expf missing)");
     return g_ready;
 }
+}
+
+void Sample(const uint8_t* images, uint32_t face, float u, float v, float mip, float out[3])
+{
+    Tap t;
+    if (!(mip < 8.0f)) { t.r0 = Level(images, face, 8, t.half); t.r1 = nullptr; return TapColor(t, out); }
+    if (!(0.0f < mip)) { MakeTap(images, face, 0, u, v, t); return TapColor(t, out); }
+    const int level = int(mip); const float f = mip - float(level), g = 1.0f - f; float a[3], b[3];
+    MakeTap(images, face, level, u, v, t); TapColor(t, a);
+    MakeTap(images, face, level + 1, u, v, t); TapColor(t, b);
+    for (int k = 0; k < 3; ++k) out[k] = (a[k] * g) + (b[k] * f);
 }
 
 bool Enabled() { return g_mode.load(std::memory_order_relaxed) != 0; }

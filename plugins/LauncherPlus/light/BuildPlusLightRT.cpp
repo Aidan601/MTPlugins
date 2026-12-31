@@ -13,6 +13,7 @@
 #include "../../RadiantPlus/bake_export.h"
 #include "../../RadiantPlus/bake_sun.h"
 #include "../../RadiantPlus/bake_probes.h"
+#include "../../RadiantPlus/bake_halfimages.h"
 #include "../../RadiantPlus/bake_worldspawn.h"
 #include "../../RadiantPlus/bake_gather.h"
 #include "../../RadiantPlus/bake_tracecache.h"
@@ -262,6 +263,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI BuildPlusLightStart(void*)
         br::bakeprobes::Setup(env);
         br::bakefill::Setup(env);
         br::bakegather::Setup(env);
+        br::halfimages::Setup(env);
         br::baketrace::Setup(env, dir + L"\\trace_cache");
         g_timeline = Get("timeline", "0") == "1";
         g_fastExit = Get("fast_exit", "1") == "1";
@@ -292,6 +294,7 @@ namespace
         Log(br::bakeprobes::Status().c_str());
         Log(br::bakefill::Status().c_str());
         Log(br::bakegather::Status().c_str());
+        Log(br::halfimages::Status().c_str());
         Log(br::baketrace::Status().c_str());
         Log(br::bakell::Status().c_str());
         const size_t cut = summary.find("; gather jobs");

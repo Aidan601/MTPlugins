@@ -9,6 +9,7 @@
 #include "bake_export.h"
 #include "bake_sun.h"
 #include "bake_probes.h"
+#include "bake_halfimages.h"
 #include "bake_worldspawn.h"
 #include "bake_gather.h"
 #include "bake_tracecache.h"
@@ -8086,6 +8087,7 @@ namespace
             rp::Log("bake: %s", br::bakeprobes::Status().c_str());
             rp::Log("bake: %s", br::bakefill::Status().c_str());
             rp::Log("bake: %s", br::bakegather::Status().c_str());
+            rp::Log("bake: %s", br::halfimages::Status().c_str());
             br::bakegather::ClearStats();
             rp::Log("bake: %s", br::baketrace::Status().c_str());
             br::baketrace::ClearStats();
@@ -8920,6 +8922,7 @@ namespace
             br::bakeprobes::Setup(env);
             br::bakefill::Setup(env);
             br::bakegather::Setup(env);
+            br::halfimages::Setup(env);
             br::baketrace::Setup(env, DxvkPluginDir() + L"\\trace_cache");
         }
         SetupPerfV2();
@@ -9845,7 +9848,7 @@ namespace
             if (reply.empty()) reply = "(none)";
             return reply.c_str();
         }
-        if (c == "bake" || c == "bake status") { reply = BakeStatus() + "\n" + br::bakeguide::Summary() + "\n" + br::bakeworld::Status() + "\n" + br::bakeexport::Status() + "\n" + br::bakesun::Status() + "\n" + br::bakeprobes::Status() + "\n" + br::bakefill::Status() + "\n" + br::bakegather::Status() + "\n" + br::baketrace::Status() + "\n" + br::bakell::Status(); return reply.c_str(); }
+        if (c == "bake" || c == "bake status") { reply = BakeStatus() + "\n" + br::bakeguide::Summary() + "\n" + br::bakeworld::Status() + "\n" + br::bakeexport::Status() + "\n" + br::bakesun::Status() + "\n" + br::bakeprobes::Status() + "\n" + br::halfimages::Status() + "\n" + br::bakefill::Status() + "\n" + br::bakegather::Status() + "\n" + br::baketrace::Status() + "\n" + br::bakell::Status(); return reply.c_str(); }
         if (c == "bake guard 0" || c == "bake guard 1")
         {
             if (!g_oToolbarBuild) { reply = "cancel guard unavailable (detours failed)"; return reply.c_str(); }

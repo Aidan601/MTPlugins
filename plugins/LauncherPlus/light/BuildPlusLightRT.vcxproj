@@ -24,6 +24,7 @@
     <ClCompile Include="..\..\RadiantPlus\bake_export.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_sun.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_probes.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\bake_halfimages.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_gather.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_tracecache.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_lowrays.cpp" />

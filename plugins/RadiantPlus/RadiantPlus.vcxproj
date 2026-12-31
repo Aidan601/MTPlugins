@@ -90,6 +90,7 @@ xcopy /y /i /d /e "$(SolutionDir)themes" "$(SolutionDir)build\$(Configuration)\p
     <ClCompile Include="bake_export.cpp" />
     <ClCompile Include="bake_sun.cpp" />
     <ClCompile Include="bake_probes.cpp" />
+    <ClCompile Include="bake_halfimages.cpp" />
     <ClCompile Include="bake_gather.cpp" />
     <ClCompile Include="bake_tracecache.cpp" />
     <ClCompile Include="bake_lowrays.cpp" />
@@ -149,6 +150,7 @@ xcopy /y /i /d /e "$(SolutionDir)themes" "$(SolutionDir)build\$(Configuration)\p
     <ClInclude Include="bake_export.h" />
     <ClInclude Include="bake_sun.h" />
     <ClInclude Include="bake_probes.h" />
+    <ClInclude Include="bake_halfimages.h" />
     <ClInclude Include="bake_gather.h" />
     <ClInclude Include="bake_tracecache.h" />
     <ClInclude Include="bake_lowrays.h" />

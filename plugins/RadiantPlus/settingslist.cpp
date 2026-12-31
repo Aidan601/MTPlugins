@@ -58,6 +58,8 @@ namespace
         { B, "bake", "sun_memory", "1", "Let the sun's work go early", "The sun stage's tables take memory only where used and go once its result is written: gigabytes less through the bounces", "Light bake", A | R, 0, 0, nullptr, nullptr },
         { B, "bake", "hits_memory", "1", "Free the lost copy of the traced hits", "Radiant packs each probe's traced hits twice and loses the first copy: a gigabyte less through a large map's bounces", "Light bake", A | R, 0, 0, nullptr, nullptr },
         { B, "bake", "probe_pack", "1", "Probe arrays let go between jobs", "Same light, less memory through the bounces", "Light bake", A | R, 0, 0, nullptr, nullptr },
+        { C, "bake", "half_images", "1", "Light images in 16 bits", "Same light, half the memory of the probes' images", "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
+        { B, "bake", "share_depth", "1", "Depth pictures held once", "Same light, 1.5 MB less a probe", "Light bake", A | R, 0, 0, nullptr, nullptr },
         { C, "bake", "fill_cache", "1", "Free-space fill neighbour cache", nullptr, "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
         { C, "bake", "fill_fast", "1", "Fast fill plane fits", nullptr, "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
         { C, "bake", "gather_fast", "1", "Fast voxel gather", "Bit-identical, about 30 % faster per bounce", "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
