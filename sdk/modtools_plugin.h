@@ -472,6 +472,111 @@ enum
     MODTOOLS_CAMERA_DOF_BUSY = 5            /* another plugin's request is shown, yours follows when that one is cleared */
 };
 
+/* ---- [Radiant] what the 3D view draws (ForEachRenderInstance, SetHiddenInstances, OnCameraFrame) -------------------- */
+
+enum
+{
+    MODTOOLS_INSTANCE_BRUSH = 1,
+    MODTOOLS_INSTANCE_PATCH = 2,
+    MODTOOLS_INSTANCE_MODEL = 3,                /* an entity drawn as a model, see modelName */
+    MODTOOLS_INSTANCE_ENTITY = 4                /* any other point entity: its box, light, effect or decal */
+};
+
+enum
+{
+    MODTOOLS_INSTANCE_SELECTED = 1,             /* flags: it, or the placed prefab it is in, is selected */
+    MODTOOLS_INSTANCE_HIDDEN = 2,               /* flags: hidden in the editor (hide, layers, filters), so not drawn anyway */
+    MODTOOLS_INSTANCE_OUTER = 4                 /* flags: while a prefab is open, part of the map around it (depth 0, no rootGuid). The user can turn those off */
+};
+
+/* One thing the 3D view can draw, on screen or not. Prefab contents are listed once per placed copy, at every depth.
+ * Pointers are valid inside the callback only. Set by the host, read `size` before a field added later. */
+typedef struct ModToolsRenderInstance
+{
+    uint32_t size;
+    uint32_t kind;                              /* MODTOOLS_INSTANCE_BRUSH, PATCH, MODEL or ENTITY */
+    uint32_t flags;
+    uint32_t depth;                             /* 0 = in the edited file, 1 = inside a placed prefab, 2 = a prefab in that one... */
+    uint64_t id;                                /* for SetHiddenInstances. Never 0 and never reused, ends with the instance or the session */
+    uint64_t key;                               /* a hash of the GUIDs from the outermost prefab down to the brush: the same after a reload */
+    const char* modelName;                      /* xmodel asset name of a MODEL, else "" */
+    float origin[3], forward[3], left[3], up[3];/* placement in the edited file: world = origin + (x * forward + y * left + z * up) * scale */
+    float scale;                                /* modelscale of a MODEL, else 1 */
+    float mins[3], maxs[3];                     /* box of what is drawn, same space as origin (looser in a prefab opened at an angle) */
+    char  brushGuid[40];
+    char  entityGuid[40];                       /* its entity (inside the prefab's file when depth > 0) */
+    char  rootGuid[40];                         /* the placed misc_prefab in the edited file, "" at depth 0 */
+    ModToolsEntity entity;
+    ModToolsBrush brush;
+} ModToolsRenderInstance;
+typedef int (*ModToolsRenderInstanceFn)(const ModToolsRenderInstance* instance, void* user);   /* return 0 to stop */
+
+enum { MODTOOLS_CAMERA_EDITOR = 0, MODTOOLS_CAMERA_GAME_VIEW = 1, MODTOOLS_CAMERA_PROBE_VIEW = 2 };
+
+/* The camera a 3D view frame is about to be drawn with. origin to tanHalfY and tanHalfX are 14 floats in a row,
+ * the layout GetFxCullingView and SetFxCullingViewOverride use. */
+typedef struct ModToolsCameraFrame
+{
+    uint32_t size;
+    uint32_t mode;                              /* MODTOOLS_CAMERA_* */
+    uint64_t frame;                             /* counts the user's camera frames */
+    uint64_t mapRevision;                       /* MapRevision of what this frame draws */
+    float origin[3], forward[3], left[3], up[3];/* camera to world, unit length */
+    float tanHalfY, tanHalfX;                   /* tangents of half the vertical and horizontal field of view */
+    float zNear, zFar;                          /* zFar 0 = no far plane */
+    float viewProjection[16];                   /* clip = (x, y, z, 1) * m, row vector */
+    int   viewport[4];                          /* x, y, width, height of the picture in the pane (16:9 letterbox in game view) */
+    int   paneWidth, paneHeight;
+} ModToolsCameraFrame;
+
+enum { MODTOOLS_HIDE_SELECTED_TOO = 1 };        /* SetHiddenInstances flags */
+
+enum
+{
+    MODTOOLS_HIDDEN_OFF = 0,                    /* nothing to hide */
+    MODTOOLS_HIDDEN_WAITING = 1,                /* accepted, no camera frame has used it yet */
+    MODTOOLS_HIDDEN_ACTIVE = 2,                 /* the last camera frame left them out */
+    MODTOOLS_HIDDEN_STALE = 3                   /* the map changed since: everything is drawn until the next SetHiddenInstances */
+};
+
+typedef struct ModToolsHiddenStatus
+{
+    uint32_t size;                              /* set it to sizeof(ModToolsHiddenStatus) */
+    uint32_t state;                             /* MODTOOLS_HIDDEN_* */
+    uint32_t requested;                         /* ids you gave */
+    uint32_t hidden;                            /* of them left out of the last camera frame */
+    uint32_t keptSelected;                      /* of them drawn because they are selected */
+    uint32_t unknown;                           /* of them no longer in the map */
+} ModToolsHiddenStatus;
+
+/* ---- [Radiant] frozen culling view for map effects (SetFxCullingViewOverride) ----------------------------------------- */
+
+enum
+{
+    MODTOOLS_FX_CULL_SPAWN = 1,                 /* tests: spawn range and spawn frustum radius of an element */
+    MODTOOLS_FX_CULL_BOUNDS = 2,                /* tests: an effect's bounding box against the view frustum */
+    MODTOOLS_FX_CULL_FADE = 4,                  /* tests: fade in and fade out range */
+    MODTOOLS_FX_CULL_ALL = 7
+};
+
+enum
+{
+    MODTOOLS_FX_CULLING_OFF = 0,                /* you have no request (or it ended with the map or the prefab scope) */
+    MODTOOLS_FX_CULLING_WAITING = 1,            /* accepted, effects have not been updated since */
+    MODTOOLS_FX_CULLING_ACTIVE = 2,             /* effects are culled by your view */
+    MODTOOLS_FX_CULLING_UNSUPPORTED = 3,
+    MODTOOLS_FX_CULLING_BUSY = 4                /* another plugin's view is used, yours follows when that one is cleared */
+};
+
+typedef struct ModToolsFxCullingStatus
+{
+    uint32_t size;                              /* set it to sizeof(ModToolsFxCullingStatus) */
+    uint32_t state;                             /* MODTOOLS_FX_CULLING_* */
+    uint64_t steps;                             /* effect updates since the view was set */
+    uint64_t spawnTests, boundsTests, fadeTests;/* tests answered with your view */
+    uint64_t changed;                           /* of them, those the live camera would have answered differently */
+} ModToolsFxCullingStatus;
+
 /* ---- host services: the first argument is always your plugin handle ------------------------ */
 typedef struct ModToolsHostApi
 {
@@ -573,7 +678,9 @@ typedef struct ModToolsHostApi
     /* --- raw access for plugins that know the binary --- */
     /* [Radiant] IDA address of Radiant_modtools.exe -> live address, NULL when the binary does not match (APE: ape->ApeAddress) */
     void* (*RadiantAddress)(ModToolsPlugin* p, uintptr_t idaAddress);
-    int   (*Detour)(ModToolsPlugin* p, void* target, void* detour, void** original);   /* [all] MinHook, removed when you unload */
+    /* [all] MinHook, removed when you unload. Since host 1.4.0 several plugins can detour one function: `original` is then the
+     * next plugin's detour, the last one installed runs first. 0 for your second detour on a target and for the host's own hooks. */
+    int   (*Detour)(ModToolsPlugin* p, void* target, void* detour, void** original);
 
     /* --- later additions (check rp::Has or `size` before calling) --- */
     /* [Radiant] MAIN THREAD: the BrushInst of a brush_t (what SelectBrushInsts wants), NULL if the brush has no instance. */
@@ -707,6 +814,26 @@ typedef struct ModToolsHostApi
     int  (*RegisterSettings)(ModToolsPlugin* p, const ModToolsSetting* settings, size_t count);
     /* [all] MAIN THREAD: open the Plugins window on your settings, e.g. from your own menu. 0 = nothing registered. */
     int  (*ShowSettings)(ModToolsPlugin* p);
+    /* [Radiant] MAIN THREAD (check rp::HasScene): everything the 3D view can draw, as of the last camera frame. Returns the number
+     * of callbacks made. Do not edit the map from the callback. */
+    size_t (*ForEachRenderInstance)(ModToolsPlugin* p, ModToolsRenderInstanceFn fn, void* user);
+    /* [Radiant] MAIN THREAD: a number that changes when an instance is added, removed, moved, reshaped, retextured or gets another model,
+     * by an edit, undo, redo, prefab change, map load or scope change. Selecting and moving the camera do not count. An edit that rebuilds
+     * the entity (a key change) can count although nothing looks different. */
+    uint64_t (*MapRevision)(ModToolsPlugin* p);
+    /* [Radiant] MAIN THREAD: leave these instances out of the user's 3D view (editor and game view). 2D views, shadows, effects thumbnails
+     * and light builds still have them, picking too. The ids are copied and replace your last list, count 0 clears it, so does unloading.
+     * Called from OnCameraFrame it counts for that frame. Pass the mapRevision the ids were chosen for: 0 is returned and nothing is hidden
+     * when the map has changed, and a later change shows everything again. Selected instances stay visible without HIDE_SELECTED_TOO. */
+    int  (*SetHiddenInstances)(ModToolsPlugin* p, const uint64_t* ids, size_t count, uint64_t mapRevision, uint32_t flags);
+    int  (*HiddenInstancesStatus)(ModToolsPlugin* p, ModToolsHiddenStatus* out);   /* returns MODTOOLS_HIDDEN_*, out may be NULL */
+    /* [Radiant] MAIN THREAD: the 3D view's present culling view: origin, forward, left, up, tan(half fovY), tan(half fovX). 0 = no view. */
+    int  (*GetFxCullingView)(ModToolsPlugin* p, float out[14]);
+    /* [Radiant] MAIN THREAD: cull the map's effects by this view instead of the live camera until you clear it (NULL), unload, or the map or
+     * prefab scope changes. Drawing, playback and the FX Browser keep the live camera. `tests` = MODTOOLS_FX_CULL_* or 0 for all.
+     * Returns 1 when accepted, 0 for a view that is not finite, not orthonormal or has no field of view. */
+    int  (*SetFxCullingViewOverride)(ModToolsPlugin* p, const float view[14], uint32_t tests);
+    int  (*FxCullingViewStatus)(ModToolsPlugin* p, ModToolsFxCullingStatus* out);   /* returns MODTOOLS_FX_CULLING_*, out may be NULL */
 } ModToolsHostApi;
 
 /* ---- [APE] Asset Property Editor services: host->ape (NULL in Radiant and the launcher), MAIN THREAD unless noted ------------- */
@@ -803,6 +930,10 @@ typedef struct ModToolsPluginApi
     /* [all] a registered setting was changed in the Plugins window or by "settings <Name> set", after the ini was written.
      * Return 1 when it took effect now, 0 when it needs a restart (the window says so). NULL = every change needs a restart. */
     int  (*OnSettingChanged)(const char* section, const char* key, const char* value);
+
+    /* [Radiant] (host 1.4.0) a frame of the user's 3D view is about to be drawn: the camera is final, nothing was filtered yet.
+     * Choose what to leave out here with SetHiddenInstances. Keep it short, and do not edit the map or move the camera. */
+    void (*OnCameraFrame)(const ModToolsCameraFrame* frame);
 } ModToolsPluginApi;
 
 typedef const ModToolsPluginApi* (*ModToolsPluginEntryFn)(ModToolsPlugin* self, const ModToolsHostApi* host);

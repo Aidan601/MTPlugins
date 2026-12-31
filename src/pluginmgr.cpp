@@ -6,6 +6,9 @@
 #include <string>
 #include <vector>
 #include "pluginmgr.h"
+#include "pluginrows.h"
+#include "screenshots.h"
+#include "newplugins.h"
 #include "plugins.h"
 #include "dock.h"
 #include "qt.h"
@@ -18,48 +21,54 @@
 #include "app.h"
 #include "browse.h"
 #include "update.h"
+#include "bgupdate.h"
 #include "support.h"
 #include "settings.h"
+#include "theme.h"
 
 #pragma comment(lib, "shell32.lib")
 
+// MAP: Escape/Linkify (html), Info + Look (all that is known about a plugin), ListRows (the rows of a tab), Rebuild,
+//      UpdateDetail (right side), On* (buttons), Build (widgets), BuildPluginsMenu, Tick (polls every control)
+
 namespace
 {
+    enum Tab { kInstalled, kBrowse };
+
     bool  g_tried = false;
-    void* g_dialog = nullptr;        // QDialog (the Plugins manager window), hidden between uses
+    void* g_dialog = nullptr;        // QDialog (the Plugins window), hidden between uses
     void* g_root = nullptr;
-    void* g_btnClose = nullptr;
-    void* g_chkShowAll = nullptr;
-    bool  g_showAll = false;         // view filter only
-    void* g_list = nullptr;
-    void* g_detail = nullptr;
-    void* g_btnReload = nullptr; void* g_btnRefresh = nullptr; void* g_btnFolder = nullptr; void* g_btnSettings = nullptr; void* g_btnWebsite = nullptr;
-    void* g_btnUninstall = nullptr;
-    void* g_right = nullptr;         // the settings side, hidden until the Settings button shows it
-    void* g_split = nullptr; void* g_left = nullptr;   // the splitter, and in it the list with the details under it
-    void* g_btnOwnWindow = nullptr;  // for a plugin that lists settings and has a window too
-    bool  g_settingsOpen = false;
-    int   g_grown = 0, g_movedLeft = 0;   // what showing the settings side did to the window
-    void* g_filter = nullptr;
-    void* g_search = nullptr;        // QLineEdit above the list, both views
-    std::string g_searchShown;
-    void* g_pendingClick = nullptr;
-    unsigned g_shownVersion = 0;
-    int   g_shownRow = -1;
-    std::vector<std::string> g_rowNames;
-    std::vector<bool> g_rowChecked;
-    // Browse mode: the public plugin index (browse.cpp)
-    void* g_radInstalled = nullptr; void* g_radBrowse = nullptr; void* g_btnInstall = nullptr;
-    bool  g_browse = false;
-    unsigned g_browseShown = 0;
-    std::vector<std::string> g_browseNames;
-    uint64_t g_lastPoll = 0;
-    bool  g_rebuilding = false;
-    bool  g_useFilter = false;
+    void* g_tabs = nullptr;          // QTabBar: Installed, Browse
+    void* g_search = nullptr;        // QLineEdit above the list
+    void* g_program = nullptr;       // QComboBox: this program or all of them
+    void* g_btnUpdateAll = nullptr;  // above the installed list while there are updates
+    void* g_updateStrip = nullptr;   // the check boxes under the installed list
     void* g_chkUpdates = nullptr;    // "Ask about MTPlugins updates" ([update] check)
-    bool  g_updatesShown = true;
+    void* g_experimentalNote = nullptr;   // a downloaded build and what it waits for
+    void* g_btnUndoBuild = nullptr;       // "Go back to <build>"
+    void* g_chkExperimental = nullptr;    // "Get experimental builds" ([update] experimental)
+    void* g_chkNew = nullptr;              // "Tell me about new plugins" ([update] new_plugins)
+    void* g_menuEntry = nullptr;           // "Plugins" in the menu bar
     void* g_chkPluginUpdates = nullptr;   // "Ask about plugin updates" ([update] plugins)
-    bool  g_pluginUpdatesShown = true;
+    void* g_icon = nullptr; void* g_title = nullptr; void* g_lead = nullptr; void* g_about = nullptr; void* g_pages = nullptr;   // right side: heading, description, facts, About and Settings pages
+    void* g_noSettings = nullptr;    // on the Settings page of a plugin without any
+    void* g_btnMain = nullptr; void* g_btnReload = nullptr; void* g_btnOwnWindow = nullptr; void* g_btnUninstall = nullptr;
+    void* g_status = nullptr; void* g_btnRefresh = nullptr; void* g_btnFolder = nullptr; void* g_btnClose = nullptr;
+    void* g_filter = nullptr;
+
+    int   g_tab = kInstalled;
+    int   g_programShown = 0;
+    std::string g_searchShown;
+    int   g_rowCount = 0;
+    std::string g_shownName;         // the plugin on the right side
+    int   g_shownPage = 0;
+    bool  g_detailDirty = true;
+    unsigned g_shownVersion = 0, g_browseShown = 0;
+    int   g_linkColor = -1;
+    bool  g_updatesShown = true, g_pluginUpdatesShown = true, g_experimentalShown = false, g_newShown = true;
+    std::string g_message, g_note, g_footer;   // browse.cpp's last texts, and the newer of them
+    bool  g_updatingAll = false;
+    uint64_t g_lastPoll = 0, g_lastSettings = 0;
 
     std::string Escape(const std::string& s)
     {
@@ -67,8 +76,12 @@ namespace
         for (char c : s) { if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;"; else if (c == '&') o += "&amp;"; else if (c == '\n') o += "<br>"; else o += c; }
         return o;
     }
-    // light blue: Qt's default link colour is unreadable on the dark window
-    std::string Anchor(const std::string& url, const std::string& text) { return "<a style=\"color:#6cb4ff\" href=\"" + url + "\">" + text + "</a>"; }
+    std::string Color(int rgb) { char c[16]; snprintf(c, sizeof c, "#%06x", unsigned(rgb) & 0xFFFFFF); return c; }
+    std::string Span(int rgb, const std::string& html) { return "<span style=\"color:" + Color(rgb) + "\">" + html + "</span>"; }
+    std::string Anchor(const std::string& url, const std::string& text)
+    {
+        return "<a href=\"" + url + "\">" + (g_linkColor < 0 ? text : Span(g_linkColor, text)) + "</a>";
+    }
 
     // http(s) URLs in already escaped text become links
     std::string Linkify(const std::string& html)
@@ -90,10 +103,7 @@ namespace
     }
     std::string Link(const std::string& url) { return Linkify(Escape(url)); }
 
-    // the list is shown A-Z by the name the user sees, load order is left alone
     bool NameLess(const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) < 0; }
-    const std::string& Shown(const ModToolsPlugin* p) { return p->displayName.empty() ? p->name : p->displayName; }
-    const std::string& Shown(const browse::Entry& e) { return e.displayName.empty() ? e.name : e.displayName; }
 
     std::string Narrow(const std::wstring& w)
     {
@@ -128,469 +138,593 @@ namespace
         return true;
     }
 
-    std::string SearchNote()
+    ModToolsThemeColors Colors()
     {
-        if (g_searchShown.find_first_not_of(" \t") == std::string::npos) return "";
-        return " matching \"" + Escape(g_searchShown) + "\"";
+        ModToolsThemeColors c{};
+        c.size = sizeof c;
+        if (!theme::Colors(c)) { c.dark = 1; c.textDim = 0xa0a0a0; }
+        return c;
     }
 
-    ModToolsPlugin* Selected()
+    // ---- what is known about one plugin ----
+    struct Info
     {
-        if (g_browse) return nullptr;
-        int row = g_list ? qt::ListCurrentRow(g_list) : -1;
-        if (row < 0 || row >= int(g_rowNames.size())) return nullptr;
-        return plugins::Find(g_rowNames[size_t(row)]);
+        std::string name, title, author, version, description, url;
+        uint32_t apps = 0;
+        ModToolsPlugin* p = nullptr;                 // installed
+        bool listed = false;                         // `entry` can be installed or updated here
+        browse::Entry entry;
+        browse::Status status = browse::Status::Installed;
+        bool ours = false;
+        bool Update() const { return listed && p && status == browse::Status::UpdateAvailable; }
+        bool Broken() const { return p && (p->state == ModToolsPlugin::Failed || p->state == ModToolsPlugin::Incompatible); }
+    };
+
+    bool Ours(const std::string& url)
+    {
+        static const char kHome[] = "https://github.com/Aidan601/MTPlugins";
+        const size_t n = sizeof kHome - 1;
+        return _strnicmp(url.c_str(), kHome, n) == 0 && (url.size() == n || url[n] == '/');
     }
 
-    const int kSettingsWidth = 420, kSettingsMin = 320, kListMin = 160;
-
-    bool ListsSettings(ModToolsPlugin* p) { return g_right && p && settings::Has(p); }
-
-    // Widens the window by the settings side and takes the same width back, so the list keeps its size.
-    void OpenSettings(bool open)
+    // Setup's own plugins, for a copy that never ran here and has no catalogue beside it
+    const char* ShippedTitle(const std::string& name)
     {
-        if (!g_right || open == g_settingsOpen) return;
-        g_settingsOpen = open;
-        HWND h = reinterpret_cast<HWND>(qt::WinId(g_dialog));
-        RECT r{};
-        bool sized = h && !IsZoomed(h) && GetWindowRect(h, &r);
-        int lx, ly, list, lh; qt::Geometry(g_left, lx, ly, list, lh);
-        if (!open) qt::SetVisible(g_right, false);
-        if (sized)
+        static const char* const names[][2] = { { "RadiantPlus", "Radiant+" }, { "APEPlus", "APE+" }, { "LauncherPlus", "Launcher+" }, { "TeamCreate", "Team Create" }, { "PlayTest", "Play Test" } };
+        for (auto& n : names) if (_stricmp(n[0], name.c_str()) == 0) return n[1];
+        return nullptr;
+    }
+
+    Info Look(const std::string& name, const std::vector<browse::Entry>& entries)
+    {
+        Info i;
+        i.name = name;
+        i.p = plugins::Find(name);
+        for (const browse::Entry& e : entries)
+            if (!i.listed && _stricmp(e.name.c_str(), name.c_str()) == 0) { i.entry = e; i.listed = true; i.status = browse::StatusOf(e); }
+        browse::Entry known = i.entry;
+        if (!i.listed) browse::Known(name, known);        // a plugin that never ran here has no texts of its own
+        auto pick = [](const std::string& a, const std::string& b) { return a.empty() ? b : a; };
+        const ModToolsPlugin none{};
+        const ModToolsPlugin& p = i.p ? *i.p : none;
+        i.title = pick(p.displayName, pick(known.displayName, ShippedTitle(name) ? ShippedTitle(name) : name));
+        i.author = pick(p.author, known.author);
+        i.version = i.p ? pick(p.version, plugins::InstalledVersion(name)) : known.version;
+        i.description = pick(p.description, known.description);
+        i.url = pick(p.url, known.url);
+        i.apps = i.p && p.apps ? p.apps : known.apps;
+        i.ours = known.bundled || known.official || (i.p && (Ours(i.url) || ShippedTitle(name)));
+        return i;
+    }
+
+    std::string OneLine(std::string s)
+    {
+        for (char& c : s) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        return s;
+    }
+
+    pluginrows::Row MakeRow(const Info& i, const std::string& group)
+    {
+        pluginrows::Row r;
+        r.name = i.name; r.group = group; r.title = i.title; r.icon = browse::Icon(i.name);
+        r.meta = i.version;
+        if (!i.ours && !i.author.empty()) r.meta += (r.meta.empty() ? "by " : "  by ") + i.author;
+        if (i.apps && !(i.apps & uint32_t(app::ApiId()))) r.meta += "  (" + plugins::AppNames(i.apps) + ")";
+        r.line = OneLine(i.description);
+        if (i.Broken()) { r.line = std::string(plugins::StateName(i.p->state)) + (i.p->error.empty() ? "" : ": " + OneLine(i.p->error)); r.tone = pluginrows::Tone::Bad; }
+        else if (i.Update())
         {
-            int x = r.left, w = r.right - r.left, cx, cy, cw, ch;
-            qt::Geometry(g_dialog, cx, cy, cw, ch);      // the size without the frame
-            if (open)
-            {
-                MONITORINFO mi{ sizeof mi };
-                RECT a = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi) ? mi.rcWork : r;
-                g_grown = (std::max)(0, (std::min)(kSettingsWidth, int(a.right - a.left) - w));
-                g_movedLeft = (std::min)((std::max)(0, x + w + g_grown - int(a.right)), (std::max)(0, x - int(a.left)));
-                x -= g_movedLeft; cw += g_grown;
-            }
-            else { x += g_movedLeft; cw -= g_grown; }
-            // through Qt: it undoes a SetWindowPos made while the window is hidden
-            qt::Resize(g_dialog, cw, ch);
-            if (g_movedLeft) qt::Move(g_dialog, x, r.top);
+            r.line = "Version " + i.entry.version + " is available" + (i.entry.changes.empty() ? "" : ": " + OneLine(i.entry.changes));
+            r.tone = pluginrows::Tone::Warn;
         }
-        if (!open) { g_grown = g_movedLeft = 0; return; }
-        qt::SetVisible(g_right, true);
-        int settingsWidth = (std::max)(kSettingsMin, g_grown);      // the list keeps its width when the window could grow
-        qt::SplitterSetSizes(g_split, (std::max)(kListMin, list + g_grown - settingsWidth), settingsWidth);
+        else if (i.listed && !i.p && i.status == browse::Status::Incompatible) { r.line = browse::StatusName(i.status); r.tone = pluginrows::Tone::Bad; }
+        if (i.Update()) r.action = "Update";
+        else if (i.listed && !i.p && i.status == browse::Status::NotInstalled) r.action = "Install";
+        if (g_tab == kInstalled && i.p) { r.checkable = true; r.checked = i.p->enabled; r.faded = !i.p->enabled; }
+        return r;
     }
 
-    // The settings side and its button for the selected plugin (null = none).
-    void SyncSettings(ModToolsPlugin* p)
+    const char* kProgramNames[] = { nullptr, "Radiant", "APE", "Launcher", "All programs" };     // [0] is this program
+
+    bool ForProgram(const Info& i)
     {
-        bool lists = ListsSettings(p), window = p && p->state == ModToolsPlugin::Loaded && p->api.OnSettings;
-        if (!lists) OpenSettings(false);
-        settings::Select(g_settingsOpen ? p : nullptr);
-        qt::SetToolTip(g_btnSettings, !p ? "Select a plugin first" : lists ? "Show or hide the selected plugin's settings" : window ? "Open the selected plugin's own window" :
-                                      p->state != ModToolsPlugin::Loaded ? "No settings known for this plugin. If it has any, they show here once it has run" : "This plugin has no settings here");
-        qt::SetEnabled(g_btnSettings, lists || window);
-        if (g_btnOwnWindow) qt::SetVisible(g_btnOwnWindow, lists && window);
+        static const uint32_t masks[] = { 0, MODTOOLS_APP_RADIANT, MODTOOLS_APP_APE, MODTOOLS_APP_LAUNCHER };
+        if (g_programShown == 4) return true;
+        if (!i.apps) return true;                    // failed or never probed: keep it in sight
+        return (i.apps & (g_programShown == 0 ? uint32_t(app::ApiId()) : masks[g_programShown])) != 0;
     }
 
-    void UpdateDetail()
+    std::vector<pluginrows::Row> ListRows(size_t& updates)
     {
-        ModToolsPlugin* p = Selected();
-        if (!p)
-        {
-            std::string note = browse::UninstallNote("");
-            qt::SetLabelText(g_detail, ("<b>" + std::to_string(g_rowNames.size()) + " plugin(s) shown</b>" + SearchNote() + " in " + Escape(Narrow(plugins::Root())) + "<br>Use Show all plugins to manage other applications. Enabled states are shared." +
-                                        (note.empty() ? "" : "<br><span style=\"color:#e0c060\">" + Escape(note) + "</span>")).c_str());
-            qt::SetEnabled(g_btnReload, false); qt::SetEnabled(g_btnWebsite, false); qt::SetEnabled(g_btnUninstall, false);
-            SyncSettings(nullptr);
-            return;
-        }
-        std::string col = p->state == ModToolsPlugin::Loaded ? "#7fd67f" : (p->state == ModToolsPlugin::Failed || p->state == ModToolsPlugin::Incompatible) ? "#ff7070" : "#d0d0d0";
-        if (p->state == ModToolsPlugin::OtherApp) col = "#a0a0a0";
-        std::string t = "<b>" + Escape(p->displayName.empty() ? p->name : p->displayName) + "</b>" + (p->version.empty() ? "" : " " + Escape(p->version)) + (p->author.empty() ? "" : " by " + Escape(p->author));
-        t += "<br><span style=\"color:" + col + "\">" + plugins::StateName(p->state) + (p->error.empty() ? "" : ": " + Escape(p->error)) + "</span>";
-        if (!p->description.empty()) t += "<br>" + Link(p->description);
-        t += "<br>Runs in: " + Escape(plugins::AppNames(p->apps)) + ". Shared: " + (p->enabled ? "enabled" : "disabled");
-        if (!p->url.empty()) t += "<br>Website: " + Link(p->url);
-        t += "<br><span style=\"color:#909090\">" + Escape(Narrow(p->dllPath)) + "</span>";
-        std::string note = browse::UninstallNote(p->name);
-        if (!note.empty()) t += "<br><span style=\"color:#e0c060\">" + Escape(note) + "</span>";
-        qt::SetLabelText(g_detail, t.c_str());
-        qt::SetEnabled(g_btnUninstall, !browse::Installing());
-        qt::SetEnabled(g_btnReload, p->enabled && plugins::ForThisEditor(p));
-        qt::SetEnabled(g_btnWebsite, !p->url.empty());
-        SyncSettings(p);
-    }
-
-    bool SelectedEntry(browse::Entry& out)
-    {
-        int row = g_list ? qt::ListCurrentRow(g_list) : -1;
-        if (!g_browse || row < 0 || row >= int(g_browseNames.size())) return false;
-        for (const browse::Entry& e : browse::Entries()) if (e.name == g_browseNames[size_t(row)]) { out = e; return true; }
-        return false;
-    }
-
-    std::string BrowseMessageHtml()
-    {
-        std::string m = browse::Message();
-        return m.empty() ? "" : "<br><span style=\"color:#e0c060\">" + Escape(m) + "</span>";
-    }
-
-    void UpdateDetailBrowse()
-    {
-        browse::Entry e;
-        qt::SetEnabled(g_btnRefresh, !browse::Loading());
-        if (!SelectedEntry(e))
-        {
-            std::string t = "<b>" + std::to_string(g_browseNames.size()) + " plugin(s) shown</b>" + SearchNote() + ": the public plugin list, and MTPlugins' own plugins "
-                            "that were left out in Setup. Anyone can add theirs to the list: see "
-                            + Anchor("https://github.com/Aidan601/MTPlugins-Index", "github.com/Aidan601/MTPlugins-Index") + "." + BrowseMessageHtml();
-            qt::SetLabelText(g_detail, t.c_str());
-            qt::SetEnabled(g_btnInstall, false); qt::SetEnabled(g_btnWebsite, false);
-            qt::SetButtonText(g_btnInstall, "Install");
-            return;
-        }
-        browse::Status st = browse::StatusOf(e);
-        std::string col = st == browse::Status::Installed ? "#7fd67f" : st == browse::Status::UpdateAvailable ? "#e0c060" : st == browse::Status::Incompatible ? "#ff7070" : "#d0d0d0";
-        std::string t = "<b>" + Escape(e.displayName) + "</b>" + (e.version.empty() ? "" : " " + Escape(e.version)) + (e.author.empty() ? "" : " by " + Escape(e.author));
-        t += "<br><span style=\"color:" + col + "\">" + browse::StatusName(st) + "</span>";
-        std::string mine = plugins::InstalledVersion(e.name);
-        if (st == browse::Status::UpdateAvailable && !mine.empty()) t += " (you have " + Escape(mine) + ")";
-        if (st == browse::Status::Modified) t += "<br>Your copy" + (mine.empty() ? std::string() : " (" + Escape(mine) + ")") + " differs from the list but is not older, so it is not offered as an update. Reinstall replaces it with the list's version.";
-        if (!e.changes.empty() && st != browse::Status::Installed) t += "<br>Changes: " + Link(e.changes);
-        if (!e.description.empty()) t += "<br>" + Link(e.description);
-        t += "<br>Runs in: " + Escape(plugins::AppNames(e.apps)) + (e.bundled ? "." : ". Files: " + std::to_string(e.files.size()));
-        if (!e.url.empty()) t += "<br>Website: " + Link(e.url);
-        if (e.bundled) t += "<br><span style=\"color:#909090\">Comes with MTPlugins: Install has MTPlugins Setup add it, nothing is downloaded.</span>";
-        else t += "<br><span style=\"color:#909090\">Plugins run inside the editor with full access to your PC. Only install plugins from authors you trust.</span>";
-        t += BrowseMessageHtml();
-        qt::SetLabelText(g_detail, t.c_str());
-        qt::SetButtonText(g_btnInstall, st == browse::Status::UpdateAvailable ? "Update" : st == browse::Status::Installed || st == browse::Status::Modified ? "Reinstall" : "Install");
-        qt::SetEnabled(g_btnInstall, st != browse::Status::Incompatible && !browse::Installing());
-        qt::SetEnabled(g_btnWebsite, !e.url.empty());
-    }
-
-    void RebuildBrowse()
-    {
-        g_rebuilding = true;
-        browse::Entry sel;
-        std::string keep = SelectedEntry(sel) ? sel.name : "";
-        qt::ListClear(g_list);
-        g_browseNames.clear();
-        int row = 0, keepRow = -1;
-        std::vector<browse::Entry> entries = browse::Entries();
-        // MTPlugins' own entries stay ahead of the community list
-        std::stable_sort(entries.begin(), entries.end(), [](const browse::Entry& a, const browse::Entry& b) {
-            bool ao = a.bundled || a.official, bo = b.bundled || b.official;
-            return ao != bo ? ao : NameLess(Shown(a), Shown(b));
-        });
+        const std::vector<browse::Entry> entries = browse::Entries();
+        std::vector<Info> infos;
+        updates = 0;
         for (const browse::Entry& e : entries)
         {
-            if (!g_showAll && !(e.apps & uint32_t(app::ApiId()))) continue;
-            if (!Matches({ e.name, e.displayName, e.author, e.description, plugins::AppNames(e.apps), browse::StatusName(browse::StatusOf(e)) })) continue;
-            std::string label = e.displayName + (e.version.empty() ? "" : "  " + e.version) + (e.author.empty() ? "" : "  by " + e.author) +
-                                "    [" + plugins::AppNames(e.apps) + "]    " + browse::StatusName(browse::StatusOf(e)) + (e.bundled || e.official ? " (comes with MTPlugins)" : "");
-            qt::ListAdd(g_list, label.c_str());
-            if (!e.description.empty()) qt::ListSetItemToolTip(g_list, row, e.description.c_str());
-            g_browseNames.push_back(e.name);
-            if (e.name == keep) keepRow = row;
-            ++row;
+            Info i = Look(e.name, entries);
+            updates += i.Update();
+            if (g_tab == kBrowse && !e.official) infos.push_back(std::move(i));
         }
-        qt::ListSetCurrentRow(g_list, keepRow);
-        g_browseShown = browse::Version();
-        g_shownVersion = plugins::Version();
-        g_shownRow = qt::ListCurrentRow(g_list);
-        g_rebuilding = false;
-        UpdateDetailBrowse();
+        if (g_tab == kInstalled) for (ModToolsPlugin* p : plugins::All()) infos.push_back(Look(p->name, entries));
+
+        static const char* groups[2][4] = { { "Updates available", "MTPlugins", "Other authors", "" }, { "New", "MTPlugins", "Plugin list", "Already installed" } };
+        auto rank = [](const Info& i) { return g_tab == kInstalled ? (i.Update() ? 0 : i.ours ? 1 : 2) : i.p ? 3 : newplugins::IsNew(i.name) ? 0 : i.ours ? 1 : 2; };
+        std::stable_sort(infos.begin(), infos.end(), [&](const Info& a, const Info& b) { return rank(a) != rank(b) ? rank(a) < rank(b) : NameLess(a.title, b.title); });
+        std::vector<pluginrows::Row> rows;
+        for (const Info& i : infos)
+        {
+            if (!ForProgram(i) && !(g_tab == kInstalled && i.Update())) continue;      // an update shows whichever program it is for
+            if (!Matches({ i.name, i.title, i.author, i.description, plugins::AppNames(i.apps), i.p ? plugins::StateName(i.p->state) : browse::StatusName(i.status) })) continue;
+            rows.push_back(MakeRow(i, groups[g_tab][rank(i)]));
+        }
+        return rows;
     }
 
-    void ApplyMode()
+    void SetFooter()
     {
-        if (!g_browse) qt::SetVisible(g_btnInstall, false);      // before the others show, or all of them together widen the window
-        for (void* b : { g_btnReload, g_btnFolder, g_btnSettings, g_btnUninstall }) qt::SetVisible(b, !g_browse);
-        if (g_browse) SyncSettings(nullptr);
-        qt::SetVisible(g_btnInstall, g_browse);
-        qt::SetEnabled(g_btnRefresh, true);
-        qt::SetToolTip(g_btnRefresh, g_browse ? "Download the plugin list again" : "Look for new plugins in the plugins folder");
-        qt::SetToolTip(g_chkShowAll, g_browse ? "Include plugins for the other editors and the launcher" : "Include plugins for Launcher, APE and Radiant. This changes only the list, not enabled states.");
+        const std::string message = browse::Message(), note = browse::UninstallNote();
+        if (message != g_message) g_footer = g_message = message;
+        if (browse::Loaded() && !browse::Loading() && message.find("in the list") != std::string::npos && g_footer == message) g_footer.clear();
+        if (note != g_note) g_footer = g_note = note;
+        int on = 0, all = 0;
+        for (ModToolsPlugin* p : plugins::All()) { ++all; on += p->enabled; }
+        std::string text = std::to_string(all) + " installed, " + std::to_string(on) + " enabled";
+        if (!g_footer.empty()) text += ".  " + g_footer;
+        qt::SetLabelText(g_status, Escape(text).c_str());
     }
 
     void Rebuild()
     {
-        if (g_browse) { RebuildBrowse(); return; }
-        g_rebuilding = true;
-        ModToolsPlugin* selected = Selected();
-        std::string keep = selected ? selected->name : "";
-        qt::ListClear(g_list);
-        g_rowNames.clear(); g_rowChecked.clear();
-        int row = 0;
-        int keepRow = -1;
-        std::vector<ModToolsPlugin*> all = plugins::All();
-        std::stable_sort(all.begin(), all.end(), [](const ModToolsPlugin* a, const ModToolsPlugin* b) { return NameLess(Shown(a), Shown(b)); });
-        for (ModToolsPlugin* p : all)
-        {
-            // keep unknown/failed probes visible, hide known foreign apps
-            if (!g_showAll && !plugins::ForThisEditor(p)) continue;
-            if (!Matches({ p->name, p->displayName, p->author, p->description, plugins::AppNames(p->apps), plugins::StateName(p->state) })) continue;
-            std::string label = Shown(p) + (p->version.empty() ? "" : "  " + p->version) + "    [" + plugins::AppNames(p->apps) + "]";
-            // the checkbox already says Loaded/Disabled
-            if (p->state != ModToolsPlugin::Loaded && p->state != ModToolsPlugin::Disabled) label += std::string("    ") + plugins::StateName(p->state);
-            qt::ListAdd(g_list, label.c_str());
-            qt::ListSetItemCheckable(g_list, row, true);
-            qt::ListSetItemChecked(g_list, row, p->enabled);
-            if (!p->error.empty()) qt::ListSetItemToolTip(g_list, row, p->error.c_str());
-            g_rowNames.push_back(p->name); g_rowChecked.push_back(p->enabled);
-            if (p->name == keep) keepRow = row;
-            ++row;
-        }
-        qt::ListSetCurrentRow(g_list, keepRow);
-        g_shownVersion = plugins::Version();
-        g_shownRow = qt::ListCurrentRow(g_list);
-        g_rebuilding = false;
-        UpdateDetail();
+        g_shownVersion = plugins::Version(); g_browseShown = browse::Version();
+        size_t updates = 0;
+        const std::vector<pluginrows::Row> rows = ListRows(updates);
+        g_rowCount = int(rows.size());
+        pluginrows::Set(rows);
+        const bool busy = browse::Installing() || browse::QueueBusy();
+        pluginrows::EnableActions(!busy);
+        qt::TabBarSetText(g_tabs, kInstalled, updates ? ("Installed (" + std::to_string(updates) + ")").c_str() : "Installed");
+        qt::SetVisible(g_btnUpdateAll, g_tab == kInstalled && updates);
+        qt::SetEnabled(g_btnUpdateAll, !busy);
+        qt::SetEnabled(g_btnRefresh, !browse::Loading());
+        SetFooter();
+        g_detailDirty = true;
     }
+
+    // ---- right side ----
+    std::string Fact(const char* key, const std::string& html, int dim)
+    {
+        return "<tr><td style=\"padding-right:12px; padding-bottom:3px\">" + Span(dim, key) + "</td><td style=\"padding-bottom:3px\">" + html + "</td></tr>";
+    }
+
+    void ShowEmpty()
+    {
+        std::string t;
+        if (g_searchShown.find_first_not_of(" \t") != std::string::npos) t = "No plugin matches \"" + Escape(g_searchShown) + "\"." + (g_programShown == 4 ? "" : " Choose All programs beside the search box to look further.");
+        else if (g_tab == kBrowse && browse::Loading()) t = "Loading the plugin list...";
+        else t = g_tab == kBrowse ? "Nothing to list for this program." : "No plugins here yet. The Browse tab lists what you can install.";
+        qt::SetLabelText(g_title, "");
+        pluginrows::ShowIcon(g_icon, nullptr, 0);
+        qt::SetVisible(g_lead, false);
+        screenshots::Show("", "");
+        qt::SetLabelText(g_about, t.c_str());
+        for (void* b : { g_btnMain, g_btnReload, g_btnOwnWindow, g_btnUninstall }) qt::SetVisible(b, false);
+        g_shownPage = qt::TabCurrent(g_pages);
+        settings::Select(nullptr);
+        qt::SetLabelText(g_noSettings, "");
+        qt::SetToolTip(g_btnFolder, Narrow(plugins::Root()).c_str());
+    }
+
+    void UpdateDetail()
+    {
+        g_detailDirty = false;
+        const std::string name = pluginrows::Current();
+        g_shownName = name;
+        if (name.empty()) { ShowEmpty(); return; }
+        const Info i = Look(name, browse::Entries());
+        const ModToolsThemeColors c = Colors();
+        const int dim = int(c.textDim), good = c.dark ? 0x7fd67f : 0x26692b, warn = c.dark ? 0xe0c060 : 0x7a5600, bad = c.dark ? 0xff8a8a : 0xb3261e;
+
+        pluginrows::ShowIcon(g_icon, browse::Icon(name), 48);
+        qt::SetLabelText(g_title, ("<span style=\"font-size:x-large; font-weight:bold\">" + Escape(i.title) + "</span>" +
+                                   (i.author.empty() ? "" : "<br>" + Span(dim, "by " + Escape(i.author)))).c_str());
+
+        std::string state;
+        if (i.Broken()) state = Span(bad, std::string(plugins::StateName(i.p->state)) + (i.p->error.empty() ? "" : ": " + Escape(i.p->error)));
+        else if (i.p && i.p->state == ModToolsPlugin::Loaded) state = Span(good, "Enabled and running");
+        else if (i.p && !i.p->enabled) state = "Disabled";
+        else if (i.p) state = i.p->state == ModToolsPlugin::OtherApp ? "Enabled, runs in " + Escape(plugins::AppNames(i.apps)) : plugins::StateName(i.p->state);
+        else state = i.status == browse::Status::Incompatible ? Span(bad, browse::StatusName(i.status)) : "Not installed";
+
+        std::string t;
+        if (!i.description.empty()) t += "<p>" + Link(i.description) + "</p>";
+        if (i.Update() || (i.listed && !i.p && !i.entry.changes.empty()))
+            t += "<p><b>New in " + Escape(i.entry.version) + "</b><br>" + (i.entry.changes.empty() ? "The list has no notes for this version." : Link(i.entry.changes)) + "</p>";
+        qt::SetLabelText(g_lead, t.c_str());
+        qt::SetVisible(g_lead, !t.empty());
+        screenshots::Show(name, i.title);
+        t = "<table style=\"margin-top:8px\" cellspacing=\"0\" cellpadding=\"0\">" + Fact("State", state, dim);
+        if (!i.version.empty()) t += Fact("Version", Escape(i.version) + (i.Update() ? Span(warn, " (newest is " + Escape(i.entry.version) + ")") : ""), dim);
+        t += Fact("Runs in", Escape(plugins::AppNames(i.apps)), dim);
+        if (!i.url.empty()) t += Fact("Website", Link(i.url), dim);
+        t += "</table>";
+        if (i.listed && i.p && i.status == browse::Status::Modified)
+            t += "<p>Your copy differs from the plugin list but is not older, so it is not offered as an update. Reinstall replaces it with the list's version.</p>";
+        if (i.listed && !i.p)
+            t += "<p>" + Span(dim, i.entry.bundled ? "Comes with MTPlugins: MTPlugins Setup adds it, nothing is downloaded."
+                                                   : "Plugins run inside the editor with full access to your PC. Only install plugins from authors you trust.") + "</p>";
+        if (g_tab == kBrowse)
+            t += "<p>" + Span(dim, "Anyone can add a plugin to the list: ") + Anchor("https://github.com/Aidan601/MTPlugins-Index", "how to submit yours") + "</p>";
+        qt::SetLabelText(g_about, t.c_str());
+
+        const bool busy = browse::Installing() || browse::QueueBusy();
+        const bool again = g_tab == kBrowse && i.listed && i.p && !i.Update() && i.status != browse::Status::Incompatible;
+        const bool fresh = i.listed && !i.p && i.status != browse::Status::Incompatible;
+        qt::SetVisible(g_btnMain, i.Update() || again || fresh);
+        qt::SetButtonText(g_btnMain, i.Update() ? ("Update to " + i.entry.version).c_str() : again ? "Reinstall" : "Install");
+        qt::SetEnabled(g_btnMain, !busy);
+        qt::SetVisible(g_btnReload, i.p != nullptr);
+        qt::SetEnabled(g_btnReload, i.p && i.p->enabled && plugins::ForThisEditor(i.p));
+        qt::SetVisible(g_btnOwnWindow, i.p && i.p->state == ModToolsPlugin::Loaded && i.p->api.OnSettings);
+        qt::SetVisible(g_btnUninstall, i.p != nullptr);
+        qt::SetEnabled(g_btnUninstall, !busy);
+        qt::SetToolTip(g_btnFolder, Narrow(i.p ? i.p->dir : plugins::Root()).c_str());
+
+        const bool lists = settings::Has(i.p);
+        g_shownPage = qt::TabCurrent(g_pages);
+        settings::Select(lists && g_shownPage == 1 ? i.p : nullptr);
+        qt::SetVisible(g_noSettings, !lists);
+        qt::SetLabelText(g_noSettings, !i.p ? "Settings show here once the plugin is installed." : i.p->api.OnSettings && i.p->state == ModToolsPlugin::Loaded
+                                           ? "This plugin lists no settings here. Open window shows its own." : "This plugin lists no settings here.");
+    }
+
+    ModToolsPlugin* Selected() { return plugins::Find(pluginrows::Current()); }
 
     void SaveGeometry()
     {
         if (!g_dialog) return;
         int x, y, w, h; qt::Geometry(g_dialog, x, y, w, h);
-        w -= g_grown; x += g_movedLeft;      // the next open starts without the settings side
         if (w < 100 || h < 100) return;
         wchar_t buf[128]; _snwprintf_s(buf, _TRUNCATE, L"%d %d %d %d", x, y, w, h);
-        WritePrivateProfileStringW(L"window", L"plugins_dialog", buf, Cfg().iniPath.c_str());
+        WritePrivateProfileStringW(L"window", L"plugins_window", buf, Cfg().iniPath.c_str());
     }
     bool LoadGeometry(int& x, int& y, int& w, int& h)
     {
         wchar_t buf[128] = {};
-        GetPrivateProfileStringW(L"window", L"plugins_dialog", L"", buf, 128, Cfg().iniPath.c_str());
+        GetPrivateProfileStringW(L"window", L"plugins_window", L"", buf, 128, Cfg().iniPath.c_str());
         if (swscanf_s(buf, L"%d %d %d %d", &x, &y, &w, &h) != 4 || w < 100 || h < 100) return false;
         // keep it on a monitor that exists
         RECT r{ x, y, x + w, y + h };
         return MonitorFromRect(&r, MONITOR_DEFAULTTONULL) != nullptr;
     }
-    void OnClose(void*) { pluginmgr::Toggle(); }
     void OnReload(void*) { if (ModToolsPlugin* p = Selected()) { plugins::Reload(p); Rebuild(); } }
 
-    // Browse always shows the newest plugin list: downloaded again on every switch to it and every open in it
+    // Downloaded on every open and every switch to Browse, so updates and new plugins show.
     void RefreshList()
     {
-        if (!browse::Loading() && !browse::Installing()) browse::Refresh();
+        if (!browse::Loading() && !browse::Installing() && !browse::QueueBusy()) browse::Refresh();
     }
 
     void OnRefresh(void*)
     {
-        if (g_browse) browse::Refresh(); else plugins::Rescan();
+        if (g_tab == kInstalled) plugins::Rescan();
+        RefreshList();                            // the installed list shows updates
         Rebuild();
     }
-    void OnInstall(void*)
+
+    int Ask(const std::string& text, const wchar_t* title, unsigned flags)
     {
-        browse::Entry e;
-        if (!SelectedEntry(e) || browse::Installing()) return;
+        int n = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+        std::wstring w(n ? n - 1 : 0, L'\0');
+        if (n) MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, &w[0], n);
+        return MessageBoxW(reinterpret_cast<HWND>(qt::WinId(g_dialog)), w.c_str(), title, flags);
+    }
+
+    void Install(const std::string& name)
+    {
+        const Info i = Look(name, browse::Entries());
+        const browse::Entry& e = i.entry;
+        if (!i.listed || browse::Installing() || browse::QueueBusy()) return;
         const browse::File* dll = nullptr;
         for (const browse::File& f : e.files) if (_stricmp(f.path.c_str(), (e.name + ".dll").c_str()) == 0) dll = &f;
         std::string from = dll ? dll->url : "";
         size_t cut = from.find('/', from.find("://") == std::string::npos ? 0 : from.find("://") + 3);
         if (cut != std::string::npos) from = from.substr(0, cut);
-        std::string q = "Install " + e.displayName + (e.version.empty() ? "" : " " + e.version) + (e.author.empty() ? "" : " by " + e.author) + "?\n\n"
+        const std::string verb = i.Update() ? "Update " : i.p ? "Reinstall " : "Install ";
+        std::string q = verb + i.title + (e.version.empty() ? "" : (i.Update() ? " to " : " ") + e.version) + (e.author.empty() ? "" : " by " + e.author) + "?\n\n"
                         "Downloaded from: " + from + " (" + std::to_string(e.files.size()) + " file(s), each checked against the plugin list's SHA-256)\n\n"
                         "Plugins run inside the editor with full access to your PC. Only install plugins from authors you trust.";
         if (e.official)
-            q = "Update " + e.displayName + " to " + e.version + "?\n\nIt comes with MTPlugins. Downloaded from: " + from + " (" + std::to_string(e.files.size()) +
+            q = "Update " + i.title + " to " + e.version + "?\n\nIt comes with MTPlugins. Downloaded from: " + from + " (" + std::to_string(e.files.size()) +
                 " file(s), each checked against its SHA-256). Your settings are kept.";
         // one of ours that Setup left out: the kept Setup adds it (browse::StartSetup)
         if (e.bundled)
-            q = "Install " + e.displayName + "?\n\nIt comes with MTPlugins. MTPlugins Setup adds it: Windows may ask for permission, and the editors can stay open." +
+            q = "Install " + i.title + "?\n\nIt comes with MTPlugins. MTPlugins Setup adds it: Windows may ask for permission, and the editors can stay open." +
                 (e.note.empty() ? "" : "\n\n" + e.note);
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, q.c_str(), -1, nullptr, 0);
-        std::wstring wq(wlen ? wlen - 1 : 0, L'\0');
-        if (wlen) MultiByteToWideChar(CP_UTF8, 0, q.c_str(), -1, &wq[0], wlen);
-        HWND owner = reinterpret_cast<HWND>(qt::WinId(g_dialog));
-        if (MessageBoxW(owner, wq.c_str(), e.official ? L"Update plugin" : L"Install plugin", e.bundled || e.official ? MB_OKCANCEL | MB_ICONQUESTION : MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
-        browse::Install(e.name);
+        const bool known = e.bundled || e.official;
+        if (Ask(q, i.p ? L"Update plugin" : L"Install plugin", known ? MB_OKCANCEL | MB_ICONQUESTION : MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
+        browse::Install(name);
         Rebuild();
     }
+
+    bool g_askingExperimental = false;     // the poll goes on while the box is open
+    bool AskExperimental()
+    {
+        g_askingExperimental = true;
+        const int r = Ask("Experimental builds give you an early look at new features. They are still being tested, so expect some bugs.\n\n"
+                          "Found one? Let us know with Plugins > Report a problem.\n\nTurn on experimental builds?", L"Experimental builds", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        g_askingExperimental = false;
+        return r == IDYES;
+    }
+
+    void UpdateExperimental()
+    {
+        if (!g_experimentalNote) return;
+        static std::string shown = "-";
+        const std::string note = update::ExperimentalNote(), before = bgupdate::GoingBack() ? "" : bgupdate::Previous();
+        if (note + "|" + before == shown) return;
+        shown = note + "|" + before;
+        qt::SetLabelText(g_experimentalNote, note.c_str());
+        qt::SetVisible(g_experimentalNote, !note.empty());
+        qt::SetButtonText(g_btnUndoBuild, ("Go back to " + before).c_str());
+        qt::SetVisible(g_btnUndoBuild, !before.empty());
+    }
+    void OnUndoBuild(void*) { update::GoBackOneBuild(); }
+    void OnBack(void*) { update::GoBackToStable(); }
+    void OnMain(void*) { Install(pluginrows::Current()); }
+
+    void OnUpdateAll(void*)
+    {
+        std::vector<std::string> names;
+        std::string list;
+        for (const browse::Entry& e : browse::Updates())
+        {
+            names.push_back(e.name);
+            const std::string have = plugins::InstalledVersion(e.name);
+            list += "\n    " + (e.displayName.empty() ? e.name : e.displayName) + "  " + (have.empty() ? "" : have + " to ") + e.version + (e.author.empty() ? "" : "  by " + e.author);
+        }
+        if (names.empty() || browse::Installing() || browse::QueueBusy()) return;
+        if (Ask("Update " + std::to_string(names.size()) + " plugin(s)?\n" + list + "\n\nEvery file is checked against the plugin list's SHA-256. Your settings are kept.\n\n"
+                "Plugins run inside the editor with full access to your PC. Only update plugins from authors you trust.", L"Update plugins", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+        g_updatingAll = true;
+        browse::InstallAll(names);
+        Rebuild();
+    }
+
     void OnUninstall(void*)
     {
         ModToolsPlugin* p = Selected();
         if (!p) return;
-        std::string name = p->displayName.empty() ? p->name : p->displayName;
         bool loose = _wcsicmp(p->dir.c_str(), plugins::Root().c_str()) == 0;
-        std::string q = "Uninstall " + name + (p->version.empty() ? "" : " " + p->version) + "?\n\n" +
+        std::string q = "Uninstall " + (p->displayName.empty() ? p->name : p->displayName) + (p->version.empty() ? "" : " " + p->version) + "?\n\n" +
                         (loose ? "Its file " + Narrow(p->dllPath) + " and its settings are deleted."
                                : "Its folder " + Narrow(p->dir) + " is deleted, settings included.") +
                         "\n\nRadiant, APE or the launcher may still have it loaded: they keep it until they restart.";
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, q.c_str(), -1, nullptr, 0);
-        std::wstring wq(wlen ? wlen - 1 : 0, L'\0');
-        if (wlen) MultiByteToWideChar(CP_UTF8, 0, q.c_str(), -1, &wq[0], wlen);
-        HWND owner = reinterpret_cast<HWND>(qt::WinId(g_dialog));
-        if (MessageBoxW(owner, wq.c_str(), L"Uninstall plugin", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
-        browse::Uninstall(p->name);
+        const std::string name = p->name;
+        if (Ask(q, L"Uninstall plugin", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) return;
+        browse::Uninstall(name);
         Rebuild();
     }
     void OnFolder(void*)
     {
-        ModToolsPlugin* p = Selected();
+        ModToolsPlugin* p = g_dialog && pluginmgr::Visible() ? Selected() : nullptr;
         std::wstring dir = p ? p->dir : plugins::Root();
         CreateDirectoryW(plugins::Root().c_str(), nullptr);
         ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
-    void OpenOwnWindow(void*)
+    void OnOwnWindow(void*)
     {
         ModToolsPlugin* p = Selected();
         if (p && p->state == ModToolsPlugin::Loaded && p->api.OnSettings) plugins::Call(p, "OnSettings", [](void* a) { reinterpret_cast<void (*)(void)>(a)(); }, reinterpret_cast<void*>(p->api.OnSettings));
     }
-    void OnSettings(void*)
-    {
-        ModToolsPlugin* p = Selected();
-        if (!ListsSettings(p)) { OpenOwnWindow(nullptr); return; }
-        OpenSettings(!g_settingsOpen);
-        SyncSettings(p);
-    }
-    void OnWebsite(void*)
-    {
-        std::string url;
-        browse::Entry e;
-        if (g_browse) { if (SelectedEntry(e)) url = e.url; }       // browse.cpp keeps only plain https addresses
-        else if (ModToolsPlugin* p = Selected()) url = p->url;     // SafeUrl keeps it to a plain http(s) address
-        if (url.empty()) return;
-        std::wstring u(url.begin(), url.end());
-        ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    }
+    void OnClose(void*) { pluginmgr::Toggle(); }
     void SlotThunk(void* user, void**) { reinterpret_cast<void (*)(void*)>(user)(nullptr); }
 
     bool OnEvent(void*, void* w, int type)
     {
-        if (type == 3 /* MouseButtonRelease */ && (w == g_btnReload || w == g_btnRefresh || w == g_btnFolder || w == g_btnSettings || w == g_btnOwnWindow || w == g_btnWebsite || w == g_btnInstall || w == g_btnClose) && qt::IsDown(w) && qt::CursorInside(w))
-            g_pendingClick = w;
+        if (type == 18 /* Hide */ && w == g_dialog) screenshots::Hide();
         if (type == 18 /* Hide */ && w == g_dialog) SaveGeometry();     // closed with the title bar, Esc or Toggle
         return false;
     }
 
-    void Wire(void* button, void (*fn)(void*))
+    void* Button(const char* text, void* parent, void (*fn)(void*), const char* tip)
     {
-        if (!g_useFilter && qt::Connect(button, qt::Signal::ButtonClicked, SlotThunk, reinterpret_cast<void*>(fn))) return;
-        if (!g_useFilter) { g_useFilter = true; LOG("pluginmgr: signal connection unavailable, using the event filter for clicks"); }
-        if (!g_filter) g_filter = qt::MakeEventFilter(OnEvent, nullptr);
-        qt::InstallFilter(button, g_filter);
+        void* b = qt::PushButton(text, parent);
+        qt::NoAutoDefault(b);
+        if (tip) qt::SetToolTip(b, tip);
+        if (!qt::Connect(b, qt::Signal::ButtonClicked, SlotThunk, reinterpret_cast<void*>(fn))) LOG("pluginmgr: '%s' cannot be connected", text);
+        return b;
     }
 
-    void Build()
+    void* BuildLeft()
     {
-        void* mw = dock::MainWindowWidget();
-        g_dialog = qt::Dialog((std::string("Plugins - ") + app::Name()).c_str(), mw);
+        void* left = qt::Widget(nullptr);
+        void* box = qt::VBox(left);
+        qt::LayoutMargins(box, 0, 0, 0, 0);
+        qt::LayoutSpacing(box, 6);
+        void* top = qt::HBox();
+        g_search = qt::LineEdit("", left);
+        qt::SetObjectName(g_search, "PluginsSearch");
+        qt::SetPlaceholder(g_search, "Search plugins");
+        qt::SetToolTip(g_search, "Show only plugins whose name, author, description, program or state contain every word typed here");
+        g_program = qt::ComboBox(left);
+        qt::SetObjectName(g_program, "PluginsProgram");
+        qt::SetToolTip(g_program, "Which program's plugins are listed. This changes only the list, not what is enabled.");
+        kProgramNames[0] = app::Name();
+        for (int i = 0; i < 5; ++i) if (i == 0 || strcmp(kProgramNames[i], app::Name()) != 0) qt::ComboAdd(g_program, kProgramNames[i]);
+        qt::SetMinimumSize(g_program, 125, 0);
+        qt::BoxAddWidget(top, g_search, 1);
+        qt::BoxAddWidget(top, g_program);
+        qt::BoxAddLayout(box, top);
+        void* all = qt::HBox();
+        g_btnUpdateAll = Button("Update all", left, OnUpdateAll, "Install every update listed here, one after another");
+        qt::BoxAddWidget(all, g_btnUpdateAll);
+        qt::BoxAddStretch(all);
+        qt::BoxAddLayout(box, all);
+        qt::SetVisible(g_btnUpdateAll, false);
+        void* list = pluginrows::Build(left);
+        if (!list) return nullptr;
+        qt::BoxAddWidget(box, list, 1);
+
+        g_updateStrip = qt::Widget(left);
+        void* strip = qt::VBox(g_updateStrip);
+        qt::LayoutMargins(strip, 0, 0, 0, 0);
+        g_chkPluginUpdates = qt::CheckBox("Ask about plugin updates", g_updateStrip);
+        qt::SetObjectName(g_chkPluginUpdates, "PluginsAskPluginUpdates");
+        qt::SetToolTip(g_chkPluginUpdates, "When the launcher or an editor starts, offer to update the plugins you installed from the plugin list "
+                                           "when it has a newer version. Shared by the launcher and both editors.");
+        g_chkUpdates = qt::CheckBox("Ask about MTPlugins updates", g_updateStrip);
+        qt::SetObjectName(g_chkUpdates, "PluginsAskUpdates");
+        qt::SetToolTip(g_chkUpdates, "When the Mod Tools Launcher starts, look for a newer MTPlugins release on GitHub and offer to install it. "
+                                     "Shared by the launcher and both editors.");
+        qt::BoxAddWidget(strip, g_chkPluginUpdates);
+        g_chkNew = qt::CheckBox("Tell me about new plugins", g_updateStrip);
+        qt::SetObjectName(g_chkNew, "PluginsTellNew");
+        qt::SetToolTip(g_chkNew, "When the plugin list has plugins you have not seen, show how many in the menu bar and on the Browse tab. "
+                                 "Nothing pops up. Shared by the launcher and both editors.");
+        qt::BoxAddWidget(strip, g_chkNew);
+        g_chkExperimental = qt::CheckBox("Get experimental builds", g_updateStrip);
+        qt::SetObjectName(g_chkExperimental, "PluginsExperimental");
+        qt::SetToolTip(g_chkExperimental, "Also offer test builds of MTPlugins with the newest changes, before they are in a release. They can have bugs: "
+                                          "report them with Plugins > Report a problem. Shared by the launcher and both editors.");
+        qt::BoxAddWidget(strip, g_chkUpdates);
+        qt::BoxAddWidget(strip, g_chkExperimental);
+        if (update::ExperimentalBuild())
+        {
+            g_experimentalNote = qt::Label("", g_updateStrip);
+            qt::SetWordWrap(g_experimentalNote, true);
+            qt::BoxAddWidget(strip, g_experimentalNote);
+            void* back = qt::HBox();
+            g_btnUndoBuild = Button("Go back one build", g_updateStrip, OnUndoBuild, "Put the experimental build before this one back");
+            qt::BoxAddWidget(back, g_btnUndoBuild);
+            qt::BoxAddWidget(back, Button("Go back to stable", g_updateStrip, OnBack, "Install the latest MTPlugins release over this experimental build and stop getting experimental builds"));
+            qt::BoxAddStretch(back);
+            qt::BoxAddLayout(strip, back);
+        }
+        qt::BoxAddWidget(box, g_updateStrip);
+        return left;
+    }
+
+    void* BuildRight()
+    {
+        void* right = qt::Widget(nullptr);
+        void* box = qt::VBox(right);
+        qt::LayoutMargins(box, 6, 0, 0, 0);
+        qt::LayoutSpacing(box, 8);
+        void* head = qt::HBox();
+        qt::LayoutSpacing(head, 10);
+        g_icon = qt::Label("", right);
+        g_title = qt::Label("", right);
+        qt::SetWordWrap(g_title, true);
+        qt::BoxAddWidget(head, g_icon);
+        qt::BoxAddWidget(head, g_title, 1);
+        qt::BoxAddLayout(box, head);
+        void* row = qt::HBox();
+        g_btnMain = Button("Install", right, OnMain, "Download the plugin, check every file against the plugin list, and load it");
+        g_btnReload = Button("Reload", right, OnReload, "Unload and load the plugin again (after replacing its DLL)");
+        g_btnOwnWindow = Button("Open window", right, OnOwnWindow, "Open the plugin's own window");
+        g_btnUninstall = Button("Uninstall", right, OnUninstall, "Unload the plugin and delete its folder, settings included");
+        for (void* b : { g_btnMain, g_btnReload, g_btnOwnWindow, g_btnUninstall }) { qt::BoxAddWidget(row, b); qt::SetVisible(b, false); }
+        qt::BoxAddStretch(row);
+        qt::BoxAddLayout(box, row);
+
+        g_pages = qt::TabWidget(right);
+        void* text = qt::Widget(nullptr);
+        void* textBox = qt::VBox(text);
+        qt::LayoutMargins(textBox, 10, 4, 10, 8);
+        g_lead = qt::Label("", text);
+        qt::SetWordWrap(g_lead, true);
+        qt::SetMinimumSize(g_lead, 1, 0);
+        qt::BoxAddWidget(textBox, g_lead);
+        qt::LayoutSpacing(textBox, 10);
+        if (void* strip = screenshots::BuildStrip(text, g_dialog)) qt::BoxAddWidget(textBox, strip);
+        g_about = qt::Label("", text);
+        qt::SetWordWrap(g_about, true);
+        qt::SetMinimumSize(g_about, 1, 0);
+        qt::BoxAddWidget(textBox, g_about);
+        qt::BoxAddStretch(textBox);
+        qt::TabAdd(g_pages, qt::ScrollArea(text, nullptr), "About");
+        void* set = qt::Widget(nullptr);
+        void* setBox = qt::VBox(set);
+        qt::LayoutMargins(setBox, 8, 8, 8, 8);
+        g_noSettings = qt::Label("", set);
+        qt::SetWordWrap(g_noSettings, true);
+        qt::BoxAddWidget(setBox, g_noSettings);
+        if (void* panel = settings::BuildPanel(set)) qt::BoxAddWidget(setBox, panel, 1000);     // all of the height, the stretch below is for the label alone
+        qt::BoxAddStretch(setBox);
+        qt::TabAdd(g_pages, set, "Settings");
+        qt::BoxAddWidget(box, g_pages, 1);
+        return right;
+    }
+
+    bool Build()
+    {
+        if (!qt::PanelBound()) return false;
+        g_dialog = qt::Dialog((std::string("Plugins - ") + app::Name()).c_str(), dock::MainWindowWidget());
         void* outer = qt::VBox(g_dialog);
         qt::LayoutMargins(outer, 0, 0, 0, 0);
         g_root = qt::Widget(g_dialog);
         qt::BoxAddWidget(outer, g_root, 1);
         void* main = qt::VBox(g_root);
         qt::LayoutMargins(main, 8, 8, 8, 8);
-        qt::LayoutSpacing(main, 6);
+        qt::LayoutSpacing(main, 8);
 
-        void* top = qt::HBox();
-        g_radInstalled = qt::RadioButton("Installed", g_root);
-        g_radBrowse = qt::RadioButton("Browse plugins", g_root);
-        qt::SetToolTip(g_radBrowse, "Every plugin in the public plugin list, including other people's; install or update with one click");
-        qt::SetChecked(g_radInstalled, true);
-        g_chkShowAll = qt::CheckBox("Show all plugins", g_root);
-        qt::SetObjectName(g_chkShowAll, "PluginsShowAll");
-        qt::SetChecked(g_chkShowAll, false);
-        qt::BoxAddWidget(top, g_radInstalled);
-        qt::BoxAddWidget(top, g_radBrowse);
-        g_search = qt::LineEdit("", g_root);
-        qt::SetObjectName(g_search, "PluginsSearch");
-        qt::SetPlaceholder(g_search, "Search plugins");
-        qt::SetToolTip(g_search, "Show only plugins whose name, author, description, editors or state contain every word typed here");
-        qt::BoxAddWidget(top, g_search, 1);
-        qt::BoxAddWidget(top, g_chkShowAll);
-        qt::BoxAddLayout(main, top);
+        g_tabs = qt::TabBar(g_root);
+        qt::SetObjectName(g_tabs, "PluginsTabs");
+        for (const char* t : { "Installed", "Browse" }) qt::TabBarAdd(g_tabs, t);
+        qt::BoxAddWidget(main, g_tabs);
 
-        // the list over the selected plugin's details, beside them the settings side (hidden until asked for)
-        void* split = g_split = qt::PanelBound() ? qt::Splitter(true, g_root) : nullptr;
-        void* left = split ? (g_left = qt::Widget(nullptr)) : g_root;
-        g_list = qt::ListWidget(left);
-        qt::SetObjectName(g_list, "PluginsList");
-        qt::SetMinimumHeight(g_list, 80);
-        g_detail = qt::Label("", left);
-        qt::SetWordWrap(g_detail, true);
-        if (split)
-        {
-            void* lbox = qt::VBox(left);
-            qt::LayoutMargins(lbox, 0, 0, 0, 0);
-            qt::BoxAddWidget(lbox, g_list, 1);
-            qt::BoxAddWidget(lbox, g_detail);
-            qt::SetMinimumSize(g_detail, 1, 0);       // a long path must not keep the divider from moving
-            g_right = qt::Widget(nullptr);
-            void* rbox = qt::VBox(g_right);
-            qt::LayoutMargins(rbox, 6, 0, 0, 0);
-            g_btnOwnWindow = qt::PushButton("Open its window", g_right);
-            qt::SetToolTip(g_btnOwnWindow, "Open the selected plugin's own window");
-            void* own = qt::HBox();
-            qt::BoxAddWidget(own, g_btnOwnWindow);
-            qt::BoxAddStretch(own);
-            qt::BoxAddLayout(rbox, own);
-            if (void* panel = settings::BuildPanel(g_right)) qt::BoxAddWidget(rbox, panel, 1);
-            qt::SetMinimumSize(left, kListMin, 0);
-            qt::SetMinimumSize(g_right, kSettingsMin, 0);
-            qt::SplitterAdd(split, left, 0);          // the settings side takes the width added for it
-            qt::SplitterAdd(split, g_right, 1);
-            qt::SetVisible(g_right, false);
-            qt::BoxAddWidget(main, split, 1);
-        }
-        else
-        {
-            qt::BoxAddWidget(main, g_list, 1);
-            qt::BoxAddWidget(main, g_detail);
-        }
+        void* left = BuildLeft();
+        if (!left) { g_dialog = nullptr; return false; }
+        void* right = BuildRight();
+        void* split = qt::Splitter(true, g_root);
+        qt::SetMinimumSize(left, 300, 0);
+        qt::SetMinimumSize(right, 340, 0);
+        qt::SplitterAdd(split, left, 1);
+        qt::SplitterAdd(split, right, 1);
+        qt::BoxAddWidget(main, split, 1);
 
-        g_chkUpdates = qt::CheckBox("Ask about MTPlugins updates", g_root);
-        qt::SetObjectName(g_chkUpdates, "PluginsAskUpdates");
-        qt::SetToolTip(g_chkUpdates, "When the Mod Tools Launcher starts, look for a newer MTPlugins release on GitHub and offer to install it. "
-                                     "Shared by the launcher and both editors.");
-        g_updatesShown = update::Enabled();
-        qt::SetChecked(g_chkUpdates, g_updatesShown);
-        g_chkPluginUpdates = qt::CheckBox("Ask about plugin updates", g_root);
-        qt::SetObjectName(g_chkPluginUpdates, "PluginsAskPluginUpdates");
-        qt::SetToolTip(g_chkPluginUpdates, "When the launcher or an editor starts, offer to update the plugins you installed from Browse plugins "
-                                           "when the plugin list has a newer version. Shared by the launcher and both editors.");
-        g_pluginUpdatesShown = update::PluginsEnabled();
-        qt::SetChecked(g_chkPluginUpdates, g_pluginUpdatesShown);
-        void* asks = qt::HBox();
-        qt::BoxAddWidget(asks, g_chkUpdates);
-        qt::BoxAddWidget(asks, g_chkPluginUpdates);
-        qt::BoxAddStretch(asks);
-        qt::BoxAddLayout(main, asks);
+        void* foot = qt::HBox();
+        g_status = qt::Label("", g_root);
+        qt::SetWordWrap(g_status, true);
+        qt::SetMinimumSize(g_status, 1, 0);
+        g_btnRefresh = Button("Refresh", g_root, OnRefresh, "Look for new plugins and updates");
+        g_btnFolder = Button("Open folder", g_root, OnFolder, nullptr);
+        g_btnClose = Button("Close", g_root, OnClose, nullptr);
+        qt::BoxAddWidget(foot, g_status, 1);
+        for (void* b : { g_btnRefresh, g_btnFolder, g_btnClose }) qt::BoxAddWidget(foot, b);
+        qt::BoxAddLayout(main, foot);
 
-        void* buttons = qt::HBox();
-        g_btnReload = qt::PushButton("Reload", g_root);
-        qt::SetToolTip(g_btnReload, "Unload and load the selected plugin again (after replacing its DLL)");
-        g_btnRefresh = qt::PushButton("Refresh", g_root);
-        qt::SetToolTip(g_btnRefresh, "Look for new plugins in the plugins folder");
-        g_btnFolder = qt::PushButton("Open folder", g_root);
-        g_btnSettings = qt::PushButton("Settings", g_root);
-        g_btnUninstall = qt::PushButton("Uninstall", g_root);
-        qt::SetToolTip(g_btnUninstall, "Unload the selected plugin and delete its folder, settings included");
-        g_btnInstall = qt::PushButton("Install", g_root);
-        qt::SetToolTip(g_btnInstall, "Download the selected plugin, check every file against the plugin list, and load it");
-        g_btnWebsite = qt::PushButton("Website", g_root);
-        qt::SetToolTip(g_btnWebsite, "Open the selected plugin's project page (its GitHub page) in the browser");
-        g_btnClose = qt::PushButton("Close", g_root);
-        for (void* b : { g_btnInstall, g_btnReload, g_btnRefresh, g_btnFolder, g_btnSettings, g_btnUninstall, g_btnWebsite }) qt::BoxAddWidget(buttons, b);
-        qt::BoxAddStretch(buttons);
-        qt::BoxAddWidget(buttons, g_btnClose);
-        qt::BoxAddLayout(main, buttons);
-
-        Wire(g_btnReload, OnReload); Wire(g_btnRefresh, OnRefresh); Wire(g_btnFolder, OnFolder); Wire(g_btnSettings, OnSettings); if (g_btnOwnWindow) Wire(g_btnOwnWindow, OpenOwnWindow); Wire(g_btnWebsite, OnWebsite); Wire(g_btnInstall, OnInstall); Wire(g_btnUninstall, OnUninstall); Wire(g_btnClose, OnClose);
-        ApplyMode();
-        if (!g_filter) g_filter = qt::MakeEventFilter(OnEvent, nullptr);
+        qt::SetMinimumSize(g_dialog, 720, 420);
+        g_filter = qt::MakeEventFilter(OnEvent, nullptr);
         qt::InstallFilter(g_dialog, g_filter);      // remembers the geometry on close
 
         int x, y, w, h;
         if (LoadGeometry(x, y, w, h)) { qt::Resize(g_dialog, w, h); qt::Move(g_dialog, x, y); }
         else
         {
-            w = 560; h = 440;
-            RECT r{}; HWND main = mt::MainWindow();
-            if (main && GetWindowRect(main, &r)) qt::Move(g_dialog, (r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
+            w = 900; h = 580;
+            RECT r{}; HWND top = mt::MainWindow();
+            if (top && GetWindowRect(top, &r)) qt::Move(g_dialog, (r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
             qt::Resize(g_dialog, w, h);
         }
+        qt::SplitterSetSizes(split, w * 53 / 100, w * 47 / 100);
+        return true;
+    }
+
+    void SetTab(int tab)
+    {
+        g_tab = tab;
+        qt::TabBarSetCurrent(g_tabs, tab);
+        qt::SetVisible(g_updateStrip, tab == kInstalled);
+        if (tab == kInstalled) plugins::Rescan(); else RefreshList();
+        Rebuild();
+    }
+
+    void SetProgram(int index)       // the drop-down leaves out this program's second mention
+    {
+        const std::string text = qt::ComboItemText(g_program, index);
+        g_programShown = 0;
+        for (int i = 1; index > 0 && i < 5; ++i) if (text == kProgramNames[i]) g_programShown = i;
     }
 
     void HotkeyToggle(void*) { pluginmgr::Toggle(); }
@@ -611,6 +745,7 @@ namespace
         if (!bar) return;
         void* menu = qt::AddMenu(bar, "Plugins");
         if (!menu) return;
+        g_menuEntry = qt::MenuAction(menu);
         void* a0 = qt::Action("Plugins... (Ctrl+Shift+P)", menu); qt::AddAction(menu, a0); qt::Connect(a0, qt::Signal::ActionTriggered, MenuThunk, reinterpret_cast<void*>(MenuShow));
         void* a1 = qt::Action("Open plugins folder", menu); qt::AddAction(menu, a1); qt::Connect(a1, qt::Signal::ActionTriggered, MenuThunk, reinterpret_cast<void*>(MenuFolder));
         qt::MenuAddSeparator(menu);
@@ -633,73 +768,84 @@ namespace pluginmgr
             g_tried = true;
             if (qt::Bind())
             {
-                Build();
+                if (Build()) LOG("pluginmgr: Plugins dialog created (0x%p)", g_dialog);
+                else LOG("pluginmgr: no Plugins window (Qt widgets missing), plugins still load");
                 BuildPluginsMenu();
-                LOG("pluginmgr: Plugins dialog created (0x%p)", g_dialog);
             }
             else LOG("pluginmgr: Qt unavailable; no Plugins window (plugins still load)");
             ui::RegisterHotkey(nullptr, 'P', MODTOOLS_MOD_CTRL | MODTOOLS_MOD_SHIFT, HotkeyToggle, nullptr);
             // plugins are loaded once the main window exists, so their panes join the layout in a stable order
             plugins::Init();
-            if (g_dialog) Rebuild();
             update::StartupCheck();      // plugin updates in every app, the release in the launcher or an editor when no app checked in the last day
             return;
         }
         update::Tick();              // update question and installer start, window or not
         if (!g_dialog) return;
-        if (g_pendingClick)
-        {
-            void* w = g_pendingClick; g_pendingClick = nullptr;
-            if (w == g_btnReload) OnReload(nullptr); else if (w == g_btnRefresh) OnRefresh(nullptr); else if (w == g_btnFolder) OnFolder(nullptr); else if (w == g_btnSettings) OnSettings(nullptr); else if (w == g_btnOwnWindow) OpenOwnWindow(nullptr); else if (w == g_btnWebsite) OnWebsite(nullptr); else if (w == g_btnInstall) OnInstall(nullptr); else if (w == g_btnClose) OnClose(nullptr);
-        }
         browse::Tick();              // moves a verified download into place, window or not
+        if (g_updatingAll && !browse::QueueBusy())
+        {
+            g_updatingAll = false;
+            std::string report;
+            for (const std::string& line : browse::TakeQueueReport()) report += (report.empty() ? "" : "  ") + line;
+            g_message = browse::Message();         // the report replaces the last item's own message
+            if (!report.empty()) g_footer = report;
+            g_shownVersion = 0;
+        }
+        if (newplugins::Tick(Visible() && g_tab == kBrowse))
+        {
+            const int n = newplugins::Count();
+            const std::string count = n ? " (" + std::to_string(n) + " new)" : "";
+            qt::TabBarSetText(g_tabs, kBrowse, ("Browse" + count).c_str());
+            if (g_menuEntry) qt::SetActionText(g_menuEntry, ("Plugins" + count).c_str());
+            g_shownVersion = 0;      // the rows change groups
+        }
         if (!Visible()) return;      // nothing to keep current while hidden
-        uint64_t now = GetTickCount64();
-        if (now - g_lastPoll < 200) return;
+        const uint64_t now = GetTickCount64();
+        if (now - g_lastPoll < 50) return;
         g_lastPoll = now;
-        if (!g_browse) settings::Tick();
-        bool browseMode = qt::IsChecked(g_radBrowse);
-        std::string search = qt::EditText(g_search);
-        if (search != g_searchShown) { g_searchShown = search; Rebuild(); return; }      // the 200 ms poll debounces typing
-        bool askUpdates = qt::IsChecked(g_chkUpdates);
+
+        std::string name;
+        if (pluginrows::TakeAction(name)) { pluginrows::Select(name); Install(name); return; }
+        bool on = false;
+        if (pluginrows::TakeToggle(name, on)) { if (ModToolsPlugin* p = plugins::Find(name)) plugins::SetEnabled(p, on); Rebuild(); return; }
+        const int tab = qt::TabBarCurrent(g_tabs);
+        if (tab >= 0 && tab != g_tab) { SetTab(tab); return; }
+
+        const bool askUpdates = qt::IsChecked(g_chkUpdates), askPlugins = qt::IsChecked(g_chkPluginUpdates);
         if (askUpdates != g_updatesShown) { g_updatesShown = askUpdates; update::SetEnabled(askUpdates); }
-        bool askPlugins = qt::IsChecked(g_chkPluginUpdates);
+        const bool experimental = qt::IsChecked(g_chkExperimental);
+        if (experimental != g_experimentalShown)
+        {
+            g_experimentalShown = experimental;
+            if (!experimental || AskExperimental()) update::SetExperimental(experimental);
+            else { g_experimentalShown = false; qt::SetChecked(g_chkExperimental, false); }
+        }
+        qt::SetEnabled(g_chkExperimental, askUpdates);
+        const bool tellNew = qt::IsChecked(g_chkNew);
+        if (tellNew != g_newShown) { g_newShown = tellNew; newplugins::SetEnabled(tellNew); }
         if (askPlugins != g_pluginUpdatesShown) { g_pluginUpdatesShown = askPlugins; update::SetPluginsEnabled(askPlugins); }
-        if (browseMode != g_browse)
+
+        const int programBefore = g_programShown;
+        SetProgram(qt::ComboCurrentIndex(g_program));
+        const std::string search = qt::EditText(g_search);
+        if (programBefore != g_programShown || search != g_searchShown || browse::Version() != g_browseShown || plugins::Version() != g_shownVersion)
         {
-            g_browse = browseMode;
-            ApplyMode();
-            if (g_browse) RefreshList(); else plugins::Rescan();
+            g_searchShown = search;
             Rebuild();
-            return;
         }
-        if (g_browse)
+        if (now - g_lastSettings >= 200)
         {
-            bool showAll = qt::IsChecked(g_chkShowAll);
-            if (showAll != g_showAll || browse::Version() != g_browseShown || plugins::Version() != g_shownVersion) { g_showAll = showAll; Rebuild(); return; }
-            int row = qt::ListCurrentRow(g_list);
-            if (row != g_shownRow) { g_shownRow = row; UpdateDetailBrowse(); }
-            return;
+            g_lastSettings = now;
+            pluginrows::RefreshColors();
+            if (!g_askingExperimental && update::Experimental() != g_experimentalShown) { g_experimentalShown = !g_experimentalShown; qt::SetChecked(g_chkExperimental, g_experimentalShown); }   // going back switches it off
+            static uint64_t lastNote = 0;
+            if (now - lastNote >= 1000) { lastNote = now; UpdateExperimental(); }
+            const int link = support::LinkColor() >= 0 ? support::LinkColor() : Colors().dark ? 0x6cb4ff : -1;
+            if (link != g_linkColor) { g_linkColor = link; g_detailDirty = true; }
+            settings::Tick();
         }
-        // check boxes toggled by the user
-        for (size_t i = 0; i < g_rowNames.size(); ++i)
-        {
-            bool checked = qt::ListItemChecked(g_list, int(i));
-            if (checked != g_rowChecked[i])
-            {
-                g_rowChecked[i] = checked;
-                if (ModToolsPlugin* p = plugins::Find(g_rowNames[i])) { plugins::SetEnabled(p, checked); Rebuild(); return; }
-            }
-        }
-        bool showAll = qt::IsChecked(g_chkShowAll);
-        if (showAll != g_showAll || plugins::Version() != g_shownVersion)
-        {
-            g_showAll = showAll;
-            Rebuild();
-            return;
-        }
-        int row = qt::ListCurrentRow(g_list);
-        if (row != g_shownRow) { g_shownRow = row; UpdateDetail(); }
+        if (g_detailDirty || pluginrows::Current() != g_shownName || qt::TabCurrent(g_pages) != g_shownPage) UpdateDetail();
+        screenshots::Tick();
     }
 
     bool Visible() { return g_dialog && qt::IsShown(g_dialog); }
@@ -707,23 +853,31 @@ namespace pluginmgr
     void Show()
     {
         if (!g_dialog) return;
-        if (!Visible()) OpenSettings(false);
         g_updatesShown = update::Enabled();       // another editor may have changed it
         qt::SetChecked(g_chkUpdates, g_updatesShown);
+        g_experimentalShown = update::Experimental();
+        qt::SetChecked(g_chkExperimental, g_experimentalShown);
+        qt::SetEnabled(g_chkExperimental, g_updatesShown);
         g_pluginUpdatesShown = update::PluginsEnabled();
         qt::SetChecked(g_chkPluginUpdates, g_pluginUpdatesShown);
+        g_newShown = newplugins::Enabled();
+        qt::SetChecked(g_chkNew, g_newShown);
+        pluginrows::RefreshColors();
         plugins::Rescan();                        // new plugin folders show (and load) on open
-        if (g_browse) RefreshList();
+        RefreshList();                            // and the updates among them
         Rebuild();
+        UpdateDetail();
+        UpdateExperimental();
         qt::SetVisible(g_dialog, true);
         qt::Raise(g_dialog);
         qt::ActivateWindow(g_dialog);
     }
 
-    void ShowMode(bool browseMode)
+    void ShowTab(const std::string& tab)
     {
         if (!g_dialog) return;
-        qt::SetChecked(browseMode ? g_radBrowse : g_radInstalled, true);   // Tick sees the change and switches
+        const int want = tab == "browse" ? kBrowse : kInstalled;
+        if (want != g_tab) SetTab(want);
         if (!Visible()) Show();
     }
 
@@ -733,20 +887,21 @@ namespace pluginmgr
         qt::SetEditText(g_search, text.c_str());
         g_searchShown = text;
         if (!Visible()) Show(); else Rebuild();
-        return int(g_browse ? g_browseNames.size() : g_rowNames.size());
+        return g_rowCount;
     }
 
     void ShowPlugin(const std::string& name)
     {
         if (!g_dialog) return;
-        if (g_browse) { qt::SetChecked(g_radInstalled, true); g_browse = false; ApplyMode(); }
         qt::SetEditText(g_search, "");
         g_searchShown.clear();
         ModToolsPlugin* target = plugins::Find(name);
-        if (target && !g_showAll && !plugins::ForThisEditor(target)) { qt::SetChecked(g_chkShowAll, true); g_showAll = true; }
+        if (target && !plugins::ForThisEditor(target)) { const int all = qt::ComboCount(g_program) - 1; qt::ComboSetCurrentIndex(g_program, all); SetProgram(all); }
+        if (g_tab != kInstalled) SetTab(kInstalled);
         if (!Visible()) Show(); else Rebuild();
-        for (size_t i = 0; i < g_rowNames.size(); ++i)
-            if (_stricmp(g_rowNames[i].c_str(), name.c_str()) == 0) { qt::ListSetCurrentRow(g_list, int(i)); g_shownRow = int(i); if (ListsSettings(Selected())) OpenSettings(true); UpdateDetail(); break; }
+        pluginrows::Select(name);
+        if (settings::Has(target)) { qt::TabSetCurrent(g_pages, 1); }
+        UpdateDetail();
     }
 
     void Toggle()
@@ -758,7 +913,7 @@ namespace pluginmgr
 
     void Shutdown()
     {
-        if (g_filter) { for (void* b : { g_btnReload, g_btnRefresh, g_btnFolder, g_btnSettings, g_btnOwnWindow, g_btnWebsite, g_btnInstall, g_btnClose, g_dialog }) if (b) qt::RemoveFilter(b, g_filter); }
+        if (g_filter && g_dialog) qt::RemoveFilter(g_dialog, g_filter);
         if (g_dialog) qt::SetVisible(g_dialog, false);
         g_root = nullptr; g_dialog = nullptr;
     }

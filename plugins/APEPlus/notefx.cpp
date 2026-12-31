@@ -18,7 +18,7 @@ namespace ba::notefx
 namespace
 {
     const uintptr_t kOpts = 0x14118D620;         // previewWindowOpts (pointer)
-    const size_t kEntries = 2440, kEntryStride = 1336, kEntryEnabled = 776, kEntryInUse = 777, kEntryHolder = 792;
+    const size_t kEntries = 2440, kEntryStride = 1336, kEntryEnabled = 776, kEntryInUse = 777, kEntryHolder = 792, kEntryParent = 1312, kInstAnim = 104;
     const int kOwner = 1;                        // fx player owner id of this module (the weapon preview is 0)
     const int kFirstAnchor = 8;                  // fx player anchors below this belong to the weapon preview
     const double kLoopFor = 1e9;                 // a looping fx runs until a Stop Fx note or the anim changes, as in game
@@ -30,7 +30,7 @@ namespace
     uint64_t g_played = 0, g_stopped = 0;
     std::vector<std::string> g_told;
 
-    struct Anchor { std::string tag; int id = 0; uint8_t* entry = nullptr; bool missing = false; };
+    struct Anchor { std::string tag; int id = 0; uint8_t* entry = nullptr; bool fromSource = false; float at[3] = {}; };
     std::vector<Anchor> g_anchors;
 
     std::string Lower(std::string s) { for (char& c : s) c = char(tolower(static_cast<unsigned char>(c))); return s; }
@@ -60,16 +60,44 @@ namespace
 
     uint8_t* Entries() { return g_opts && *g_opts ? *g_opts + kEntries : nullptr; }
 
-    // the preview entry whose model has the bone: the preview model first, then the attached ones
+    // the entry whose anim the notes come from: the first with one (a scene's objects start at entry 1)
+    uint8_t* NoteOwner()
+    {
+        __try
+        {
+            uint8_t* e = Entries();
+            for (int i = 0; e && i < 32; ++i, e += kEntryStride)
+            {
+                uint8_t* inst = *reinterpret_cast<uint8_t**>(e + kEntryHolder);
+                if (inst && *reinterpret_cast<void**>(inst + kInstAnim)) return e;
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return Entries();
+    }
+
+    bool AttachedTo(uint8_t* entry, uint8_t* owner)
+    {
+        __try
+        {
+            for (int guard = 0; entry && guard < 32; ++guard) { entry = *reinterpret_cast<uint8_t**>(entry + kEntryParent); if (entry == owner) return true; }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return false;
+    }
+
+    // the preview entry whose model has the bone: the note's own model first, then the ones attached to it
     uint8_t* EntryWithTag(const std::string& tag, ba::fxplayer::Xform& x)
     {
         uint8_t* e = Entries();
-        if (!e) return nullptr;
-        if (ba::previewfix::AnimTagWorld(e, tag.c_str(), x.o)) return e;
+        uint8_t* owner = NoteOwner();
+        if (!e || !owner) return nullptr;
+        if (ba::previewfix::AnimTagWorld(owner, tag.c_str(), x.o)) return owner;
         for (int i = 1; i < 32; ++i)
         {
             uint8_t* entry = e + size_t(i) * kEntryStride;
-            if (!entry[kEntryInUse] || !entry[kEntryEnabled] || !*reinterpret_cast<void**>(entry + kEntryHolder)) continue;
+            if (entry == owner || !entry[kEntryInUse] || !entry[kEntryEnabled] || !*reinterpret_cast<void**>(entry + kEntryHolder)) continue;
+            if (owner != e && !AttachedTo(entry, owner)) continue;   // another object of the scene
             if (ba::previewfix::AnimTagWorld(entry, tag.c_str(), x.o)) return entry;
         }
         return nullptr;
@@ -78,12 +106,22 @@ namespace
     bool Place(Anchor& a)
     {
         ba::fxplayer::Xform x{};
-        if (a.entry && ba::previewfix::AnimTagWorld(a.entry, a.tag.c_str(), x.o)) { ba::fxplayer::SetAnchor(a.id, x); return true; }
-        a.entry = EntryWithTag(a.tag, x);
-        if (a.entry) { ba::fxplayer::SetAnchor(a.id, x); return true; }
-        uint8_t* e = Entries();
-        if (e && ba::previewfix::AnimTagWorld(e, "tag_origin", x.o)) { ba::fxplayer::SetAnchor(a.id, x); return true; }
-        return false;
+        bool ok = a.entry && ba::previewfix::AnimTagWorld(a.entry, a.tag.c_str(), x.o);
+        if (!ok) { a.entry = EntryWithTag(a.tag, x); ok = a.entry != nullptr; }
+        if (!ok)
+        {
+            uint8_t* owner = NoteOwner();
+            a.fromSource = owner && ba::previewfix::AnimTagWorldFromSource(owner, a.tag.c_str(), x.o);
+            ok = a.fromSource || (owner && ba::previewfix::AnimTagWorld(owner, "tag_origin", x.o));
+        }
+        if (ok) { ba::fxplayer::SetAnchor(a.id, x); memcpy(a.at, x.o, sizeof a.at); }
+        return ok;
+    }
+
+    void PlaceAll()
+    {
+        if (!g_ready || g_anchors.empty() || !ba::fxplayer::Active()) return;
+        for (Anchor& a : g_anchors) Place(a);
     }
 
     // one anchor per bone, placed now; an unknown bone plays at the model's origin with a note
@@ -93,11 +131,10 @@ namespace
         for (Anchor& a : g_anchors) if (a.tag == tag) { Place(a); return a.id; }
         if (kFirstAnchor + int(g_anchors.size()) >= ba::fxplayer::kAnchors) { Say("more than " + std::to_string(ba::fxplayer::kAnchors - kFirstAnchor) + " bones with fx, the rest play at the origin"); return kFirstAnchor; }
         Anchor a; a.tag = tag; a.id = kFirstAnchor + int(g_anchors.size());
-        ba::fxplayer::Xform x{};
-        a.entry = EntryWithTag(tag, x);
-        if (!a.entry && tag != "tag_origin") { a.missing = true; Say("bone " + tagIn + " is not on the preview model or an attached one, the fx plays at the origin"); }
+        Place(a);
+        if (!a.entry && tag != "tag_origin")
+            Say("bone " + tagIn + " is not on the preview model or an attached one, " + (a.fromSource ? "the fx follows the anim's Model File" : "the fx plays at the origin"));
         g_anchors.push_back(a);
-        Place(g_anchors.back());
         return a.id;
     }
 
@@ -115,6 +152,7 @@ void Install()
     g_on = rp::ConfigGetBool("notefx", "enabled", true);
     if (rp::Ape()) g_opts = static_cast<uint8_t**>(rp::Ape()->ApeAddress(rp::self, kOpts));
     ba::fxplayer::SetSoundSink(&FxSound);
+    ba::previewfix::SetPosedCallback(&PlaceAll);   // before the frame is presented, so the fx sit on this frame's pose
     if (g_on) g_ready = ba::weaponpreview::EnsureFx();
     rp::Log("notefx: %s%s%s", g_on ? "on" : "off", g_on && !g_ready ? ", fx player NOT installed" : "", g_opts ? "" : ", preview globals NOT found");
 }
@@ -178,12 +216,12 @@ void Pause(bool paused)
 
 void AfterFrame()
 {
-    if (!g_ready || g_anchors.empty() || !ba::fxplayer::Active()) return;
-    for (Anchor& a : g_anchors) Place(a);
+    PlaceAll();
 }
 
 void Shutdown()
 {
+    ba::previewfix::SetPosedCallback(nullptr);
     StopAll();
     g_told.clear();
 }
@@ -226,7 +264,8 @@ bool Command(const std::string& c, std::string& reply)
     reply = buf;
     for (const Anchor& a : g_anchors)
     {
-        snprintf(buf, sizeof buf, "  anchor %d %s entry %p%s\n", a.id, a.tag.c_str(), (void*)a.entry, a.missing ? " (bone missing, origin)" : "");
+        snprintf(buf, sizeof buf, "  anchor %d %s entry %p%s at %.2f %.2f %.2f\n", a.id, a.tag.c_str(), (void*)a.entry,
+                 a.entry ? "" : a.fromSource ? " (bone missing, from the Model File)" : " (bone missing, origin)", a.at[0], a.at[1], a.at[2]);
         reply += buf;
     }
     reply += ba::fxplayer::Status();

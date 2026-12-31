@@ -17,6 +17,8 @@ std::wstring PackFor(const std::wstring& themesDir, const std::string& themeName
 // The logo file a '/* logo-<app>: <file> */' line in the sheet names for this program (app "ape", "launcher", Radiant
 // passes none), else its '/* logo: <file> */' line (relative to the sheet's folder), "" for the program's own logo.
 std::wstring LogoFor(const std::string& sheet, const std::wstring& sheetDir, const char* app = nullptr);
+// Whether the theme is dark: Use then serves a white version of the editor's black icons. Call it before Use. Main thread.
+void SetDark(const std::string& sheet, const std::string& themeName = "");
 // Switches to pack ("" = the editor's own icons) and logo ("" = the editor's own), refreshes the icons already on screen
 // and, when the logo changed, sets every window's icon again so the title and task bars follow. Main thread.
 void Use(const std::wstring& pack, const std::wstring& logo = L"");

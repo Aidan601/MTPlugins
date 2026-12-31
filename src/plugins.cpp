@@ -3,11 +3,12 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
-#include "MinHook.h"
 #include "plugins.h"
 #include "hostapi.h"
 #include "pluginmgr.h"
 #include "browse.h"
+#include "newplugins.h"
+#include "screenshots.h"
 #include "update.h"
 #include "support.h"
 #include "festive.h"
@@ -21,6 +22,9 @@
 #include "ape.h"
 #include "bench.h"
 #include "dof.h"
+#include "detours.h"
+#include "fxcull.h"
+#include "scene.h"
 #include "canvas.h"
 #include "settings.h"
 #include "log.h"
@@ -178,7 +182,7 @@ namespace
 
     // Plugin builds made for another host table layout: refused so they cannot call the wrong host functions
     struct Stale { const char* name; const char* version; };
-    const Stale kStale[] = { { "VisionEditor", "1.0.1" } };
+    const Stale kStale[] = { { "VisionEditor", "1.0.1" }, { "RadiantExtended", "0.1" } };
     bool StaleBuild(const std::string& name, const char* version)
     {
         for (const Stale& s : kStale) if (version && IEquals(name, s.name) && strcmp(version, s.version) == 0) return true;
@@ -323,17 +327,16 @@ namespace
     void ReleaseResources(ModToolsPlugin* p)
     {
         dof::Forget(p);
+        fxcull::Forget(p);
+        scene::Forget(p);
         canvas::Forget(p);
         settings::Forget(p);
         ui::UnregisterTag(p);
         mt::DiscardTag(p);
         for (void* f : p->filters) qt::DisarmEventFilter(f);
         for (void* s : p->slots) qt::DisarmSlot(s);
-        // one thread freeze for all of them (MH_DisableHook freezes every thread per call), removing a disabled hook needs none
-        for (void* t : p->detours) MH_QueueDisableHook(t);
-        if (!p->detours.empty()) MH_ApplyQueued();
-        for (void* t : p->detours) MH_RemoveHook(t);
-        p->filters.clear(); p->slots.clear(); p->detours.clear();
+        detours::Release(p);
+        p->filters.clear(); p->slots.clear();
         for (void* c : p->callbacks) free(c);
         p->callbacks.clear();
         hostapi::ReleasePanes(p);
@@ -506,6 +509,8 @@ namespace plugins
         p->state = ModToolsPlugin::Failed;
         ++g_version;
         dof::Forget(p);
+        fxcull::Forget(p);
+        scene::Forget(p);
         canvas::Forget(p);
         hooks::ResetUntracked();     // it may have faulted between BeginUntracked and EndUntracked
         LOG("plugins: %s DISABLED: %s", p->name.c_str(), err);
@@ -539,7 +544,7 @@ namespace plugins
         else if (api->apiVersion != MODTOOLS_PLUGIN_API_VERSION) why = "built for plugin API version " + std::to_string(api->apiVersion) + ", this host has " + std::to_string(MODTOOLS_PLUGIN_API_VERSION);
         else if (api->size < offsetof(ModToolsPluginApi, OnLoad)) why = "plugin table too small";
         else if (!api->name || !IEquals(api->name, p->name)) why = std::string("plugin name '") + (api->name ? api->name : "") + "' does not match the DLL name";
-        else if (StaleBuild(p->name, api->version)) why = std::string("version ") + api->version + " needs an update for this MTPlugins version (Browse plugins)";
+        else if (StaleBuild(p->name, api->version)) why = std::string("version ") + api->version + " needs an update for this MTPlugins version (Browse plugins or its author)";
         if (!why.empty())
         {
             ReleaseResources(p); FreeLibrary(m); p->module = nullptr;
@@ -797,6 +802,23 @@ namespace plugins
             }
     }
 
+    bool WantCameraFrame()
+    {
+        for (ModToolsPlugin* p : g_plugins) if (p->state == ModToolsPlugin::Loaded && p->api.OnCameraFrame) return true;
+        return false;
+    }
+
+    void DispatchCameraFrame(const ModToolsCameraFrame& f)
+    {
+        struct FrameCall { void (*fn)(const ModToolsCameraFrame*); const ModToolsCameraFrame* f; };
+        for (ModToolsPlugin* p : LoadedSnapshot())
+            if (p->state == ModToolsPlugin::Loaded && p->api.OnCameraFrame)
+            {
+                FrameCall c{ p->api.OnCameraFrame, &f };
+                Call(p, "OnCameraFrame", [](void* a) { auto* c = static_cast<FrameCall*>(a); c->fn(c->f); }, &c);
+            }
+    }
+
     void DispatchDraw(const ModToolsDrawContext& ctx)
     {
         for (ModToolsPlugin* p : g_plugins)
@@ -841,7 +863,7 @@ namespace plugins
                     int n = pluginmgr::Search(arg.size() > 7 ? arg.substr(7) : "");
                     return n < 0 ? "no window" : std::to_string(n) + " plugin(s) shown";
                 }
-                if (arg == "browse" || arg == "installed") pluginmgr::ShowMode(arg == "browse");
+                if (arg == "browse" || arg == "installed") pluginmgr::ShowTab(arg);
                 else if (arg != "status") pluginmgr::Toggle();
                 return pluginmgr::Visible() ? "window shown" : "window hidden";
             }
@@ -854,6 +876,7 @@ namespace plugins
                 for (const browse::Entry& e : browse::Entries()) out += e.name + " " + e.version + " " + browse::StatusName(browse::StatusOf(e)) + (e.bundled || e.official ? " (comes with MTPlugins)" : "") + "\n";
                 return out + browse::Message() + (browse::Installing() ? " (install running)" : "");
             }
+            if (sub == "shots") return screenshots::Command(arg);   // plugins shots [<n>|next|prev|close]: the selected plugin's
             // plugins install|uninstall <Name>: local automation, the window asks first
             if (sub == "install") return browse::Install(arg) ? "installing " + arg : browse::Message();
             if (sub == "uninstall") return browse::Uninstall(arg) ? "uninstalling " + arg : browse::UninstallNote();
@@ -873,14 +896,19 @@ namespace plugins
             if (sub == "reload") { Reload(p); return p->name + " " + StateName(p->state) + (p->error.empty() ? "" : " (" + p->error + ")"); }
             return "unknown plugins command '" + sub + "'";
         }
-        if (first == "update")      // update [check|on|off|plugins [install|on|off]] (update.cpp)
+        if (first == "update")      // update [check|on|off|back|undo|experimental on|off|plugins [install|on|off]] (update.cpp)
         {
             if (rest == "plugins") return update::PluginStatus();
+            if (rest == "new on" || rest == "new off") newplugins::SetEnabled(rest == "new on");
+            if (rest == "new" || rest == "new on" || rest == "new off") return "new plugins: " + newplugins::Status();
             if (rest == "plugins on" || rest == "plugins off") { update::SetPluginsEnabled(rest == "plugins on"); return update::Status(); }
             if (rest == "plugins install") { update::InstallPluginUpdates(); return update::PluginStatus(); }
             if (rest == "check") update::CheckNow();
+            else if (rest == "back") { if (!update::ExperimentalBuild()) return "not an experimental build"; update::GoBackToStable(); }
+            else if (rest == "undo") update::GoBackOneBuild();
+            else if (rest == "experimental on" || rest == "experimental off") update::SetExperimental(rest == "experimental on");
             else if (rest == "on" || rest == "off") update::SetEnabled(rest == "on");
-            else if (!rest.empty()) return "unknown update command '" + rest + "' (check, on, off, plugins, plugins install, plugins on, plugins off)";
+            else if (!rest.empty()) return "unknown update command '" + rest + "' (check, on, off, back, undo, experimental on, experimental off, new, new on, new off, plugins, plugins install, plugins on, plugins off)";
             return update::Status();
         }
         if (first == "ape" && app::IsApe())
@@ -895,6 +923,8 @@ namespace plugins
         if (first == "benchmark") { if (rest != "status") bench::Run(false); return bench::Status(); }   // benchmark [status]
         if (first == "canvases") return canvas::Describe();
         if (first == "settings") return settings::Command(rest);   // settings [<Name> [list|show|get|set|reset]]
+        if (first == "scene" && app::IsRadiant()) return scene::Command(rest);     // scene status | list | hide | show | frame
+        if (first == "fxcull" && app::IsRadiant()) return fxcull::Command(rest);   // fxcull freeze | view | off | status | check
         if (first == "dof" && !app::IsApe()) return dof::Command(rest);      // dof <mm> <units> <fstop> [nonear|full] | off | status | gpu 0|1
         if (first == "startguard") return support::StartGuardStatus();
         if (first == "variantguard") return support::VariantGuardStatus();

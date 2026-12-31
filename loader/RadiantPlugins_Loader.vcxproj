@@ -77,6 +77,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="d3d9_proxy.cpp" />
+    <ClInclude Include="updateset.h" />
     <ResourceCompile Include="d3d9_proxy.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

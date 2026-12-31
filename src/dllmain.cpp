@@ -5,6 +5,7 @@
 #include <string>
 #include "log.h"
 #include "config.h"
+#include "bgupdate.h"
 #include "radiant_addrs.h"
 #include "hooks.h"
 #include "mainthread.h"
@@ -73,8 +74,23 @@ namespace
         }
     }
 
+    // Qt widgets belong to the main thread. A window shown from another thread races the main thread's
+    // layout of it and can kill the editor inside Qt (APE reports some worker errors with a modal box).
+    // Logged once, so the next dump of that kind names the window.
+    void NoteOffThreadShow(void* w)
+    {
+        static LONG logged = 0;
+        DWORD main = mt::MainThreadId();
+        if (!main || GetCurrentThreadId() == main) return;
+        if (!p_QWidget_window || p_QWidget_window(w) != w) return;        // top-level windows only
+        if (InterlockedExchange(&logged, 1)) return;
+        LOG("ui: '%s' (0x%p) was shown from thread %lu, not the main thread %lu",
+            qt::Bind() ? qt::ClassName(w) : "?", w, GetCurrentThreadId(), main);
+    }
+
     void __fastcall hk_SetVisible(void* w, bool visible)
     {
+        if (visible && g_firstShowSeen) NoteOffThreadShow(w);
         o_SetVisible(w, visible);
         if (!visible || g_firstShowSeen || !IsAppMainWindow(w)) return;
         g_firstShowSeen = true;
@@ -127,6 +143,7 @@ namespace
         rtclog::Init(dir + L"\\" + app::LogFileName());
         LOG("==== RadiantPlugins host attached to %s, pid %lu ====", app::Name(), GetCurrentProcessId());
         LoadConfig(dir);
+        bgupdate::Begin();
         if (app::Current() == app::Kind::Unknown) { LOG("init: not a supported mod tool; staying passive"); return 0; }
 
         support::InstallVariantGuard();   // before the editor's graphics init reaches its video adapter query
@@ -205,6 +222,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved)
             hooks::Remove();
             mt::Shutdown();
         }
+        else bgupdate::Leaving();
         rtclog::Shutdown();
         break;
     }

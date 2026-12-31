@@ -2,16 +2,19 @@
 // Simulation and the sprite list on APE's main thread after each preview frame, drawing in IDXGISwapChain::Present.
 #include "modtools_plugin.hpp"
 #include "fxplayer.h"
+#include "playspeed.h"
 #include <windows.h>
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -260,8 +263,9 @@ namespace
         return fx;
     }
 
-    // ---- materials -> textures (WIC decode on the main thread, GPU upload at Present) ----
-    struct Tex { std::vector<uint8_t> rgba; UINT w = 0, h = 0; bool additive = false; float boost = 1; int cols = 0, rows = 0; ID3D11ShaderResourceView* srv = nullptr; bool failed = false; };
+    // ---- materials -> textures (WIC decode on a worker, GPU upload at Present) ----
+    struct Tex { std::vector<uint8_t> rgba; UINT w = 0, h = 0; bool additive = false; float boost = 1; int cols = 0, rows = 0; ID3D11ShaderResourceView* srv = nullptr; bool failed = false;
+                 std::future<bool> job; std::string source; };   // job: the decode, only the worker touches rgba, w and h until Finish
     std::unordered_map<std::string, std::shared_ptr<Tex>> g_tex;
     Resolver g_resolver = nullptr;
 
@@ -284,7 +288,27 @@ namespace
         return ok;
     }
 
-    std::shared_ptr<Tex> Material(const std::string& name)
+    bool DecodeOnWorker(const std::string& path, Tex& t)
+    {
+        try
+        {
+            const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const bool ok = Decode(path, t);
+            if (SUCCEEDED(com)) CoUninitialize();
+            return ok;
+        }
+        catch (...) { return false; }
+    }
+    // waits for the texture's decode when it still runs
+    void Finish(Tex& t)
+    {
+        if (!t.job.valid()) return;
+        if (!t.job.get()) { Note(t.source + " could not be read, drawn white"); t.rgba.clear(); }
+        if (t.rgba.empty()) { t.rgba.assign(16, 255); t.w = t.h = 2; }
+    }
+
+    // the material's texture, its decode may still run
+    std::shared_ptr<Tex> Request(const std::string& name)
     {
         auto it = g_tex.find(name);
         if (it != g_tex.end()) return it->second;
@@ -292,14 +316,27 @@ namespace
         g_tex[name] = t;
         std::string image, type;
         if (!g_resolver || !g_resolver(name, image, type, t->cols, t->rows)) { Note("material " + name + " has no colorMap image in gdt.db, drawn white"); }
-        else if (!Decode(g_root + "\\" + Normalize(image), *t)) { Note("material " + name + ": " + image + " could not be read, drawn white"); t->rgba.clear(); }
+        else
+        {
+            t->source = "material " + name + ": " + image;
+            t->job = std::async(std::launch::async, [path = g_root + "\\" + Normalize(image), raw = t.get()] { return DecodeOnWorker(path, *raw); });
+        }
         const std::string lt = Lower(type);
         // emissive effect materials are HDR bright in game, additive comes closest in the preview's LDR frame
         t->additive = lt.find("add") != std::string::npos || lt.find("screen") != std::string::npos || lt.find("emissive") != std::string::npos;
         t->boost = lt.find("emissive") != std::string::npos ? 3.0f : 1.0f;   // the game's HDR emissive saturates toward white
-        if (t->rgba.empty()) { t->rgba.assign(16, 255); t->w = t->h = 2; }
+        if (!t->job.valid()) { t->rgba.assign(16, 255); t->w = t->h = 2; }
         return t;
     }
+    std::shared_ptr<Tex> Material(const std::string& name)
+    {
+        std::shared_ptr<Tex> t = Request(name);
+        Finish(*t);
+        return t;
+    }
+
+    std::vector<std::shared_ptr<Tex>> g_decoding;   // preloaded, main thread
+    std::vector<std::shared_ptr<Tex>> g_upload;     // decoded, one goes to the GPU per Present, under g_drawLock
 
     // ---- instances and particles ----
     void AnglesAxis(float pitch, float yaw, float roll, float* m)   // rows forward, left, up (com_math AnglesToAxis)
@@ -959,8 +996,11 @@ namespace
     UINT g_bbW = 0, g_bbH = 0;
     SRWLOCK g_dsvLock = SRWLOCK_INIT;
 
-    // the scene depth before APE clears the preview's depth buffer again (it is empty at Present): copied at each clear of a
-    // depth buffer the size of the preview, the copy made at the frame's last clear holds the scene
+    // The scene depth, from the depth buffer the size of the preview. APE clears it after the scene for its overlays (skeleton,
+    // frame number, one clear per label): the copy is made at the first of those, else the buffer still holds it at Present.
+    const void* g_overlaySites[2] = {};       // SetOverlayClears
+    bool g_taken = false;                     // this frame's copy is made
+    ID3D11DepthStencilView* g_live = nullptr; // this frame's, held from its clear to the next Present
     ID3D11Texture2D* g_snap = nullptr;
     UINT g_snapW = 0, g_snapH = 0, g_snapFmt = 0;
     ULONGLONG g_snapCount = 0;
@@ -990,12 +1030,54 @@ namespace
         if (r) r->Release();
     }
 
+    bool OfPreview(ID3D11DepthStencilView* dsv)
+    {
+        ID3D11Resource* r = nullptr; dsv->GetResource(&r);
+        ID3D11Texture2D* t = nullptr;
+        D3D11_TEXTURE2D_DESC td{};
+        if (r && SUCCEEDED(r->QueryInterface(IID_PPV_ARGS(&t))) && t) { t->GetDesc(&td); t->Release(); }
+        if (r) r->Release();
+        return td.Width == g_wantW && td.Height == g_wantH;
+    }
+    void KeepLive(ID3D11DepthStencilView* dsv)
+    {
+        if (dsv) dsv->AddRef();
+        if (g_live) g_live->Release();
+        g_live = dsv;
+    }
+    // at Present, before the scene depth is read
+    void TakeLive(ID3D11DeviceContext* ctx)
+    {
+        AcquireSRWLockExclusive(&g_dsvLock);
+        __try { if (g_live && !g_taken) Snapshot(ctx, g_live); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        KeepLive(nullptr);
+        g_taken = false;
+        ReleaseSRWLockExclusive(&g_dsvLock);
+    }
+    // whether the clear under way is one of APE's two after the scene
+    __declspec(noinline) bool OverlayClear()
+    {
+        if (!g_overlaySites[0] && !g_overlaySites[1]) return false;
+        void* ret[8] = {};
+        const USHORT n = RtlCaptureStackBackTrace(1, 8, ret, nullptr);
+        for (USHORT i = 0; i < n; ++i) if (ret[i] == g_overlaySites[0] || ret[i] == g_overlaySites[1]) return true;
+        return false;
+    }
+
     void STDMETHODCALLTYPE hk_ClearDsv(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv, UINT flags, FLOAT depth, UINT8 stencil)
     {
         if (dsv && ctx && (flags & D3D11_CLEAR_DEPTH) && g_wantW)
         {
             AcquireSRWLockExclusive(&g_dsvLock);
-            __try { Snapshot(ctx, dsv); }
+            __try
+            {
+                if (OfPreview(dsv))
+                {
+                    if (!OverlayClear()) { KeepLive(dsv); g_taken = false; }
+                    else if (!g_taken) { Snapshot(ctx, dsv); g_taken = true; }
+                }
+            }
             __except (EXCEPTION_EXECUTE_HANDLER) {}
             ReleaseSRWLockExclusive(&g_dsvLock);
         }
@@ -1058,11 +1140,13 @@ namespace
 
     void Draw(IDXGISwapChain* sc)
     {
-        if (g_verts.empty() || GetTickCount64() - g_drawStamp > 250) return;
+        const bool draw = !g_verts.empty() && GetTickCount64() - g_drawStamp <= 250;
+        if (!draw && g_upload.empty()) return;
         DXGI_SWAP_CHAIN_DESC desc{};
         if (FAILED(sc->GetDesc(&desc)) || !g_drawWnd || (desc.OutputWindow != g_drawWnd && !IsChild(desc.OutputWindow, g_drawWnd) && !IsChild(g_drawWnd, desc.OutputWindow))) return;
         DrawRes& r = g_res;
-        if (FAILED(sc->GetDevice(IID_PPV_ARGS(&r.dev))) || !r.dev || !SetupGpu(r.dev)) return;
+        if (FAILED(sc->GetDevice(IID_PPV_ARGS(&r.dev))) || !r.dev || !SetupGpu(r.dev)) { g_upload.clear(); return; }
+        if (!draw) { Srv(*g_upload.back()); g_upload.pop_back(); return; }
         r.dev->GetImmediateContext(&r.ctx);
         if (!r.ctx || FAILED(r.ctx->QueryInterface(IID_PPV_ARGS(&r.ctx1))) || !r.ctx1) return;
         if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&r.bb))) || !r.bb || FAILED(r.dev->CreateRenderTargetView(r.bb, nullptr, &r.rtv)) || !r.rtv) return;
@@ -1076,6 +1160,7 @@ namespace
         }
         if (!g_gpu.vb) return;
         ID3D11DeviceContext* ctx = r.ctx;
+        TakeLive(ctx);
         r.ctx1->SwapDeviceContextState(g_gpu.state, &r.prev);
         r.swapped = true;
         D3D11_MAPPED_SUBRESOURCE m{};
@@ -1136,17 +1221,6 @@ namespace
         ReleaseSRWLockExclusive(&g_drawLock);
     }
 
-    ID3D11DepthStencilView* SceneDsv(UINT w, UINT h)
-    {
-        ID3D11DepthStencilView* best = nullptr; ULONGLONG last = 0;
-        const ULONGLONG now = GetTickCount64();
-        AcquireSRWLockShared(&g_dsvLock);
-        for (const DsvSeen& d : g_dsvs)
-            if (d.dsv && d.w == w && d.h == h && d.samples == 1 && (d.bind & D3D11_BIND_SHADER_RESOURCE) && now - d.last < 500 && d.last > last) { best = d.dsv; last = d.last; }
-        ReleaseSRWLockShared(&g_dsvLock);
-        return best;
-    }
-
     void Probe(IDXGISwapChain* sc)
     {
         ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr; ID3D11Texture2D* bb = nullptr; ID3D11Texture2D* st = nullptr; ID3D11Resource* dr = nullptr;
@@ -1155,6 +1229,8 @@ namespace
         {
             D3D11_TEXTURE2D_DESC bd{}; bb->GetDesc(&bd);
             g_wantW = bd.Width; g_wantH = bd.Height;
+            dev->GetImmediateContext(&ctx);
+            if (ctx) TakeLive(ctx);
             AcquireSRWLockShared(&g_dsvLock);
             ID3D11Texture2D* dt = g_snap && g_snapW == bd.Width && g_snapH == bd.Height ? g_snap : nullptr;
             if (dt) dt->AddRef();
@@ -1165,7 +1241,6 @@ namespace
                 {
                     D3D11_TEXTURE2D_DESC td{}; dt->GetDesc(&td);
                     td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
-                    dev->GetImmediateContext(&ctx);
                     if (ctx && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &st)) && st)
                     {
                         ctx->CopyResource(st, dt);
@@ -1285,6 +1360,8 @@ bool Install()
 
 void Shutdown()
 {
+    for (auto& [name, t] : g_tex) if (t->job.valid()) t->job.wait();
+    g_decoding.clear();
     ClearDraw();
     AcquireSRWLockExclusive(&g_drawLock);
     ReleaseGpu();
@@ -1292,6 +1369,7 @@ void Shutdown()
     AcquireSRWLockExclusive(&g_dsvLock);
     g_wantW = g_wantH = 0;
     if (g_snap) { g_snap->Release(); g_snap = nullptr; }
+    KeepLive(nullptr);
     ReleaseSRWLockExclusive(&g_dsvLock);
     g_models.clear();
 }
@@ -1300,6 +1378,18 @@ const std::vector<ModelPart>& Models() { return g_models; }
 
 namespace
 {
+    void RequestAll(const std::shared_ptr<Effect>& fx, int depth)
+    {
+        if (!fx || depth > 3) return;
+        for (const Elem& el : fx->elems)
+        {
+            if (el.vis == kRunner) { for (const std::string& c : el.visuals) RequestAll(Load("fx\\" + c + ".efx"), depth + 1); continue; }
+            if (el.vis == kModel || el.vis == kOther || el.vis == kNone || el.vis == kBeamSource || el.vis == kBeamTarget) continue;
+            for (const std::string& m : el.visuals)
+                if (std::shared_ptr<Tex> t = Request(m); t->job.valid() && std::find(g_decoding.begin(), g_decoding.end(), t) == g_decoding.end()) g_decoding.push_back(t);
+        }
+    }
+
     void CollectModels(const std::shared_ptr<Effect>& fx, std::vector<std::string>& out, int depth)
     {
         if (!fx || depth > 3) return;
@@ -1310,6 +1400,8 @@ namespace
         }
     }
 }
+void Preload(const std::string& path) { if (g_hooked && !g_broken && !path.empty()) RequestAll(Load(path), 0); }
+
 std::vector<std::string> ModelNames(const std::string& path)
 {
     std::vector<std::string> out;
@@ -1373,6 +1465,8 @@ void RestartSounds()
 
 void SetAnchor(int anchor, const Xform& x) { g_anchors[AnchorIdx(anchor)] = x; }
 
+void SetOverlayClears(const void* skeleton, const void* frameNumber) { g_overlaySites[0] = skeleton; g_overlaySites[1] = frameNumber; }
+
 void SetCamera(const float origin[3], const float forward[3], const float right[3], const float up[3], float tanY, float tanX, void* hwnd)
 {
     memcpy(g_cam.o, origin, 12); memcpy(g_cam.f, forward, 12); memcpy(g_cam.r, right, 12); memcpy(g_cam.u, up, 12);
@@ -1389,13 +1483,26 @@ void Update()
     __except (EXCEPTION_EXECUTE_HANDLER) { g_broken = true; rp::Log("fxplayer: exception, fx off until the plugin reloads"); }
 }
 
+void CollectDecoded()
+{
+    if (g_decoding.empty()) return;
+    std::shared_ptr<Tex> t = g_decoding.back();
+    if (t->job.valid() && t->job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { std::rotate(g_decoding.begin(), g_decoding.end() - 1, g_decoding.end()); return; }
+    g_decoding.pop_back();
+    Finish(*t);
+    AcquireSRWLockExclusive(&g_drawLock);
+    g_upload.push_back(std::move(t));
+    ReleaseSRWLockExclusive(&g_drawLock);
+}
+
 void UpdateInner()
 {
+    CollectDecoded();
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     double dt = g_last.QuadPart ? double(now.QuadPart - g_last.QuadPart) / double(g_freq.QuadPart) : 0.0;
     g_last = now;
     if (dt > 0.1) dt = 0.1;
-    dt *= g_timeScale;
+    dt *= g_timeScale * ba::playspeed::Speed();
     if (g_insts.empty() && g_parts.empty())
     {
         g_models.clear();

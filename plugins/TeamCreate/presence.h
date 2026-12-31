@@ -35,6 +35,8 @@ namespace presence
         uint32_t    liveMoveRetry = 0;           // ticks left to re-apply the last selection while a brush is missing here
         uint32_t    color = 0xFFFFFFFF;          // ARGB: the colour the peer picked, else the palette colour of its id
         std::string mapKey;                      // the root map they have open (scope key), empty = not loaded yet
+        uint8_t     mapStage = 0;                // MSG_MAP_STAGE, 0 also from a version without it
+        uint64_t    joinedTick = 0;              // when they joined, or when we learned of them
         bool        scopeKnown = false;          // they sent MSG_SCOPE
         std::vector<std::string> prefabChain;    // the prefabs they are inside, outermost first (scope keys), empty = the map itself
         std::vector<PrefabXf>    prefabXf;       // per chain level, the instance's placement in the outer scope (shorter than the chain = identity)
@@ -54,6 +56,9 @@ namespace presence
     struct ChatLine { uint64_t tick; uint32_t from; std::string name; std::string text; };
     void SendChat(const std::string& text);      // any thread
     std::vector<ChatLine> ChatHistory(size_t maxLines = 50);
+    // Host controls (net.h), with a chat line about what happened. Main thread
+    void RemovePeer(uint32_t id);
+    void SetViewOnly(uint32_t id, bool on);
     void Notice(const std::string& text);        // a local line in the chat (pane and 3D view) from "Team Create", not sent
 
     void Start();                 // starts hosting/connecting per config ([net] role), or nothing when role=off
@@ -61,8 +66,10 @@ namespace presence
     bool StartClient(const std::string& host, uint16_t port, const std::string& name);
     void Stop();
     bool IsActive();              // a session was started (hosting, connected or reconnecting)
+    void SetVersion(const std::string& version);   // our plugin version, sent to the peers
     std::string EndReason();      // why the last session ended on its own ("The host ended the session."), empty otherwise
     std::string SessionText(bool hideAddress = false);    // one line for the UI ("Hosting on port 27017"), hideAddress: "the host" instead of the address
+    bool WantsAnswer();           // host: somebody new is at the door since the last call
     void Tick();                  // main thread, every RoutineProcessing: sample + broadcast camera at ~10 Hz
     std::vector<Peer> Snapshot(); // copy of the peer table (any thread)
 
@@ -77,6 +84,8 @@ namespace presence
     // asked to save it on this PC (Save Map As) or to discard it (the file is deleted, an empty map is opened).
     void InstallCloseWatch();     // OnLoad: event filter on Radiant's main window for the close (QEvent::Close)
     bool LeaveTempMap(const char* reason, bool closing);   // main thread, closing = Radiant is closing (never blocked, a cancelled Save As leaves the file on disk). false = the map stays open
+    std::string PeerMapText(const Peer& p);  // any thread: "loading the map" or "on another map: x", empty when they are on the session's map
+    std::string OpeningHostMap(); // main thread: the host's map while this PC is on its way to it, else empty
     bool OnTempMap();             // the open map is such a copy
     // Camera pose to draw right now: glides from the previous sample to the latest one over the
     // observed sample interval, so 10-20 Hz updates look continuous.

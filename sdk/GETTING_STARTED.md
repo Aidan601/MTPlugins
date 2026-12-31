@@ -24,6 +24,7 @@ write real ones. Allow about 30 minutes, most of it for installing Visual Studio
 | `example\MapEditExample\` | A Radiant plugin that edits the map: follows the selection, shows and changes an entity's keys with undo, adds an entity. |
 | `example\CameraDofExample\` | Depth of field in the 3D view through the host: a lens pane, live updates, the status. |
 | `example\CanvasExample\` | An interactive graph in a pane, drawn by the plugin: dragging, panning, zooming, keys, theme colors. Radiant and APE. |
+| `example\SceneExample\` | Freezes the 3D view's culling camera: lists what the view draws, leaves out what the frozen camera does not see, effects included. |
 | `NewPlugin.bat` | Makes a new plugin project from HelloPlugin under the name you choose. |
 | `ADVANCED.md` | For experts: hooking and calling the editors' own code (`RadiantAddress`, `ApeAddress`, `Detour`) and how to find more of it. |
 | `MODTOOLS_REFERENCE.md` | What is known about the insides of Radiant, APE and the Mod Tools Launcher: functions, globals, layouts, traps. Goes with `ADVANCED.md`. |
@@ -431,7 +432,7 @@ Select your plugin to see its state and, when it failed, why. The common ones:
 | Incompatible | `api.name` does not match the DLL name, or the plugin was built for another API version. The reason is shown. |
 | Failed | `OnLoad` returned 0, or the plugin crashed (see below). |
 | Incompatible: built with the old SDK | the DLL exports `RadiantPluginEntry` (the SDK was `radiant_plugin.h` until 2026-10-04). Rebuild it with this SDK. |
-| Other application | `api.apps` does not include this application. Such plugins are only listed when "Show all plugins" is ticked. |
+| Other application | `api.apps` does not include this application. Such plugins are only listed when the drop-down beside the search box says "All programs". |
 
 ### Crashes
 
@@ -459,13 +460,17 @@ Build in **Release**, then give people your plugin's folder: `<Name>\<Name>.dll`
 one. They put it into `<game>\bin\plugins\` and tick it in the Plugins window. The project uses the static C++
 runtime, so nobody needs a Visual C++ redistributable.
 
-To let everyone find it, add it to the public plugin list: it is what **Browse plugins** in the Plugins window
+Want a picture in the Plugins window? Put an `icon.png` next to your DLL: square, 128x128 with a transparent
+background works well (at most 1024 pixels and 256 KB). It is optional, plugins without one show their initials.
+For the plugin list, include it in your entry's files like any other file.
+
+To let everyone find it, add it to the public plugin list: it is what the **Browse** tab of the Plugins window
 shows, and people install and update your plugin from there with one click. Open a pull request on
 https://github.com/Aidan601/MTPlugins-Index. The list builds every plugin itself from its source on GitHub, so
 users know the DLL comes from code that was read: push your plugin to a GitHub repo, run `tools/submit.py` from a
 fork of the list and open a pull request with the one file it writes. Your repo can stay private (`--private`):
 then only the list's maintainer reads it. The list's README walks through it. Set `api.url` to your plugin's page,
-if it has one, so the Website button leads there.
+if it has one, so the website link leads there.
 
 
 ## 12. Compatibility

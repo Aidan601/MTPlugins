@@ -2,16 +2,21 @@
 // Plugin entry point and glue between the host events and the modules (presence, mapsync, net, pane).
 #define MODTOOLS_PLUGIN_IMPL
 #include "compat.h"
+#include <wincrypt.h>
+#include <vector>
 #include "presence.h"
 #include "mapsync.h"
 #include "net.h"
 #include "pane.h"
 #include "diag.h"
 #include "zonesync.h"
+#include "saveddownloads.h"
 #include "backup.h"
 #include "prefabs.h"
+#include "prefabscan.h"
 #include "savesync.h"
 #include "lightsync.h"
+#include "viewonly.h"
 #include "assets.h"
 #include <cmath>
 
@@ -151,6 +156,8 @@ namespace
             if (!warn.empty()) { Text(left, cy, warn, 0xFFFFC060); cy += lineH + 4.0f; }
             std::string transfer = assets::HudLine();
             if (!transfer.empty()) { Text(left, cy, "Assets: " + transfer, transfer.rfind("receiving", 0) == 0 || transfer.rfind("sending", 0) == 0 ? 0xFF80C8FF : 0xFFC0C0C0); cy += lineH + 4.0f; }
+            const std::string missing = assets::MissingNote();
+            if (!missing.empty()) { Text(left, cy, missing, 0xFF80C8FF); cy += lineH + 4.0f; }
             cy += 2.0f;
             // recent chat, fading out after 12 s
             uint64_t now = GetTickCount64();
@@ -208,7 +215,9 @@ namespace
         mapsync::Init();
         diag::Init();
         assets::TrimStore();
+        assets::CleanUp();
         lightsync::Install();
+        viewonly::Install();
         if (qt::Bind())
         {
             g_menu = rp::host->AddMenu(rp::self, "Team Create");
@@ -233,7 +242,9 @@ namespace
         assets::Stop();
         diag::Shutdown();
         zonesync::Shutdown();
+        saveddownloads::Stop();
         pane::Shutdown();
+        prefabscan::Stop();
         rp::host->InhibitReloadPrompts(rp::self, 0);
     }
 
@@ -297,6 +308,32 @@ namespace
     int FilterThunk(void* user, ModToolsWidget watched, int type) { return static_cast<FilterAdapter*>(user)->fn(watched, type) ? 1 : 0; }
 }
 
+// ---- Saved password: encrypted for this Windows account, so an ini in a problem report gives nothing away ----
+#pragma comment(lib, "crypt32.lib")
+static std::string Protect(const std::string& text)
+{
+    if (text.empty()) return {};
+    DATA_BLOB in{ DWORD(text.size()), reinterpret_cast<BYTE*>(const_cast<char*>(text.data())) }, out{};
+    if (!CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return {};
+    std::string s = "dpapi:";
+    for (DWORD i = 0; i < out.cbData; ++i) { char h[3]; sprintf_s(h, "%02x", out.pbData[i]); s += h; }
+    LocalFree(out.pbData);
+    return s;
+}
+// `lost` is set when a protected value cannot be read here. Text without the prefix was typed into the ini by hand.
+static std::string Unprotect(const std::string& saved, bool& lost)
+{
+    lost = false;
+    if (saved.rfind("dpapi:", 0) != 0) return saved;
+    std::vector<BYTE> raw;
+    for (size_t i = 6; i + 1 < saved.size(); i += 2) raw.push_back(BYTE(strtoul(saved.substr(i, 2).c_str(), nullptr, 16)));
+    DATA_BLOB in{ DWORD(raw.size()), raw.data() }, out{};
+    if (raw.empty() || !CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) { lost = true; return {}; }
+    std::string s(reinterpret_cast<char*>(out.pbData), out.cbData);
+    LocalFree(out.pbData);
+    return s;
+}
+
 // ---- Config -------------------------------------------------------------------------------------
 Config& Cfg() { return g_cfg; }
 
@@ -309,6 +346,13 @@ void LoadConfig()
     g_cfg.port = unsigned(rp::ConfigGetInt("net", "port", 27017));
     g_cfg.userName = Widen(rp::ConfigGet("net", "name", ""));
     g_cfg.hideIp = rp::ConfigGetBool("net", "hide_ip", true);
+    g_cfg.askToJoin = rp::ConfigGetBool("net", "ask_to_join", false);
+    {
+        std::string saved = rp::ConfigGet("net", "password", "");
+        g_cfg.password = Unprotect(saved, g_cfg.passwordLost);
+        if (g_cfg.passwordLost) LOG("cfg: the saved session password belongs to another Windows account; enter it again");
+        else if (!saved.empty() && saved.rfind("dpapi:", 0) != 0) rp::ConfigSet("net", "password", Protect(saved));
+    }
     g_cfg.cameraColor = presence::ParseColor(rp::ConfigGet("net", "color", ""));
     g_cfg.syncEnabled = rp::ConfigGetBool("sync", "enabled", true);
     g_cfg.syncApplyDelayMs = unsigned(rp::ConfigGetInt("sync", "apply_delay_ms", 700));
@@ -316,6 +360,9 @@ void LoadConfig()
     g_cfg.keepCamera = rp::ConfigGetBool("sync", "keep_camera", true);
     g_cfg.syncLiveMove = rp::ConfigGetBool("sync", "live_move", true);
     g_cfg.syncLiveKeys = rp::ConfigGetBool("sync", "live_keys", true);
+    g_cfg.syncCheck = rp::ConfigGetBool("sync", "check", true);
+    g_cfg.syncPrefabs = rp::ConfigGetInt("sync", "check_prefabs", 1);
+    g_cfg.syncWatchTools = rp::ConfigGetBool("sync", "tool_edits", true);
     g_cfg.syncSaves = rp::ConfigGetBool("sync", "sync_saves", false);
     g_cfg.syncLights = rp::ConfigGetBool("sync", "sync_lights", false);
     g_cfg.syncReloadClasses = Widen(rp::ConfigGet("sync", "reload_classes", "reflection_probe"));
@@ -346,6 +393,9 @@ void SaveNetConfig()
     rp::ConfigSet("net", "name", Narrow(g_cfg.userName));
     rp::ConfigSet("net", "bind", Narrow(g_cfg.bindAddr));
     rp::ConfigSet("net", "hide_ip", g_cfg.hideIp ? "1" : "0");
+    rp::ConfigSet("net", "ask_to_join", g_cfg.askToJoin ? "1" : "0");
+    bool lost = false;
+    if (Unprotect(rp::ConfigGet("net", "password", ""), lost) != g_cfg.password) rp::ConfigSet("net", "password", Protect(g_cfg.password));
 }
 
 // ---- qt / dock adapters ----------------------------------------------------------------------------
@@ -380,10 +430,11 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.apiVersion = MODTOOLS_PLUGIN_API_VERSION;
     api.name = "TeamCreate";
     api.displayName = "Team Create";
-    api.version = "0.9.2";   // experimental
+    api.version = "0.9.3";   // experimental
     api.author = "Figglebottom";
     api.description = "Allows for multiple users to edit a map in Radiant at the same time, and to play it together with Play Test.";
     api.url = "https://github.com/Aidan601/MTPlugins/tree/main/plugins/TeamCreate";
+    presence::SetVersion(api.version);
     api.OnLoad = OnLoad;
     api.OnUnload = OnUnload;
     api.OnTick = OnTick;

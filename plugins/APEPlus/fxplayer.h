@@ -33,6 +33,8 @@ void PauseSounds(bool paused);
 void RestartSounds();
 // The anchor's transform for this frame (tag_flash of the gun). APE main thread.
 void SetAnchor(int anchor, const Xform& x);
+// The return addresses of APE's two depth clears after the scene (skeleton overlay, frame number), null = not known. OnLoad.
+void SetOverlayClears(const void* skeleton, const void* frameNumber);
 // The preview camera of this frame (camera origin, three axes, tan of the half height and width) and its window.
 void SetCamera(const float origin[3], const float forward[3], const float right[3], const float up[3], float tanY, float tanX, void* hwnd);
 // Advances the particles and builds the sprite list for the next Present. APE main thread, once per preview frame.
@@ -41,6 +43,8 @@ bool Active();
 // The model elements alive this frame (shell ejects): xmodel and world transform. Drawn by the caller. Main thread.
 struct ModelPart { std::string model; Xform x; };
 const std::vector<ModelPart>& Models();
+// Decodes an effect's images (its runners' too) on worker threads, so its first Play does not wait for them. APE main thread.
+void Preload(const std::string& path);
 // Every xmodel an effect (and its runners) can spawn.
 std::vector<std::string> ModelNames(const std::string& path);
 // Test harness: particle time runs at this rate (1 = real time).

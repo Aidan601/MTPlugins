@@ -32,7 +32,8 @@
 //   namespace theme ........... Feature 3, the theme picker in View > Preferences (.qss sheets, plugins\APEPlus\themes)
 //     sheet loading ........... Entry (g_list), Widen, Narrow, ReadWhole, StyleDirective, Resolve, Scan
 //     apply ................... SetStyle, SetSheet, HeaderColor, LinkColorFor, RefreshLinkLabels, ApplyLinkColor (g_link, the
-//                               palette's Link role), FlagTheme, Find, SyncFlag (g_flag), Apply (g_current, g_applied,
+//                               palette's Link role), hk_MarkItem (detour) and ApplyDeletedColor (deleted and cut
+//                               assets in the tree), FlagTheme, Find, SyncFlag (g_flag), Apply (g_current, g_applied,
 //                               g_lastError), Tick (startup + g_pending)
 //     preferences dialog ...... hk_PrefsCtor (detour, g_origCtor), Patch, PatchGuarded, OnPrefsOk, OnOpenFolder,
 //                               Dialog (g_dlg), Install, SelfTest (hidden dialog + PNG), List, Status
@@ -41,8 +42,9 @@
 //                               HookGfxInitDone (runtime moc dispatcher detour, hk_Metacall), Tick (re-emits
 //                               itemSelectionChanged once), Install, Status
 //   namespace sky ............. Feature 7, Custom Sky in the preview's Rendering menu: hk_ReadSsi (detour of the ssi record
-//                               read: the custom sky's own record for every state), LoadSsiMap, SsiOf (g_ssiOf), ListSkies,
-//                               Reapply (APE's lighting reload + DrawSkybox()), Store, Activate, Deactivate, picker window
+//                               read: the custom sky's own record for every state), Query (gdt.db), LoadSsiMap, SsiOf, InfoOf (bake key),
+//                               ListSkies, Reapply (APE's lighting reload + DrawSkybox()), OpenLight/RestoreLight (the .led behind the
+//                               baked light, bakes in skylight.cpp), Activate, Show, PollBake, Deactivate, picker window
 //                               (FillList, OnListRow, ShowPicker), menu (BindFns, ResolveIds, DecorateMenu, OnSlot via
 //                               preview::g_slotHook), Tick, Install, Uninstall, Status
 //   namespace convert ......... Feature 5, first-time model conversion: hk_BuildSurfaces (face indices bucketed per material x LOD,
@@ -80,14 +82,20 @@
 #include "gdtfolders.h"
 #include "notesounds.h"
 #include "notefx.h"
+#include "playspeed.h"
 #include "previewbar.h"
+#include "previewinfo.h"
+#include "texstream.h"
+#include "boneview.h"
 #include "previewfix.h"
 #include "weaponpreview.h"
+#include "assetlist.h"
 #include "discordrpc.h"
 #include "holiday.h"
 #include "meshlod.h"
 #include "vcache.h"
 #include "settingslist.h"
+#include "skylight.h"
 #include <windows.h>
 #include <dbghelp.h>
 #include <mmsystem.h>
@@ -100,6 +108,8 @@
 #include <unordered_set>
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <sstream>
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -209,6 +219,8 @@ namespace
         void* (*brushCtorColor)(void*, const void*, int) = nullptr;         // QBrush(const QColor&, Qt::BrushStyle)
         void (*brushDtor)(void*) = nullptr;
         void* (*colorCtorRgb)(void*, int, int, int, int) = nullptr;         // QColor(int r, int g, int b, int a)
+        void (*itemSetForeground)(void*, int, const void*) = nullptr;       // QTreeWidgetItem::setForeground(int column, const QBrush&)
+        void (*itemSetData)(void*, int, int, const void*) = nullptr;        // QTreeWidgetItem::setData(int column, int role, const QVariant&)
         // the reload batch (optional): the asset tree's completer models
         void* (*slmStringList)(const void*, void*) = nullptr;               // QStringListModel::stringList(), hidden return pointer
         void (*slmSetStringList)(void*, const void*) = nullptr;             // QStringListModel::setStringList(const QStringList&)
@@ -295,6 +307,8 @@ namespace
             Get(qt.brushDtor, g, "??1QBrush@@QEAA@XZ");
             Get(qt.colorCtorRgb, g, "??0QColor@@QEAA@HHHH@Z");
         }
+        Get(qt.itemSetData, w, "?setData@QTreeWidgetItem@@UEAAXHHAEBVQVariant@@@Z");
+        Get(qt.itemSetForeground, w, "?setForeground@QTreeWidgetItem@@QEAAXHAEBVQBrush@@@Z");
         Get(qt.appSetPalette, w, "?setPalette@QApplication@@SAXAEBVQPalette@@PEBD@Z");
         Get(qt.qstringFromLatin1, c, "?fromLatin1@QString@@SA?AV1@PEBDH@Z");
         Get(qt.rxCtor, c, "??0QRegExp@@QEAA@AEBVQString@@W4CaseSensitivity@Qt@@W4PatternSyntax@0@@Z");
@@ -1940,12 +1954,17 @@ namespace
             if (g_last) { const double d = Ms(now - g_last); if (d < 500.0) g_avgMs = g_avgMs > 0 ? g_avgMs * 0.95 + d * 0.05 : d; }
             g_last = now; ++g_frames;
             ba::crashguard::BeforeFrame();
+            ba::playspeed::First();
             ba::previewfix::BeforeFrame(widget);
             ba::weaponpreview::BeforeFrame(widget);
+            ba::previewinfo::BeforeFrame(widget);
+            ba::playspeed::Last();
             g_orig(widget, a2);
             ba::previewfix::AfterFrame();   // first: it puts back the attached gun's anim, the weapon preview reads its tags
             ba::notefx::AfterFrame();       // the note fx anchors on their posed bones, then the fx advance
             ba::weaponpreview::AfterFrame();
+            ba::previewinfo::AfterFrame();
+            ba::texstream::AfterFrame();
         }
         // every QTimer::singleShot in the process passes here, only the frame function's re-queue is changed
         void __fastcall hk_SingleShot(int msec, const void* receiver, const char* member)
@@ -1969,6 +1988,8 @@ namespace
         // re-emits itemSelectionChanged() once after GfxInitDone() ran.
         using MetacallFn = void (__fastcall*)(void*, int, int, void**);
         MetacallFn g_origMeta = nullptr;
+        int g_lodMenuId = -1;                     // LODMenuAboutToShow()'s
+        int g_bonesMenuId = -1;                   // BonesMenuMenuAboutToShow()'s
         int g_gfxDoneId = -1;                     // GfxInitDone()'s local method index in apePreviewWidget
         bool g_metaDone = false;                  // hook installed, or given up
         std::atomic<uint64_t> g_gfxDoneAt{ 0 };   // Now() when GfxInitDone() ran
@@ -1979,6 +2000,8 @@ namespace
             if (call == 0 && g_slotHook) g_slotHook(obj, id, false);
             g_origMeta(obj, call, id, args);
             if (call == 0 && g_slotHook) g_slotHook(obj, id, true);
+            if (call == 0 && id == g_lodMenuId && id >= 0) ba::previewinfo::OnLodMenu(obj);
+            if (call == 0 && id == g_bonesMenuId && id >= 0) ba::boneview::OnBonesMenu(obj);
             if (call == 0 /* QMetaObject::InvokeMetaMethod */ && id == g_gfxDoneId && !g_gfxDoneAt) g_gfxDoneAt = Now();
         }
         void HookGfxInitDone()
@@ -1995,6 +2018,10 @@ namespace
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(dispatch), &owner);
             if (idx < off || !dispatch || owner != GetModuleHandleW(nullptr)) { rp::Log("preview: GfxInitDone() not found (index %d, offset %d), the startup selection fix is off", idx, off); return; }
             g_gfxDoneId = idx - off;
+            const int lodMenu = qt.metaIndexOfSlot(mo, "LODMenuAboutToShow()");
+            g_lodMenuId = lodMenu >= off ? lodMenu - off : -1;
+            const int bonesMenu = qt.metaIndexOfSlot(mo, "BonesMenuMenuAboutToShow()");
+            g_bonesMenuId = bonesMenu >= off ? bonesMenu - off : -1;
             if (!rp::host->Detour(rp::self, dispatch, reinterpret_cast<void*>(&hk_Metacall), reinterpret_cast<void**>(&g_origMeta))) { rp::Log("preview: dispatcher detour failed"); return; }
             rp::Log("preview: startup selection fix installed (GfxInitDone() = method %d)", g_gfxDoneId);
         }
@@ -2043,25 +2070,38 @@ namespace
         const uintptr_t kReadSsi = 0x140270AA0;      // (const char* ssi name, Ssi* out): one ssi record from gdt.db
         const uintptr_t kReload = 0x140147250;       // (previewWindowOpts*): re-reads the lighting states (the Lighting slots call it)
         const uintptr_t kOpts = 0x14118D620;         // previewWindowOpts (pointer)
+        const uintptr_t kGfxThread = 0x14118D630, kGfxFailed = 0x14118D62B;   // GfxInit's thread handle, set = the renderer did not start
         const size_t kSsiSky = 32, kSkyCap = 64;     // Ssi: skyboxmodel
         const size_t kOptLit = 0x668, kOptWire = 0x669, kOptDrawSky = 0x66A, kOptState = 0x670;   // real lighting, wireframe, Draw Skybox, state 0..3
         const size_t kOptStates = 0x254, kSsiSize = 0xF4;                        // the four Ssi structs
         const char* const kNoRecordLight = "default_day";                        // the light of a sky no ssi record uses
+        const char* const kBakeVersion = "1";        // part of a bake's key: raise it when skylight.cpp's map or its Radiant switches change
         using ReadSsiFn = uintptr_t (__fastcall*)(const char*, void*);
         using ReloadFn = void (__fastcall*)(void*);
+        const uintptr_t kOpenLed = 0x1402E7560;      // FileUtil::OpenLED(const std::string& path, LEDFile* out)
+        const uintptr_t kSaveOpts = 0x140140D70;     // (previewWindowOpts*): writes the Preview registry keys, LightState = the state index
+        const size_t kOptLed = 0x170;                // previewWindowOpts: the LEDFile kReload builds the baked light from
+        const size_t kLedVolumes = 72, kVolumeMask = 4, kVolumeStates = 0x50, kStateSize = 0xF0;   // LEDFile, volume, ssi name per state
+        using OpenLedFn = char (__fastcall*)(const void*, void*);
+        OpenLedFn g_openLed = nullptr;
         ReadSsiFn g_orig = nullptr;
-        ReloadFn g_reload = nullptr;
+        ReloadFn g_reload = nullptr, g_saveOpts = nullptr;
         void** g_opts = nullptr;
+        HANDLE* g_gfxThread = nullptr;
+        const uint8_t* g_gfxFailed = nullptr;
         bool g_hooked = false;
         std::mutex g_mutex;
         bool g_on = false;                           // the custom sky is the lighting (read on GfxInit's thread too, under g_mutex)
         char g_sky[kSkyCap] = {}, g_ssi[kSkyCap] = {};   // its xmodel and the ssi record read for it
         std::atomic<uint64_t> g_swaps{ 0 };
         std::string g_pick;                          // [preview] skybox: the last custom sky (kept while a preset is on)
+        std::string g_baking, g_bakingKey;           // the picked sky whose light is being baked, the lighting before it stays until then
+        bool g_resume = false;                       // g_pick turns on once the preview is up
+        int g_presetState = -1;                      // the preset's lighting state while the baked light is ours, -1 = APE's light
         std::map<std::string, std::string> g_ssiOf;  // skybox xmodel (lower case) -> the ssi record that uses it (gdt.db)
         bool g_ssiLoaded = false;
         bool g_startupDone = false;
-        uint64_t g_lastCheck = 0, g_loadedAt = 0;
+        uint64_t g_lastCheck = 0;
         // the Rendering menu entry
         int g_idMenu = -1, g_idPreset[6] = { -1, -1, -1, -1, -1, -1 };   // apePreviewWidget local method indices
         void* g_action = nullptr;                    // "Custom Sky...", parented to the preview widget so the menu's clear() keeps it
@@ -2101,6 +2141,8 @@ namespace
         }
 
         void* Opts() { return g_opts ? *g_opts : nullptr; }
+        // GfxInit fills the states on its own thread, a reload before it has ended crashes
+        bool Ready() { return Opts() && *g_gfxThread && WaitForSingleObject(*g_gfxThread, 0) == WAIT_OBJECT_0 && !*g_gfxFailed; }
         char* Opt(void* opts, size_t off) { return static_cast<char*>(opts) + off; }
         char* StateSky(void* opts, int state) { return Opt(opts, kOptStates + kSsiSize * size_t(state) + kSsiSky); }
         int State(void* opts) { const int s = *reinterpret_cast<int*>(Opt(opts, kOptState)); return s >= 0 && s < 4 ? s : 0; }
@@ -2124,38 +2166,76 @@ namespace
             return true;
         }
 
+        // every row of a gdt.db query as (column name, text) pairs, false = gdt.db not readable
+        using Row = std::vector<std::pair<std::string, std::string>>;
+        bool Query(const std::string& sql, const std::function<void(const Row&)>& onRow)
+        {
+            HMODULE sq = GetModuleHandleW(L"sqlite64r.dll");
+            if (!sq || !rp::Ape()) return false;
+            using OpenFn = int (*)(const char*, void**, int, const char*); using PrepFn = int (*)(void*, const char*, int, void**, const char**);
+            using IntFn = int (*)(void*); using ColTextFn = const unsigned char* (*)(void*, int); using ColNameFn = const char* (*)(void*, int);
+            auto open = reinterpret_cast<OpenFn>(GetProcAddress(sq, "sqlite3_open_v2")); auto prep = reinterpret_cast<PrepFn>(GetProcAddress(sq, "sqlite3_prepare_v2"));
+            auto step = reinterpret_cast<IntFn>(GetProcAddress(sq, "sqlite3_step")); auto colText = reinterpret_cast<ColTextFn>(GetProcAddress(sq, "sqlite3_column_text"));
+            auto fin = reinterpret_cast<IntFn>(GetProcAddress(sq, "sqlite3_finalize")); auto close = reinterpret_cast<IntFn>(GetProcAddress(sq, "sqlite3_close"));
+            auto colCount = reinterpret_cast<IntFn>(GetProcAddress(sq, "sqlite3_column_count")); auto colName = reinterpret_cast<ColNameFn>(GetProcAddress(sq, "sqlite3_column_name"));
+            if (!open || !prep || !step || !colText || !fin || !close || !colCount || !colName) return false;
+            wchar_t pathW[1024] = {}; rp::Ape()->GdtDbPath(rp::self, pathW, 1024);
+            char path[2048] = {}; WideCharToMultiByte(CP_UTF8, 0, pathW, -1, path, sizeof path, nullptr, nullptr);
+            void* db = nullptr;
+            if (open(path, &db, 0x00000001 | 0x00010000 /* READONLY | FULLMUTEX */, nullptr) != 0) { if (db) close(db); return false; }
+            void* st = nullptr;
+            const bool ok = prep(db, sql.c_str(), -1, &st, nullptr) == 0;
+            while (ok && step(st) == 100)
+            {
+                Row row;
+                for (int i = 0, n = colCount(st); i < n; ++i)
+                {
+                    const char* name = colName(st, i); const char* text = reinterpret_cast<const char*>(colText(st, i));
+                    row.emplace_back(name ? name : "", text ? text : "");
+                }
+                onRow(row);
+            }
+            if (st) fin(st);
+            close(db);
+            return ok;
+        }
         // skybox -> ssi record from gdt.db, when several records use one sky the one named after it wins, else the first by name
         void LoadSsiMap()
         {
             if (g_ssiLoaded) return;
             g_ssiLoaded = true;
-            HMODULE sq = GetModuleHandleW(L"sqlite64r.dll");
-            if (!sq || !rp::Ape()) return;
-            using OpenFn = int (*)(const char*, void**, int, const char*); using PrepFn = int (*)(void*, const char*, int, void**, const char**);
-            using StepFn = int (*)(void*); using ColTextFn = const unsigned char* (*)(void*, int); using FinFn = int (*)(void*); using CloseFn = int (*)(void*);
-            auto open = reinterpret_cast<OpenFn>(GetProcAddress(sq, "sqlite3_open_v2")); auto prep = reinterpret_cast<PrepFn>(GetProcAddress(sq, "sqlite3_prepare_v2"));
-            auto step = reinterpret_cast<StepFn>(GetProcAddress(sq, "sqlite3_step")); auto colText = reinterpret_cast<ColTextFn>(GetProcAddress(sq, "sqlite3_column_text"));
-            auto fin = reinterpret_cast<FinFn>(GetProcAddress(sq, "sqlite3_finalize")); auto close = reinterpret_cast<CloseFn>(GetProcAddress(sq, "sqlite3_close"));
-            if (!open || !prep || !step || !colText || !fin || !close) return;
-            wchar_t pathW[1024] = {}; rp::Ape()->GdtDbPath(rp::self, pathW, 1024);
-            char path[2048] = {}; WideCharToMultiByte(CP_UTF8, 0, pathW, -1, path, sizeof path, nullptr, nullptr);
-            void* db = nullptr;
-            if (open(path, &db, 0x00000001 | 0x00010000 /* READONLY | FULLMUTEX */, nullptr) != 0) { if (db) close(db); rp::Log("sky: gdt.db not opened, custom skies use %s's light", kNoRecordLight); return; }
-            void* st = nullptr;
-            if (prep(db, "SELECT _name, skyboxmodel FROM ssi ORDER BY _name", -1, &st, nullptr) == 0)
+            const bool ok = Query("SELECT _name, skyboxmodel FROM ssi ORDER BY _name", [](const Row& row)
             {
-                while (step(st) == 100)
-                {
-                    const char* n = reinterpret_cast<const char*>(colText(st, 0)); const char* m = reinterpret_cast<const char*>(colText(st, 1));
-                    if (!n || !m || !*n || !*m) continue;
-                    const std::string ssi = n, sky = Lower(m), l = Lower(ssi);
-                    const bool named = sky == l + "_skybox" || sky == "skybox_" + l;
-                    if (g_ssiOf.find(sky) == g_ssiOf.end() || named) g_ssiOf[sky] = ssi;
-                }
-                fin(st);
-            }
-            close(db);
+                const std::string &ssi = row[0].second, sky = Lower(row[1].second), l = Lower(ssi);
+                if (ssi.empty() || sky.empty()) return;
+                const bool named = sky == l + "_skybox" || sky == "skybox_" + l;
+                if (g_ssiOf.find(sky) == g_ssiOf.end() || named) g_ssiOf[sky] = ssi;
+            });
+            if (!ok) { rp::Log("sky: gdt.db not read, custom skies use %s's light", kNoRecordLight); return; }
             rp::Log("sky: %zu skyboxes have an ssi record (their own light)", g_ssiOf.size());
+        }
+        // an ssi record's values: key = their hash (names a bake, the same on every PC), stops = its exposure
+        struct SsiInfo { std::string key; double stops = 0; };
+        SsiInfo InfoOf(const std::string& ssi)
+        {
+            SsiInfo info;
+            std::string name;
+            for (char ch : ssi) name += ch == '\'' ? std::string("''") : std::string(1, ch);
+            Query("SELECT * FROM ssi WHERE _name = '" + name + "'", [&](const Row& row)
+            {
+                uint64_t h = 14695981039346656037ull;
+                auto add = [&](const std::string& t) { for (unsigned char ch : t + "\n") h = (h ^ ch) * 1099511628211ull; };
+                add(kBakeVersion);
+                for (const auto& col : row)
+                {
+                    if (col.first == "PK_id" || (!col.first.empty() && col.first[0] == '_' && col.first != "_name")) continue;
+                    add(col.first); add(col.second);
+                    if (col.first == "stops") info.stops = atof(col.second.c_str());
+                }
+                char b[20]; snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
+                info.key = b;
+            });
+            return info;
         }
         std::string SsiOf(const std::string& sky)
         {
@@ -2190,12 +2270,68 @@ namespace
         bool Reapply(bool showSky)
         {
             void* opts = Opts();
-            if (!g_hooked || !opts) return false;
+            if (!g_hooked || !Ready()) return false;
             g_reload(opts);
             void* widget = PreviewWidget();
             if (showSky && !*Opt(opts, kOptDrawSky)) InvokeSlot(widget, "DrawSkybox()");   // a picked sky is meant to be seen
             if (widget && f.update) f.update(widget);
             return true;
+        }
+        // APE's std::string (VC11 layout)
+        struct ApeString { union { char buf[16]; const char* ptr; }; size_t size, cap; const char* c_str() const { return cap >= 16 ? ptr : buf; } };
+        // main thread, between frames: another .led becomes the preview's baked light, with the state named ssi. Reapply shows it.
+        // state: used when no state has that name, -1 = that is an error
+        bool OpenLight(const std::string& path, const std::string& ssi, int state, std::string* names = nullptr)
+        {
+            void* opts = Opts();
+            if (!g_openLed || !Ready() || GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+            char* led = Opt(opts, kOptLed);
+            ApeString name; name.ptr = path.c_str(); name.size = path.size(); name.cap = path.size() < 16 ? 16 : path.size();
+            const bool ok = g_openLed(&name, led) != 0;
+            char* vol = ok ? *reinterpret_cast<char**>(led + kLedVolumes) : nullptr;
+            if (!vol) { rp::Log("sky: APE could not read %s", path.c_str()); return false; }
+            for (int i = 0; i < 4; ++i)
+            {
+                if (!(*reinterpret_cast<uint32_t*>(vol + kVolumeMask) >> i & 1)) continue;
+                const char* n = reinterpret_cast<ApeString*>(vol + kVolumeStates + kStateSize * size_t(i))->c_str();
+                if (names) names[i] = n;
+                if (_stricmp(n, ssi.c_str()) == 0) state = i;
+            }
+            if (state < 0) return false;
+            *reinterpret_cast<int*>(Opt(opts, kOptState)) = state;
+            return true;
+        }
+        void KeepPresetState() { if (g_presetState < 0 && Opts()) g_presetState = State(Opts()); }
+        // APE's own light and lighting state again, Reapply or a preset slot shows them
+        void RestoreLight()
+        {
+            if (g_presetState < 0) return;
+            OpenLight(ba::skylight::StockLed(), "", g_presetState);
+            g_presetState = -1;
+        }
+        // APE saves the preset's lighting state, not the one of our light
+        void __fastcall hk_SaveOpts(void* opts)
+        {
+            int* state = reinterpret_cast<int*>(Opt(opts, kOptState));
+            const int ours = *state;
+            if (g_presetState >= 0) *state = g_presetState;
+            g_saveOpts(opts);
+            *state = ours;
+        }
+        // no bake to use: the preset whose exposure is closest to the record's
+        void OpenClosestLight(const std::string& ssi)
+        {
+            std::string names[4];
+            KeepPresetState();
+            if (!OpenLight(ba::skylight::StockLed(), kNoRecordLight, 1, names) || ssi.empty()) return;
+            const double stops = InfoOf(ssi).stops;
+            double best = 1e9;
+            for (int i = 0; i < 4; ++i)
+            {
+                if (names[i].empty()) continue;
+                const double d = std::fabs(InfoOf(names[i]).stops - stops);
+                if (d < best) { best = d; *reinterpret_cast<int*>(Opt(Opts(), kOptState)) = i; }
+            }
         }
         void Store(bool on, const std::string& sky)
         {
@@ -2206,27 +2342,57 @@ namespace
             strncpy_s(g_ssi, ssi.c_str(), _TRUNCATE);
         }
         std::string LightOf(const std::string& sky) { const std::string s = SsiOf(sky); return s.empty() ? std::string(kNoRecordLight) + " (no ssi record uses this sky)" : s; }
-        // the custom sky becomes the lighting
+        // the custom sky becomes the lighting, led = its bake, empty = the closest preset's
+        void Show(const std::string& sky, const std::string& led)
+        {
+            void* opts = Opts();
+            const std::string ssi = SsiOf(sky);
+            KeepPresetState();
+            bool own = !led.empty() && OpenLight(led, ssi, 0);
+            if (!own) { if (!led.empty()) ba::skylight::Drop(led); OpenClosestLight(ssi); }
+            Store(true, sky);
+            *Opt(opts, kOptLit) = 1; *Opt(opts, kOptWire) = 0;     // real lighting, as the preset slots set it
+            Reapply(true);
+            rp::Log("sky: custom sky %s, light from %s, %s", sky.c_str(), LightOf(sky).c_str(), own ? "its own bake" : "baked light of a preset");
+        }
+        void StopWaiting() { g_baking.clear(); g_bakingKey.clear(); g_resume = false; ba::previewinfo::SetNote(""); }
+        // a sky was picked: shown at once when its light is baked, else after the bake
         void Activate(const std::string& sky)
         {
             if (sky.empty()) return;
+            StopWaiting();
             g_pick = sky;
-            Store(true, sky);
             rp::ConfigSet("preview", "skybox", sky);
             rp::ConfigSet("preview", "skybox_on", "1");
-            if (void* opts = Opts()) { *Opt(opts, kOptLit) = 1; *Opt(opts, kOptWire) = 0; }   // real lighting, as the preset slots set it
-            const bool live = Reapply(true);
-            rp::Log("sky: custom sky %s, light from %s%s", sky.c_str(), LightOf(sky).c_str(), live ? "" : " (applies when the preview starts)");
+            if (!g_hooked) return;
+            if (!g_startupDone) { g_resume = true; return; }
+            const std::string ssi = SsiOf(sky);
+            if (ssi.empty() || !g_openLed) { Show(sky, ""); return; }
+            const std::string key = InfoOf(ssi).key, led = key.empty() ? "" : ba::skylight::Find(ssi, key);
+            if (!led.empty() || key.empty()) { Show(sky, led); return; }
+            g_baking = sky; g_bakingKey = key;
+            if (ba::skylight::Bake(ssi, key, true)) { ba::previewinfo::SetNote("Baking light..."); ba::previewinfo::Refresh(); }
+        }
+        // the bake of the picked sky ended
+        void PollBake()
+        {
+            if (g_baking.empty() || ba::skylight::Busy(g_bakingKey)) return;
+            const std::string sky = g_baking, led = ba::skylight::Find(SsiOf(sky), g_bakingKey);
+            StopWaiting();
+            if (led.empty() && rp::Ape() && rp::Ape()->Print)
+                rp::Ape()->Print(rp::self, ("Custom Sky: the light of " + sky + " was not baked (" + ba::skylight::LastError() + "), it uses the closest preset's.").c_str());
+            Show(sky, led);
         }
         // a preset (or Wireframe / No Lighting) was picked: its slot reloads the states, now without the custom sky
         void Deactivate(bool reload)
         {
-            {
-                std::lock_guard<std::mutex> lock(g_mutex);
-                if (!g_on) return;
-                g_on = false;
-            }
+            const bool waiting = g_resume || !g_baking.empty();
+            StopWaiting();
+            bool was;
+            { std::lock_guard<std::mutex> lock(g_mutex); was = g_on; g_on = false; }
+            if (!was && !waiting) return;
             rp::ConfigSet("preview", "skybox_on", "0");
+            RestoreLight();
             if (reload) Reapply(false);
             rp::Log("sky: custom sky off, the preset lighting is back");
         }
@@ -2257,7 +2423,7 @@ namespace
         void OnListRow(void*, int row)
         {
             if (g_filling || row < 0 || size_t(row) >= g_rows.size()) return;
-            if (IsOn() && g_rows[size_t(row)] == g_pick) return;
+            if ((IsOn() || !g_baking.empty()) && g_rows[size_t(row)] == g_pick) return;
             Activate(g_rows[size_t(row)]);
         }
         void ShowPicker()
@@ -2286,7 +2452,7 @@ namespace
         {
             // the click checked the entry (exclusive group) before anything changed: a remembered sky turns on right away,
             // the window picks another
-            if (!g_pick.empty() && !IsOn()) Activate(g_pick);
+            if (!g_pick.empty() && !IsOn() && g_baking.empty()) Activate(g_pick);
             ShowPicker();
         }
 
@@ -2365,18 +2531,16 @@ namespace
                 char buf[256] = {}; rp::host->ui->EditText(g_filter, buf, sizeof buf);
                 if (Lower(buf) != g_lastFilter) FillList();
             }
-            // the states may have been read before the plugin loaded (a hot reload, possibly with an older custom sky in them):
-            // once the preview is up, read them again
+            PollBake();
+            // once the preview is up: the states read again (a hot reload may have left a custom sky in them), then the saved sky
             if (g_startupDone) return;
             const uint64_t now = Now();
             if (g_lastCheck && Ms(now - g_lastCheck) < 500.0) return;
             g_lastCheck = now;
-            void* opts = Opts();
-            if (preview::g_frames == 0 && !(opts && *StateSky(opts, State(opts)) && Ms(now - g_loadedAt) > 3000.0)) return;
-            if (!opts) return;
+            if (!Ready()) return;
             g_startupDone = true;
-            if (IsOn()) { *Opt(opts, kOptLit) = 1; *Opt(opts, kOptWire) = 0; }
             Reapply(false);
+            if (g_resume) Activate(g_pick);
         }
 
         void Install()
@@ -2386,18 +2550,27 @@ namespace
             void* reload = rp::Ape()->ApeAddress(rp::self, kReload);
             g_opts = static_cast<void**>(rp::Ape()->ApeAddress(rp::self, kOpts));
             auto isEntry = [](void* p) { DWORD64 base = 0; PRUNTIME_FUNCTION fn = p ? RtlLookupFunctionEntry(DWORD64(p), &base, nullptr) : nullptr; return fn && DWORD64(fn->BeginAddress) + base == DWORD64(p); };
-            if (!isEntry(read) || !isEntry(reload) || !g_opts) { rp::Log("sky: APE's lighting code not found, no custom sky"); g_opts = nullptr; return; }
+            g_gfxThread = static_cast<HANDLE*>(rp::Ape()->ApeAddress(rp::self, kGfxThread));
+            g_gfxFailed = static_cast<const uint8_t*>(rp::Ape()->ApeAddress(rp::self, kGfxFailed));
+            if (!isEntry(read) || !isEntry(reload) || !g_opts || !g_gfxThread || !g_gfxFailed) { rp::Log("sky: APE's lighting code not found, no custom sky"); g_opts = nullptr; return; }
             g_reload = reinterpret_cast<ReloadFn>(reload);
+            void* openLed = rp::Ape()->ApeAddress(rp::self, kOpenLed);
+            if (isEntry(openLed)) g_openLed = reinterpret_cast<OpenLedFn>(openLed);
             if (!rp::host->Detour(rp::self, read, reinterpret_cast<void*>(&hk_ReadSsi), reinterpret_cast<void**>(&g_orig))) { rp::Log("sky: detour failed"); return; }
+            void* save = rp::Ape()->ApeAddress(rp::self, kSaveOpts);
+            if (!isEntry(save) || !rp::host->Detour(rp::self, save, reinterpret_cast<void*>(&hk_SaveOpts), reinterpret_cast<void**>(&g_saveOpts))) rp::Log("sky: settings writer not found, APE may start in another preset");
             BindFns();
             preview::g_slotHook = &OnSlot;
             g_hooked = true;
-            g_loadedAt = Now();
-            rp::Log("sky: installed (custom sky %s%s)", g_pick.empty() ? "none" : g_pick.c_str(), IsOn() ? ", on" : ", off");
+            rp::Log("sky: installed (custom sky %s%s)", g_pick.empty() ? "none" : g_pick.c_str(), g_resume ? ", on" : ", off");
         }
         void Uninstall()
         {
             preview::g_slotHook = nullptr;
+            StopWaiting();
+            { std::lock_guard<std::mutex> lock(g_mutex); g_on = false; }
+            if (g_presetState >= 0) { RestoreLight(); Reapply(false); }     // the next plugin load starts from APE's light
+            ba::skylight::Shutdown();
             if (g_action && qt.deleteLater) qt.deleteLater(g_action);   // only in a closed menu here, APE's next clear() drops it anyway
             g_action = nullptr;
             g_dlg = g_filter = g_list = nullptr;                // the host hides and deletes the window
@@ -2413,7 +2586,8 @@ namespace
                      g_hooked ? 1 : 0, IsOn() ? "on" : "off", g_pick.c_str(), ssi.c_str(), (unsigned long long)g_swaps.load(), g_idMenu >= 0 ? (g_action ? "entry" : "slot found") : "not yet",
                      opts ? "up" : "not started", opts ? (*Opt(opts, kOptLit) ? "on" : "off") : "-", opts ? (*Opt(opts, kOptWire) ? "on" : "off") : "-", opts ? State(opts) : -1,
                      opts ? StateSky(opts, State(opts)) : "", sun[0], sun[1], opts ? (*Opt(opts, kOptDrawSky) ? "on" : "off") : "-");
-            return buf;
+            return std::string(buf) + "; light " + (g_presetState < 0 ? "APE's" : "ours, preset state " + std::to_string(g_presetState))
+                 + (g_baking.empty() ? "" : ", waiting for " + g_baking) + "; " + ba::skylight::Status();
         }
     }
 
@@ -3129,6 +3303,43 @@ namespace
             rp::Log("fastopen: asset field popups made lazy (%s)", g_on ? "on" : "off by [open] lazy_popups=0");
             InstallSwap(w);
         }
+        //, completer models.
+        bool AttachList(void* edit, const char* type)
+        {
+            const uintptr_t kListModel = 0x14007BEA0;   // (asset db, const QByteArray& "type1|type2", const QList& image usages) -> QStringListModel*, made on first use
+            static const uint8_t kHead[] = {0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xE1, 0x48, 0x81};
+            const uint8_t* list = rp::Ape() ? static_cast<const uint8_t*>(rp::Ape()->ApeAddress(rp::self, kListModel)) : nullptr;
+            void* const* db = rp::Ape() ? static_cast<void* const*>(rp::Ape()->ApeAddress(rp::self, 0x14118D298)) : nullptr;
+            if (!edit || !list || !db || !*db || memcmp(list, kHead, sizeof kHead) || !qt.opNew) return false;
+            HMODULE w = GetModuleHandleW(L"Qt5Widgets64r.dll"), c = GetModuleHandleW(L"Qt5Core64r.dll");
+            const auto make = reinterpret_cast<void* (*)(void*, void*)>(GetProcAddress(w, "??0QCompleter@@QEAA@PEAVQObject@@@Z"));
+            const auto setModel = reinterpret_cast<void (*)(void*, void*)>(GetProcAddress(w, "?setModel@QCompleter@@QEAAXPEAVQAbstractItemModel@@@Z"));
+            const auto setFilter = reinterpret_cast<void (*)(void*, int)>(GetProcAddress(w, "?setFilterMode@QCompleter@@QEAAXV?$QFlags@W4MatchFlag@Qt@@@@@Z"));
+            const auto setCompleter = reinterpret_cast<void (*)(void*, void*)>(GetProcAddress(w, "?setCompleter@QLineEdit@@QEAAXPEAVQCompleter@@@Z"));
+            const auto connect = reinterpret_cast<void* (*)(void*, const void*, const char*, const void*, const char*, int)>(
+                GetProcAddress(c, "?connect@QObject@@SA?AVConnection@QMetaObject@@PEBV1@PEBD01W4ConnectionType@Qt@@@Z"));
+            const auto unconnect = reinterpret_cast<void (*)(void*)>(GetProcAddress(c, "??1Connection@QMetaObject@@QEAA@XZ"));
+            const auto baMake = reinterpret_cast<void* (*)(void*, const char*, int)>(GetProcAddress(c, "??0QByteArray@@QEAA@PEBDH@Z"));
+            const auto baDtor = reinterpret_cast<void (*)(void*)>(GetProcAddress(c, "??1QByteArray@@QEAA@XZ"));
+            if (!make || !setModel || !setFilter || !setCompleter || !connect || !unconnect || !baMake || !baDtor) return false;
+            void* key = nullptr;
+            baMake(&key, type, -1);
+            static QListDataD empty = {-1, 0, 0, 0, {nullptr}};
+            QListRaw none{&empty};
+            void* model = reinterpret_cast<void* (*)(void*, const void*, const void*)>(uintptr_t(list))(*db, &key, &none);
+            baDtor(&key);
+            if (!model) return false;
+            void* completer = qt.opNew(16);
+            make(completer, edit);
+            if (g_installed && g_on) g_deferred.insert(completer);
+            setModel(completer, model);
+            setFilter(completer, 1);                                                    // Qt::MatchContains
+            setCompleter(edit, completer);
+            void* link = nullptr;
+            connect(&link, completer, "2activated(QString)", edit, "2editingFinished()", 2);   // queued: the field takes the text after the signal
+            unconnect(&link);
+            return true;
+        }
         std::string Status()
         {
             char buf[512];
@@ -3493,6 +3704,82 @@ namespace
             rp::Log("theme: link colour #%06x%s, %d labels refreshed", want, rgb < 0 ? " (Qt's default)" : "", refreshed);
         }
 
+        // ---- Deleted and cut assets in the tree ----
+        // APE colours them white with its Treyarch flag and grey without. Under a sheet the colour comes from the sheet's palette.
+        // An unmarked item gets an empty brush from APE, which Qt draws black: its colour is cleared so the sheet's text colour shows.
+        const uintptr_t kMarkItem = 0x140066790;       // sets a tree item's text, font and colour from its entry
+        const uintptr_t kIsModified = 0x140062E90;     // bool(entry): has unsaved changes (dark red in the tree)
+        const size_t off_Entry_Deleted = 0x24;         // entry byte: deleted or cut, not purged yet
+        using MarkItem = void (__fastcall*)(void* entry);
+        MarkItem g_origMark = nullptr;
+        using IsModified = bool (__fastcall*)(void* entry);
+        IsModified g_isModified = nullptr;
+        void* g_markLive = nullptr;
+        int g_deletedColor = -1;                       // 0xRRGGBB, -1 = APE's own colour
+        void __fastcall hk_MarkItem(void* entry)
+        {
+            g_origMark(entry);
+            void* item = entry ? *static_cast<void**>(entry) : nullptr;
+            if (!item) return;
+            if (!static_cast<uint8_t*>(entry)[off_Entry_Deleted])
+            {
+                if (!g_isModified || g_isModified(entry)) return;
+                alignas(16) unsigned char none[24] = {}; qt.variantCtor(none);
+                qt.itemSetData(item, 0, 9 /* Qt::ForegroundRole */, none);
+                return;
+            }
+            int rgb = g_deletedColor;
+            if (rgb < 0) return;
+            alignas(16) unsigned char color[32] = {}; qt.colorCtorRgb(color, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255);
+            alignas(16) unsigned char brush[16] = {}; qt.brushCtorColor(brush, color, 1 /* SolidPattern */);
+            qt.itemSetForeground(item, 0, brush);
+            qt.brushDtor(brush);
+        }
+        // white where it stands out from the sheet's text, else the sheet's disabled colour, pulled toward the text until it reads
+        int DeletedColorFor(const std::string& sheet)
+        {
+            int text, base, disabled;
+            if (!HeaderColor(sheet, "text", text) || !HeaderColor(sheet, "base", base) || !HeaderColor(sheet, "disabled", disabled)) return -1;
+            if (Luminance(base) < 0.18 && Contrast(0xffffff, text) >= 1.6) return 0xffffff;
+            for (int i = 0; i < 10 && Contrast(disabled, base) < 3; ++i) disabled = Mix(disabled, text, 0.1);
+            return disabled;
+        }
+        int g_marked = 0;                              // deleted items found by the last repaint
+        void RepaintDeleted(void* item)
+        {
+            for (int i = 0, n = qt.childCount(item); i < n; ++i)
+            {
+                void* ch = qt.child(item, i);
+                uint8_t* entry = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(ch) + filt::off_Item_Entry);
+                if (entry && entry[off_Entry_Deleted]) { hk_MarkItem(entry); ++g_marked; }
+                RepaintDeleted(ch);
+            }
+        }
+        // after SyncFlag: APE's own colour depends on the flag
+        void ApplyDeletedColor(int rgb)
+        {
+            if (!g_origMark) return;
+            g_deletedColor = rgb;
+            g_marked = 0;
+            void* tree = FindTree();
+            for (int i = 0, n = tree ? qt.topLevelItemCount(tree) : 0; i < n; ++i) RepaintDeleted(qt.topLevelItem(tree, i));
+        }
+        void InstallMark()
+        {
+            if (!qt.itemSetForeground || !qt.brushCtorColor || !qt.brushDtor || !qt.colorCtorRgb) { rp::Log("theme: Qt exports missing, deleted assets keep APE's colour"); return; }
+            void* target = rp::Ape()->ApeAddress(rp::self, kMarkItem);
+            DWORD64 base = 0; PRUNTIME_FUNCTION fn = target ? RtlLookupFunctionEntry(DWORD64(target), &base, nullptr) : nullptr;
+            const uint8_t code[] = { 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x09, 0x48, 0x85, 0xC9 };   // +0xF: mov rbx, rcx / mov rcx, [rcx] / test rcx, rcx
+            if (!fn || DWORD64(fn->BeginAddress) + base != DWORD64(target) || memcmp(static_cast<uint8_t*>(target) + 0xF, code, sizeof code) != 0)
+                { rp::Log("theme: the tree item colouring was not recognised, deleted assets keep APE's colour"); return; }
+            if (!rp::host->Detour(rp::self, target, reinterpret_cast<void*>(&hk_MarkItem), reinterpret_cast<void**>(&g_origMark))) { g_origMark = nullptr; rp::Log("theme: detour of the tree item colouring failed"); return; }
+            g_markLive = target;
+            void* mod = rp::Ape()->ApeAddress(rp::self, kIsModified);
+            fn = mod ? RtlLookupFunctionEntry(DWORD64(mod), &base, nullptr) : nullptr;
+            if (fn && DWORD64(fn->BeginAddress) + base == DWORD64(mod) && qt.itemSetData && qt.variantCtor) g_isModified = reinterpret_cast<IsModified>(mod);
+            else rp::Log("theme: undeleted assets keep APE's colour");
+        }
+
         // "default" means APE's own flag
         std::string FlagTheme() { return g_flag && *g_flag ? themeicons::kClassicTreyarch : "classic"; }
         const Entry* Find(const std::string& name)
@@ -3526,9 +3813,11 @@ namespace
             if (!e) { why = "no theme named '" + name + "' (see 'theme list')"; return false; }
             KnowStartState();
             uint64_t t0 = Now();
+            int deleted = -1;
             std::string style;
             if (e->classic)                     // what QT_SetTheme does with the flag off
             {
+                themeicons::SetDark("", "classic");
                 themeicons::Use(themeicons::PackFor(Dir(), e->name, "", L""));
                 themeicons::UseTitleBar("", "classic");
                 style = "WindowsVista";
@@ -3544,6 +3833,7 @@ namespace
                 if (style.empty()) style = "WindowsVista";
                 size_t cut = e->file.find_last_of(L"\\/");
                 std::wstring sheetDir = cut == std::wstring::npos ? Dir() : e->file.substr(0, cut);
+                themeicons::SetDark(sheet, e->name);
                 themeicons::Use(themeicons::PackFor(Dir(), e->name, sheet, sheetDir), themeicons::LogoFor(sheet, sheetDir, "ape"));   // before the sheet, so its url(:/...) images come from the pack too
                 themeicons::UseTitleBar(sheet, e->name);   // Treyarch: built-in colours
                 sheet = Resolve(sheet, sheetDir);
@@ -3557,10 +3847,12 @@ namespace
                 // Light, Classic and Classic Treyarch keep Qt's blue links, the rest take the accent
                 bool asBefore = Lower(e->name) == "light" || themeicons::IsClassicTreyarch(e->name);
                 ApplyLinkColor(asBefore ? -1 : LinkColorFor(sheet));
+                deleted = DeletedColorFor(sheet);
             }
             g_applied = e->name;
             themeedit::ClearEdited();                 // a theme replaces the editor's unsaved edit
             SyncFlag(e->name);
+            ApplyDeletedColor(deleted);
             g_lastMs = Ms(Now() - t0);
             rp::Log("theme: '%s' applied (style %s) in %.0f ms", e->name.c_str(), style.c_str(), g_lastMs);
             return true;
@@ -3685,12 +3977,14 @@ namespace
             KnowStartState();
             std::string style = StyleDirective(sheetText);
             if (style.empty()) style = "plastique";
+            themeicons::SetDark(sheetText);
             themeicons::Use(themeicons::PackFor(Dir(), "_preview", sheetText, Dir()));
             themeicons::UseTitleBar(sheetText);
             if (Lower(style) != Lower(g_style) && SetStyle(style)) g_style = style;
             SetSheet(Resolve(sheetText, Dir()));
             g_sheetSet = true;
             ApplyLinkColor(LinkColorFor(sheetText));
+            ApplyDeletedColor(DeletedColorFor(sheetText));
         }
         // the Theme combo, refilled after Save As with the new theme selected (not a pick, OK applies it)
         void FillThemeCombo(const std::string& select)
@@ -3871,6 +4165,7 @@ namespace
                 if (b[0] == 0x0F && b[1] == 0xB6 && b[2] == 0x15 && b + 7 + disp == static_cast<const uint8_t*>(flag)) g_flag = static_cast<uint8_t*>(flag);
             }
             if (!g_flag) rp::Log("theme: APE's theme flag not recognised; Treyarch will not be remembered by APE itself");
+            InstallMark();
             void* target = rp::Ape()->ApeAddress(rp::self, kPrefsCtor);
             DWORD64 base = 0; PRUNTIME_FUNCTION fn = target ? RtlLookupFunctionEntry(DWORD64(target), &base, nullptr) : nullptr;
             if (!fn || DWORD64(fn->BeginAddress) + base != DWORD64(target)) { rp::Log("theme: Preferences dialog not found, the theme picker is off (command 'theme <name>' still works)"); return; }
@@ -3907,7 +4202,7 @@ namespace
                 rp::Log("theme: first run, '%s' picked", g_current.c_str());
             }
             std::string l = Lower(g_current);
-            if (l.empty() || l == "default") { g_applied = FlagTheme(); themeicons::Use(themeicons::PackFor(Dir(), g_applied, "", L"")); themeicons::UseTitleBar("", g_applied); return; }
+            if (l.empty() || l == "default") { g_applied = FlagTheme(); themeicons::SetDark("", g_applied); themeicons::Use(themeicons::PackFor(Dir(), g_applied, "", L"")); themeicons::UseTitleBar("", g_applied); return; }
             std::string why;
             if (!Apply(g_current, why)) { g_lastError = why; rp::Log("theme: %s", why.c_str()); g_applied = FlagTheme(); }
         }
@@ -4346,11 +4641,13 @@ namespace
         preview::g_maxFps = rp::ConfigGetInt("preview", "max_fps", 60); if (preview::g_maxFps < 0) preview::g_maxFps = 0; if (preview::g_maxFps > 1000) preview::g_maxFps = 1000;
         preview::Install();
         sky::g_pick = rp::ConfigGet("preview", "skybox", "");
-        sky::Store(rp::ConfigGetBool("preview", "skybox_on", false), sky::g_pick);
+        sky::g_resume = !sky::g_pick.empty() && rp::ConfigGetBool("preview", "skybox_on", false);
+        ba::skylight::Install();
         sky::Install();
         convert::g_on = rp::ConfigGetBool("preview", "fast_convert", true);
         convert::Install();
         ba::vcache::Install();
+        ba::texstream::Install();
         autolod::Install();
         formats::Configure(rp::ConfigGet("images", "extra_formats", "jpg,jpeg"));
         formats::Install();
@@ -4363,9 +4660,12 @@ namespace
         ba::actionlog::Setup();
         ba::colorpicker::Install();
         ba::notesounds::Install();
+        ba::playspeed::Install();
         ba::previewfix::Install();
         ba::weaponpreview::Install();
         ba::notefx::Install();
+        ba::previewinfo::Install();
+        ba::boneview::Install();
         discordrpc::Setup("ape", "APE (Asset Property Editor)");
         ba::settingslist::Register();
         return 1;
@@ -4378,10 +4678,12 @@ namespace
         ba::actionlog::Shutdown();
         ba::colorpicker::Shutdown();
         ba::previewbar::Shutdown();
+        ba::previewinfo::Shutdown();
         ba::notefx::Shutdown();
         ba::notesounds::Shutdown();
         ba::previewfix::Shutdown();
         ba::weaponpreview::Shutdown();
+        ba::texstream::Shutdown();
         themeicons::Shutdown();
         awi::Uninstall();
         sky::Uninstall();
@@ -4407,6 +4709,8 @@ namespace
         ba::notesounds::Tick();
         ba::weaponpreview::Tick();
         ba::previewbar::Tick();
+        ba::previewinfo::Tick();
+        ba::texstream::Tick();
         if (discordrpc::Due()) discordrpc::Update(DiscordActivity());
         uint64_t now = Now();
         if (g_tickPrev) { uint64_t gap = now - g_tickPrev; if (gap > g_tickMaxGap) { g_tickMaxGap = gap; g_tickMaxAt = now; } }
@@ -4446,9 +4750,13 @@ namespace
         if (ba::colorpicker::Command(c, reply)) return reply.c_str();
         if (ba::filesearch::Command(c, reply)) return reply.c_str();
         if (ba::vcache::Command(c, reply)) return reply.c_str();
+        if (ba::texstream::Command(c, reply)) return reply.c_str();
         if (ba::notesounds::Command(c, reply)) return reply.c_str();
         if (ba::notefx::Command(c, reply)) return reply.c_str();
         if (ba::previewbar::Command(c, reply)) return reply.c_str();
+        if (ba::playspeed::Command(c, reply)) return reply.c_str();
+        if (ba::previewinfo::Command(c, reply)) return reply.c_str();
+        if (ba::boneview::Command(c, reply)) return reply.c_str();
         if (ba::previewfix::Command(c, reply)) return reply.c_str();
         if (ba::weaponpreview::Command(c, reply)) return reply.c_str();
         if (discordrpc::Command(c, reply)) return reply.c_str();
@@ -4557,11 +4865,13 @@ namespace
         }
         if (c == "sky") { reply = sky::Status(); return reply.c_str(); }
         if (c == "sky list") { reply.clear(); for (auto& n : sky::ListSkies()) reply += n + "\n"; if (reply.empty()) reply = "no skyboxes found in gdt.db"; return reply.c_str(); }
-        if (c == "sky refresh") { sky::g_ssiLoaded = false; sky::g_ssiOf.clear(); if (sky::IsOn()) sky::Activate(sky::g_pick); reply = sky::Status(); return reply.c_str(); }
+        if (c == "sky refresh") { sky::g_ssiLoaded = false; sky::g_ssiOf.clear(); if (sky::IsOn() || !sky::g_baking.empty()) sky::Activate(sky::g_pick); reply = sky::Status(); return reply.c_str(); }
         if (c == "sky pick") { sky::ShowPicker(); reply = "picker shown"; return reply.c_str(); }
-        if (c == "sky menutest" || c == "sky menutest close")
+        if (c == "sky menutest" || c.rfind("sky menutest ", 0) == 0)
         {
-            // test only: open the preview's Rendering menu (the tool button whose menu holds Night) without the mouse, or close it
+            // test only: open a menu of the Preview bar without the mouse, by its button's tool tip ("lod", none = Rendering), or close it
+            const std::string tip = c == "sky menutest" ? "Rendering" : c == "sky menutest lod" ? "LOD" : c.substr(13);
+            std::string tips;
             reply.clear();
             if (c == "sky menutest close")
             {
@@ -4575,14 +4885,41 @@ namespace
             {
                 void* t = rp::host->ui->FindChild(dock, "QToolButton", i);
                 if (!t) break;
-                if (TakeString(qt.toolTip, t) == "Rendering") b = t;
+                const std::string is = TakeString(qt.toolTip, t);
+                tips += " '" + is + "'";
+                if (is == tip) b = t;
             }
-            if (b && qt.timerSingleShot) { qt.timerSingleShot(0, b, "1showMenu()"); reply = "showMenu queued on the Rendering button"; }
-            else reply = "no Rendering button";
+            if (b && qt.timerSingleShot) { qt.timerSingleShot(0, b, "1showMenu()"); reply = "showMenu queued"; }
+            else reply = "no such button, there are" + tips;
             return reply.c_str();
         }
         if (c.rfind("sky slot ", 0) == 0) { reply = sky::InvokeSlot(sky::PreviewWidget(), c.substr(9).c_str()) ? sky::Status() : "no such slot"; return reply.c_str(); }   // test: LightingDay() ...
         if (c == "sky off") { sky::Deactivate(true); reply = sky::Status(); return reply.c_str(); }
+        if (c.rfind("sky led ", 0) == 0)    // test: sky led <ssi> <path of a .led>
+        {
+            const size_t sp = c.find(' ', 8);
+            if (sp == std::string::npos) return "sky led <ssi> <path>";
+            sky::KeepPresetState();
+            reply = sky::OpenLight(c.substr(sp + 1), c.substr(8, sp - 8), -1) ? "loaded" : "not loaded";
+            sky::Reapply(false);
+            return reply.c_str();
+        }
+        if (c == "sky save")                // test: APE's own Preview settings writer, as at close
+        {
+            if (!sky::Opts() || !sky::g_saveOpts) return "preview not up";
+            reinterpret_cast<sky::ReloadFn>(rp::Ape()->ApeAddress(rp::self, sky::kSaveOpts))(sky::Opts());
+            return "saved";
+        }
+        if (c.rfind("sky bake ", 0) == 0)   // sky bake <skybox> ...: bakes queued without showing them
+        {
+            std::istringstream in(c.substr(9)); std::string sky; reply.clear();
+            while (in >> sky)
+            {
+                const std::string ssi = sky::SsiOf(sky), key = ssi.empty() ? "" : sky::InfoOf(ssi).key;
+                reply += sky + ": " + (key.empty() ? "no ssi record" : !ba::skylight::Find(ssi, key).empty() ? "baked" : ba::skylight::Bake(ssi, key, false) ? "queued" : "failed") + "\n";
+            }
+            return reply.c_str();
+        }
         if (c.rfind("sky ", 0) == 0) { sky::Activate(c.substr(4)); reply = sky::Status(); return reply.c_str(); }
         if (c == "awi" || c.rfind("awi ", 0) == 0) { reply = awi::Command(c.size() > 4 ? c.substr(4) : ""); return reply.c_str(); }
         if (c.rfind("iotrace ", 0) == 0) { reply = iotrace::Start(atoi(c.substr(8).c_str())); return reply.c_str(); }
@@ -4624,6 +4961,21 @@ namespace
         if (c == "dxvk 0" || c == "dxvk 1") { reply = dxvk::Set(c.back() == '1'); return reply.c_str(); }
         if (c == "dxvk prefs 0" || c == "dxvk prefs 1") { reply = theme::PrefsOkTest(c.back() == '1'); return reply.c_str(); }
         if (c == "dxvk restart") { dxvk::Restart(); reply = "restarting APE"; return reply.c_str(); }
+        if (c.rfind("tree slot ", 0) == 0)
+        {
+            // test harness: a context menu slot of the asset tree on the selected items ("tree slot ContextDeleteAsset")
+            void* tree = FindTree();
+            static std::string member; member = "1" + c.substr(10) + "()";
+            if (!tree || !qt.timerSingleShot) { reply = "no tree"; return reply.c_str(); }
+            qt.timerSingleShot(0, tree, member.c_str());
+            reply = "queued " + c.substr(10); return reply.c_str();
+        }
+        if (c == "theme deleted" || c == "theme deleted stock")   // stock: APE's own colour until the next theme change
+        {
+            if (c == "theme deleted stock") theme::ApplyDeletedColor(-1);
+            snprintf(buf, sizeof buf, "deleted assets: %s, colour %s%06x, %d repainted by the last theme change", theme::g_markLive ? "hooked" : "not hooked", theme::g_deletedColor < 0 ? "APE's own " : "#", theme::g_deletedColor < 0 ? 0 : theme::g_deletedColor, theme::g_marked);
+            reply = buf; return reply.c_str();
+        }
         if (c == "theme" || c == "theme status") { reply = theme::Status(); return reply.c_str(); }
         if (c == "theme list") { reply = theme::List(); return reply.c_str(); }
         if (c == "theme rescan") { theme::Scan(); reply = theme::List(); return reply.c_str(); }
@@ -4706,6 +5058,8 @@ namespace
     }
 }
 
+bool ba::AttachAssetList(void* lineEdit, const char* type) { return fastopen::AttachList(lineEdit, type); }
+
 extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(ModToolsPlugin* self, const ModToolsHostApi* host)
 {
     rp::Bind(self, host);
@@ -4714,7 +5068,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.apiVersion = MODTOOLS_PLUGIN_API_VERSION;
     api.name = "APEPlus";
     api.displayName = "APE+";
-    api.version = "1.2.0";
+    api.version = "1.2.1";
     api.author = "Figglebottom";
     api.description = "QOL fixes and improvements to APE.";
     api.url = "https://github.com/Aidan601/MTPlugins/tree/main/plugins/APEPlus";

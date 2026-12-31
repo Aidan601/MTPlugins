@@ -80,6 +80,7 @@ typedef struct _FROZEN_THREADS
     LPDWORD pItems;         // Data heap
     UINT    capacity;       // Size of allocated data heap, items
     UINT    size;           // Actual number of data items
+    HANDLE   hTurn;         // Held from Freeze to Unfreeze
 } FROZEN_THREADS, *PFROZEN_THREADS;
 
 //-------------------------------------------------------------------------
@@ -325,6 +326,42 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
 }
 
 //-------------------------------------------------------------------------
+// Two DLLs with their own MinHook that freeze at the same time suspend each other for good.
+// One named mutex per process makes them take turns, the timeout covers an owner that something else suspended.
+static HANDLE TakeTurn(VOID)
+{
+    WCHAR  name[] = L"Local\\MTPlugins.MinHook.00000000";
+    HANDLE hTurn;
+    DWORD  result, pid = GetCurrentProcessId();
+    UINT   i;
+
+    for (i = 0; i < 8; ++i, pid >>= 4)
+        name[ARRAYSIZE(name) - 2 - i] = L"0123456789ABCDEF"[pid & 15];
+    hTurn = CreateMutexW(NULL, FALSE, name);
+    if (hTurn == NULL)
+        return NULL;
+
+    result = WaitForSingleObject(hTurn, 5000);
+    if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED)
+    {
+        CloseHandle(hTurn);
+        return NULL;
+    }
+    return hTurn;
+}
+
+//-------------------------------------------------------------------------
+static VOID EndTurn(PFROZEN_THREADS pThreads)
+{
+    if (pThreads->hTurn != NULL)
+    {
+        ReleaseMutex(pThreads->hTurn);
+        CloseHandle(pThreads->hTurn);
+        pThreads->hTurn = NULL;
+    }
+}
+
+//-------------------------------------------------------------------------
 static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
 {
     MH_STATUS status = MH_OK;
@@ -332,8 +369,10 @@ static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
     pThreads->pItems   = NULL;
     pThreads->capacity = 0;
     pThreads->size     = 0;
+    pThreads->hTurn    = TakeTurn();
     if (!EnumerateThreads(pThreads))
     {
+        EndTurn(pThreads);
         status = MH_ERROR_MEMORY_ALLOC;
     }
     else if (pThreads->pItems != NULL)
@@ -387,6 +426,7 @@ static VOID Unfreeze(PFROZEN_THREADS pThreads)
 
         HeapFree(g_hHeap, 0, pThreads->pItems);
     }
+    EndTurn(pThreads);
 }
 
 //-------------------------------------------------------------------------

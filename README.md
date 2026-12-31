@@ -6,6 +6,8 @@ A plugin system for the Black Ops III mod tools editors. Works with Radiant (map
 
 Download `MTPlugins-Setup-<version>.exe` from the Releases page and run it. It finds your Black Ops III folder, lets you pick the plugins, and adds them to the mod tools without replacing anything; start Radiant or APE as usual and press Ctrl+Shift+P for the Plugins window, where you can turn plugins on and off and change their settings. Setup can also add the launcher, Radiant and APE to the Start menu. Uninstall it from Windows Settings > Apps.
 
+To try new features before they are released, tick **Get experimental builds** in the Plugins window. These builds can have bugs: Plugins > Report a problem saves a report to send. **Go back to stable**, in the same place, returns you to the latest release. Their code is on the `experimental` branch.
+
 ## Plugins
 
 | Plugin | What it does |
@@ -22,7 +24,7 @@ Visual Studio 2026 (v145 toolset), x64. Run `build.bat` (Release by default); ou
 
 ## Finding more plugins
 
-In the Plugins window, **Browse plugins** lists every plugin in the public plugin list, including other people's, and installs or updates one with a click. The Search plugins box filters both lists, and each editor asks at start when a plugin you installed has an update (Plugins > Check for updates... asks right away). Each file is checked against the SHA-256 in the list before it is installed. To add your own plugin to the list, see [MTPlugins-Index](https://github.com/Aidan601/MTPlugins-Index).
+In the Plugins window, the **Browse** tab lists every plugin in the public plugin list, including other people's, and installs or updates one with a click. The search box filters the lists, and each editor asks at start when a plugin you installed has an update (Plugins > Check for updates... asks right away). Each file is checked against the SHA-256 in the list before it is installed. To add your own plugin to the list, see [MTPlugins-Index](https://github.com/Aidan601/MTPlugins-Index).
 
 ## Writing a plugin
 
@@ -44,6 +46,6 @@ Building a new feature or a bigger overhaul of how something works? Make it its 
 
 ## License
 
-MTPlugins is licensed under the GNU General Public License, version 3, with one additional term under its section 7(b): anything that includes or is derived from this code must credit Figglebottom and the MTPlugins project where its users can see it (a README, an About dialog or the download page). Writing your own plugin with the SDK needs no credit; copying or forking the host or the plugins here does. The full text is in `LICENSE`. MinHook (`src\third_party\minhook`) keeps its BSD 2-clause license.
+MTPlugins is licensed under the GNU General Public License, version 3, with one additional term under its section 7(b): anything that includes or is derived from this code must credit Figglebottom and the MTPlugins project where its users can see it (a README, an About dialog or the download page). Writing your own plugin with the SDK needs no credit; copying or forking the host or the plugins here does. The full text is in `LICENSE`. MinHook, meshoptimizer and DXVK keep their own licenses (`installer\NOTICES.txt`). The game content that Setup installs with APE+ (animations, sounds, sky lighting) is not under the GPL and belongs to its owners.
 
 Not affiliated with or endorsed by Activision or Treyarch.

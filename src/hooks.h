@@ -22,6 +22,7 @@ namespace hooks
     void EndOwnWrite();
     bool OwnWriteRecent();                // in progress, or ended less than 1.5 s ago
 
+    void* CamWndObject();        // CCamWnd*, null before the window exists
     // 3D camera (CCamWnd origin/angles), false before the window exists
     bool GetCamera(float origin[3], float angles[3]);
     // Place the 3D camera (main thread). Angles: pitch, yaw, roll.

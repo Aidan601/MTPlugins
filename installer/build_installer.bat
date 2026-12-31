@@ -10,7 +10,7 @@ set HOSTVER=
 for /f "tokens=3" %%v in ('findstr /c:"#define MTPLUGINS_VERSION" src\version.h') do set HOSTVER=%%~v
 if "%VER%"=="" set VER=%HOSTVER%
 if not "%VER%"=="%HOSTVER%" (echo INSTALLER FAILED: version %VER% but src\version.h says %HOSTVER%; bump MTPLUGINS_VERSION there first & exit /b 1)
-call build.bat Release || exit /b 1
+call .\build.bat Release || exit /b 1
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
 msbuild plugins\RadiantPlus\RadiantPlus.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir=%CD%\ /v:m /nologo || (echo INSTALLER FAILED: RadiantPlus build & exit /b 1)
 rem The settings lists the Plugins window shows for plugins that run in another program
@@ -23,6 +23,8 @@ if not exist plugins\RadiantPlus\dxvk\dxgi.dll powershell -NoProfile -ExecutionP
 
 rem APE+'s 3P anims are game content kept out of git: a release copies plugins\APEPlus\player3p from the source checkout
 if not exist plugins\APEPlus\player3p\source_data\_apeplus\apeplus.gdt echo NOTE: no plugins\APEPlus\player3p, the installer ships without APE+'s 3P anims
+rem the same for the baked light of the zm skies, plugins\APEPlus\skylight
+if not exist plugins\APEPlus\skylight\*.led echo NOTE: no plugins\APEPlus\skylight, the installer ships without baked Custom Sky light
 
 set ISCC=
 for %%p in ("%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" "%ProgramFiles%\Inno Setup 6\ISCC.exe") do if not defined ISCC if exist %%p set ISCC=%%~p

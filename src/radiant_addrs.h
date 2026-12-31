@@ -169,6 +169,54 @@ namespace rt
     // BrushCollection layout (partial)
     constexpr size_t    off_Collection_List  = 56;         // pointer to the list sentinel, first = *(sentinel+8)
 
+    // --- camera record passes (scene.cpp) ---
+    // __int64 (char parallel, int category, char, int, bool hasList, void* list, void*, void*): every mesh pass. The light build
+    // calls it on its own thread. Its workers get a context that lives in this call's stack frame
+    constexpr uintptr_t BrushCache_ProcessMeshes = 0x140212DF0;
+    constexpr uintptr_t BrushCache_Dispatch = 0x140214E20;   // void (void** ctx, record, int mask), workers call it in parallel
+    // __int64 (BrushInst*, const float worldFromParent[12], float scale in xmm2, void* args, int mask, char hidden)
+    constexpr uintptr_t BrushCache_Add      = 0x140214140;   // the only writer of a record, creates it when the BrushInst has none
+    constexpr uintptr_t Cam_VisibilityPass  = 0x140243000;   // the frame's first mesh pass
+    constexpr size_t    kCamVisibilityPassSize = 0x10C;
+    constexpr uintptr_t Cam_ProcessAllBrushes = 0x140243120; // __int64 (CCamWnd*, unsigned, int): the visible scene, only Cam_Draw calls it
+    constexpr uintptr_t Cam_DrawBrushPass   = 0x140247BE0;   // under it a visible pass, from anywhere else a shadow map or probe
+    constexpr size_t    kCamDrawBrushPassSize = 0x279;
+    constexpr uintptr_t Cam_ViewSetup       = 0x140231770;   // (CCamWnd*, float out[14]): origin, forward, left, up, tan(half fovY), tan(half fovX)
+    constexpr uintptr_t AnglesToAxis        = 0x1400969CA;   // thunk: (const float angles[3], float axis[9])
+    constexpr uintptr_t Placement_Compose   = 0x140F8E580;   // (const float local[12], const float parent[12], float out[12]): origin, then three axes
+    constexpr size_t    kRecordSlots        = 1u << 20;
+    constexpr size_t    off_RecordPool_Live = 64;            // int: live records
+    // cache record (arena slot + 32), the slot's first qword is 0 while it is in use
+    constexpr size_t    off_Rec_Revisions   = 0;             // int[5], copies of BrushInst+64
+    constexpr size_t    off_Rec_Inst        = 32;
+    constexpr size_t    off_Rec_Placement   = 40;            // float[12]: brush to world, for a fixed-size entity its parent to world
+    constexpr size_t    off_Rec_Scale       = 88;
+    constexpr size_t    off_Rec_Items       = 112;           // 64-byte items, +24 mesh with a world box: center +80, extent +92
+    constexpr size_t    off_Rec_ItemsEnd    = 120;
+    constexpr size_t    off_Rec_Model       = 136;           // the model instance
+    constexpr size_t    off_BInst_Patch     = 56;            // patch instance, null for a brush
+    constexpr size_t    off_BInst_Visible   = 100;           // char: 0 = no pass draws it
+    constexpr size_t    off_EInst_Model     = 536;           // model instance, its first qword the XModel (+0 name)
+    constexpr size_t    off_Model_BoxCenter = 232;           // model instance: float[3] world box center, then float[3] half size
+    constexpr size_t    off_EInst_Interior  = 672;           // a prefab instance's own interior, BrushInst list sentinel at +16
+    constexpr size_t    off_EClass_FixedSize = 72;           // char
+
+    // --- fx culling (fxcull.cpp) ---
+    constexpr uintptr_t g_fxSystems      = 0x1443900B8;      // FxSystem*: camera +0 of the current step, +368 of the previous one
+    constexpr uintptr_t g_fxSystemCount  = 0x1443900B0;
+    constexpr uintptr_t Fx_Step          = 0x1405B2C90;      // void (int timeMs, int dtMs, FxView*)
+    constexpr uintptr_t Fx_BuildCamera   = 0x1401689F0;      // (FxCamera*, const uint size[2], void*, origin, axis, tanX, tanY, zfar, int, uchar, int planes, const float*)
+    constexpr uintptr_t Fx_CullBox       = 0x140162440;      // unsigned (FxSystem*, mins, maxs, uchar flags): bit 0 = outside camera 0
+    constexpr uintptr_t Fx_CullForSpawn  = 0x14015B9F0;      // bool (FxCamera*, elemDef, const float origin[3]): spawn range and spawn frustum radius
+    constexpr uintptr_t Fx_DistanceFade  = 0x1400F8370;      // float (draw*, const float origin[3]): draw +72 elemDef, +88 FxCamera*
+    constexpr uintptr_t Fx_BoxOutside    = 0x14016DF00;      // bool (FxCamera*, unsigned planes, mins, maxs)
+    constexpr uintptr_t g_scopePlacement = 0x14522AAD0;      // float[12]: the root map as placed in the edited file's space (identity outside a prefab)
+    constexpr uintptr_t PointToLocal     = 0x140F8E0D0;      // (const float placement[12], const float in[3], float out[3])
+    constexpr uintptr_t AxisToLocal      = 0x1401C72A0;      // (float dir[3]) in place, with g_scopePlacement
+    constexpr size_t    kFxCameraSize    = 368;
+    constexpr size_t    off_FxCam_Valid  = 12;               // int
+    constexpr size_t    off_FxCam_Planes = 148;              // int: plane count, planes at +16
+
     // --- paste / delete pipeline ---
     constexpr uintptr_t Map_ImportBuffer   = 0x140CD3E60;   // __int64 (char** text, uint flags, uchar regenerateGuids)
     constexpr uintptr_t BeginParseSession  = 0x1406F6A80;   // (const char* name)
@@ -445,6 +493,7 @@ namespace cod2mapaddr
     constexpr uintptr_t CollisionVertsRva  = 0x4413F418; // u8* verts
     constexpr uintptr_t CollisionFirstRva  = 0x4413F3B4; // int first tri
     constexpr uintptr_t CollisionEndRva    = 0x4413F3BC; // int end tri (high dword of the qword at 0x4413F3B8)
+    constexpr uintptr_t CollisionVertCountRva = 0x4413F410; // int
     constexpr uintptr_t CollisionCounterRva = 0x4417F450; // int partition counter
     constexpr unsigned char CollisionFloodSig[] = {0x48,0x89,0x5c,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
                                                    0x48,0x83,0xec,0x30,0x48,0x63,0x0d,0x59,0x97,0x0b,0x44,0x8b,0x3d,0xef,0x97,0x0f,
@@ -528,4 +577,34 @@ namespace cod2mapaddr
     constexpr unsigned char CoalesceRemoveSig[]   = {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x48,0x83,0x79,0x08,0x00,0x48};
     constexpr unsigned char CoalesceLeafScanSig[] = {0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57};
     constexpr unsigned char CoalescePairTestSig[] = {0x48,0x89,0x5c,0x24,0x10,0x57,0x48,0x83,0xec,0x30,0x48,0x8b,0x41,0x10,0x4c,0x8b};
+
+    // Nav mesh beside the compile (navside.h). Entities: 72-byte records, epairs {next, key, value} at +56, planes: 32 bytes.
+    constexpr uintptr_t LoadMapFileRva     = 0x9C390;    // void (char* map path)
+    constexpr uintptr_t MiscModelPosesRva  = 0xA9D00;    // void (): first use of the model convert cache, near the end of the load
+    constexpr uintptr_t EntityCountRva     = 0x32BE468C; // int
+    constexpr uintptr_t EntitiesRva        = 0x42D3E6E0;
+    constexpr uintptr_t EntityStride       = 72;
+    constexpr uintptr_t EntityPairsOffset  = 56;
+    constexpr uintptr_t EntitySurfaceEndOffset = 52;     // int, set by EmitTriangles
+    constexpr uintptr_t PlaneCountRva      = 0x441820A8; // int
+    constexpr uintptr_t PlanesRva          = 0x441820B0;
+    constexpr uintptr_t PlaneStride        = 32;
+    constexpr uintptr_t SurfaceCountRva    = 0x498F6410; // int draw surfaces so far
+    constexpr uintptr_t SurfaceEndRva      = 0x498F6414; // int end of the current model's surfaces
+    constexpr uintptr_t OutputNameRva      = 0x193F660;  // char[] output path without extension
+    constexpr size_t    OutputNameSize     = 1024;
+    constexpr uintptr_t CollisionEachRva   = 0x862C0;    // void (fn): calls fn(first tri, count) for every partition
+    constexpr uintptr_t CollisionSplitRva  = 0x863B0;    // void (tris, count): splits a partition with qhull
+    constexpr uintptr_t EmitTrianglesRva   = 0x1ABC60;   // int64 (entity, tree): windings, triangles, cells of one model
+    constexpr uintptr_t EndWriterThreadRva = 0x10F3B0;   // DWORD (void*): Umbra scene and posed models (EndBspFile)
+    constexpr uintptr_t NavThreadRva       = 0x10F3E0;   // DWORD (void*): nav mesh generator (EndBspFile)
+    constexpr uintptr_t NavSoupRva         = 0xC64F0;    // void* (.., vector* verts, vector* index): the generator's geometry
+    constexpr unsigned char LoadMapFileSig[]     = {0x48,0x8b,0xc4,0x55,0x57,0x41,0x56,0x48,0x8d,0xa8,0xc8,0xfb,0xff,0xff,0x48,0x81,0xec,0x20,0x05,0x00,0x00,0x48,0xc7,0x45};
+    constexpr unsigned char MiscModelPosesSig[]  = {0x48,0x8b,0xc4,0x55,0x41,0x56,0x41,0x57,0x48,0x8d,0x68,0xa1,0x48,0x81,0xec,0x90,0x00,0x00,0x00,0x48,0xc7,0x45,0xff,0xfe};
+    constexpr unsigned char CollisionEachSig[]   = {0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x20,0x4c,0x63,0x15,0xe3,0x90,0x0b,0x44,0x8b,0x15,0xe5,0x90,0x0b,0x44,0x48};
+    constexpr unsigned char CollisionSplitSig[]  = {0x48,0x8b,0xc4,0x89,0x50,0x10,0x48,0x89,0x48,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8d};
+    constexpr unsigned char EmitTrianglesSig[]   = {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xd9,0x48,0x8d,0x0d,0xd4,0x6c,0x89,0x00,0x48,0x8b,0xfa,0xe8};
+    constexpr unsigned char EndWriterThreadSig[] = {0x48,0x83,0xec,0x28,0x48,0x8d,0x0d,0xa5,0x02,0x83,0x01,0xe8,0xc0,0x8c,0xfe,0xff,0xe8,0x3b,0x0c,0xfd,0xff,0x33,0xc0,0x48};
+    constexpr unsigned char NavThreadSig[]       = {0x48,0x83,0xec,0x28,0x83,0x3d,0xb5,0x12,0x83,0x01,0x01,0x8b,0x15,0xab,0x12,0x83,0x01,0x8b,0x0d,0x1d,0xf3,0x02,0x44,0x41};
+    constexpr unsigned char NavSoupSig[]         = {0x48,0x8b,0xc4,0x4c,0x89,0x40,0x18,0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56};
 }

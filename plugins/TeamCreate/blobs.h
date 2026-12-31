@@ -18,11 +18,14 @@ namespace blobs
     bool Running();
     std::string Name(const Key& k);                               // file name in the store, empty for an invalid key
     void Provide(const Key& k, const std::filesystem::path& file);   // requests for the key are answered from that file
-    // Fetch into the store from that peer, a file already there is Done. first = ahead of the files asked for before
-    void Want(const Key& k, uint32_t peer, bool first = false);
+    enum Rank { First = 0, Now = 1, Normal = 2, Later = 3 };                 // files are asked for in this order, first come first served within a rank
+    // Fetch into the store from that peer, a file already there is Done
+    void Want(const Key& k, uint32_t peer, Rank rank = Normal);
+    void Postpone(const Key& k);                                  // a fetch not finished yet goes to Later
     State Query(const Key& k, Detail* detail = nullptr);
     void Forget(const Key& k);                                    // drops a finished or failed fetch, a running one is cancelled
     void Clear();                                                 // every fetch
     Progress Status();
+    void SetNotify(void (*fn)());                                 // called on the worker when a fetch is done or failed
     void OnMessage(const net::Message& m);                        // network thread: MSG_BLOB_*, MSG_DIRECT_OFFER
 }

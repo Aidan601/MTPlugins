@@ -4,7 +4,6 @@
 #include <map>
 #include <string>
 #include <vector>
-#include "MinHook.h"
 #include "app.h"
 #include "ape.h"
 #include "hostapi.h"
@@ -13,6 +12,9 @@
 #include "hooks.h"
 #include "render.h"
 #include "dof.h"
+#include "detours.h"
+#include "fxcull.h"
+#include "scene.h"
 #include "canvas.h"
 #include "theme.h"
 #include "mainthread.h"
@@ -45,7 +47,7 @@
 //     UI ...................... g_menus, g_menuOwner, PaneRec + g_panes, CreatePane, PaneVisible, ShowPane, TabPaneWith,
 //                               PaneToggleAction, AddMenu, AddMenuItem, AddMenuAction, AddMenuSeparator,
 //                               RegisterHotkey, MakeEventFilter, OnClicked
-//     other plugins / raw ..... PluginLoaded, Command, RadiantAddress, Detour (MinHook, p->detours), BrushInstOf, App
+//     other plugins / raw ..... PluginLoaded, Command, RadiantAddress, Detour (detours.cpp), BrushInstOf, App
 //     later additions (H_*) ... H_CreateDialogWindow, H_TriggerMenuAction, H_MenuEntries, H_BeginUndo, H_EndUndo,
 //                               H_MeasureLabel, H_RequestRedraw, H_CamXYUpdateOnDrag, H_MoveBrush,
 //                               H_FindBrushesByGuid, H_BrushBounds, H_FindEntitiesByGuid, H_BrushPlanes,
@@ -56,6 +58,7 @@
 //                               A_AssetInfo, A_TypeProperties, A_OutputText, A_Properties, A_SetProperty,
 //                               A_OpenAsset (see ape.cpp)
 //   ModToolsUiApi (W_*) ........ plain wrappers over qt::* (W_Widget ... W_SetEchoMode, panel widgets W_Slider ... W_WidgetNumber, W_SetActionChecked, W_PlainText), tables g_api, g_ui, g_ape
+//   3D view contents ........... H_ForEachRenderInstance, H_MapRevision, H_SetHiddenInstances (scene.cpp), H_*FxCulling* (fxcull.cpp)
 //   canvas widgets ............. H_CreateCanvas, H_Canvas* (canvas.cpp)
 //   settings ................... H_RegisterSettings, H_ShowSettings (settings.cpp)
 //   OnChanged ................. value-change signals by widget class (ValueCb, FireValue)
@@ -429,16 +432,10 @@ namespace
     void* RadiantAddress(ModToolsPlugin*, uintptr_t ida) { return rt::VerifyBinary() ? reinterpret_cast<void*>(rt::Rva(ida)) : nullptr; }
     // Every MH_EnableHook suspends all editor threads (about 50 ms in Radiant): detours made while a plugin loads are queued and enabled together
     int  g_detourBatch = 0;         // nesting depth, main thread
-    int  g_detoursQueued = 0;
     int   Detour(ModToolsPlugin* p, void* target, void* detour, void** original)
     {
         if (!Ok(p) || !target || !detour) return 0;
-        if (MH_CreateHook(target, detour, original) != MH_OK) return 0;
-        bool queue = g_detourBatch > 0 && mt::IsMainThread();
-        if ((queue ? MH_QueueEnableHook(target) : MH_EnableHook(target)) != MH_OK) { MH_RemoveHook(target); return 0; }
-        if (queue) ++g_detoursQueued;
-        p->detours.push_back(target);
-        return 1;
+        return detours::Add(p, target, detour, original, g_detourBatch > 0 && mt::IsMainThread()) ? 1 : 0;
     }
     ModToolsBrushInst BrushInstOf(ModToolsPlugin*, ModToolsBrush b) { return hooks::FindBrushInst(static_cast<hooks::RadPtr>(b)); }
     int App(ModToolsPlugin*) { return app::ApiId(); }
@@ -496,6 +493,14 @@ namespace
     {
         return Ok(p) && mt::IsMainThread() ? dof::Status(p) : MODTOOLS_CAMERA_DOF_OFF;
     }
+    bool SceneCall(ModToolsPlugin* p) { return app::IsRadiant() && rt::VerifyBinary() && mt::IsMainThread() && Ok(p); }
+    size_t H_ForEachRenderInstance(ModToolsPlugin* p, ModToolsRenderInstanceFn fn, void* user) { return fn && SceneCall(p) ? scene::ForEach(fn, user) : 0; }
+    uint64_t H_MapRevision(ModToolsPlugin* p) { return SceneCall(p) ? scene::Revision() : 0; }
+    int H_SetHiddenInstances(ModToolsPlugin* p, const uint64_t* ids, size_t n, uint64_t revision, uint32_t flags) { return SceneCall(p) ? scene::SetHidden(p, ids, n, revision, flags) : 0; }
+    int H_HiddenInstancesStatus(ModToolsPlugin* p, ModToolsHiddenStatus* out) { return SceneCall(p) ? scene::HiddenStatus(p, out) : MODTOOLS_HIDDEN_OFF; }
+    int H_GetFxCullingView(ModToolsPlugin* p, float out[14]) { return out && SceneCall(p) && fxcull::GetView(out) ? 1 : 0; }
+    int H_SetFxCullingViewOverride(ModToolsPlugin* p, const float view[14], uint32_t tests) { return SceneCall(p) ? fxcull::Set(p, view, tests) : 0; }
+    int H_FxCullingViewStatus(ModToolsPlugin* p, ModToolsFxCullingStatus* out) { return SceneCall(p) ? fxcull::Status(p, out) : MODTOOLS_FX_CULLING_OFF; }
     int  H_MoveBrush(ModToolsPlugin* p, ModToolsBrush b, const float delta[3])
     {
         return Ok(p) && rt::VerifyBinary() && hooks::MoveBrush(static_cast<hooks::RadPtr>(b), delta) ? 1 : 0;
@@ -870,7 +875,7 @@ namespace
     };
 
     ModToolsHostApi g_api = {
-        sizeof(ModToolsHostApi), MODTOOLS_PLUGIN_API_VERSION, (1u << 16) | (3u << 8) | 0u,   // 1.3.0
+        sizeof(ModToolsHostApi), MODTOOLS_PLUGIN_API_VERSION, (1u << 16) | (4u << 8) | 0u,   // 1.4.0
         PluginDir, PluginsRoot, RadiantRoot,
         Log, LogW,
         ConfigGet, ConfigGetInt, ConfigSet,
@@ -918,21 +923,20 @@ namespace
         H_CreateCanvas, H_CanvasGetMetrics, H_CanvasSetPixels, H_CanvasUpdate, H_CanvasCancelDrag, H_CanvasSetCursor,
         H_ThemeColors,
         H_RegisterSettings, H_ShowSettings,
+        H_ForEachRenderInstance, H_MapRevision, H_SetHiddenInstances, H_HiddenInstancesStatus,
+        H_GetFxCullingView, H_SetFxCullingViewOverride, H_FxCullingViewStatus,
     };
 }
 
 namespace hostapi
 {
-    void BeginDetourBatch() { if (g_detourBatch++ == 0) g_detoursQueued = 0; }
+    void BeginDetourBatch() { ++g_detourBatch; }
 
     void EndDetourBatch()
     {
         if (g_detourBatch == 0 || --g_detourBatch > 0) return;
-        if (!g_detoursQueued) return;
         ULONGLONG t0 = GetTickCount64();
-        MH_STATUS st = MH_ApplyQueued();
-        LOG("host: %d plugin detours enabled together in %llu ms (%s)", g_detoursQueued, GetTickCount64() - t0, MH_StatusToString(st));
-        g_detoursQueued = 0;
+        if (const size_t n = detours::Apply()) LOG("host: %zu plugin detours enabled together in %llu ms", n, GetTickCount64() - t0);
     }
 
     const ModToolsHostApi* Table()

@@ -250,6 +250,24 @@ namespace
         return r != IDNO;
     }
 
+    // one place in Radiant can assert for every sprite of every frame
+    const long kAssertLogEach = 20, kAssertLogEvery = 10000;
+    struct AssertSite { const char* file; unsigned line; long seen; };
+    AssertSite g_assertSites[64] = {};
+    SRWLOCK g_assertSiteLock = SRWLOCK_INIT;
+    long AssertSeen(const char* file, unsigned line)
+    {
+        AcquireSRWLockExclusive(&g_assertSiteLock);
+        long seen = 1;
+        for (AssertSite& s : g_assertSites)
+        {
+            if (!s.seen) { s = { file, line, 1 }; break; }
+            if (s.file == file && s.line == line) { seen = ++s.seen; break; }
+        }
+        ReleaseSRWLockExclusive(&g_assertSiteLock);
+        return seen;
+    }
+
     __int64 Hk_Assert(const char* file, unsigned line, unsigned kind, const char* expr, const char* fmt, ...)
     {
         char msg[1024] = { 0 };
@@ -260,8 +278,10 @@ namespace
             va_end(va);
         }
         const long n = ++g_asserts;
-        rp::Log("crashguard: Radiant assert #%ld: %s (%s:%u, kind %u)%s%s", n, expr ? expr : "?", file ? file : "?", line, kind,
-                msg[0] ? ": " : "", msg);
+        const long seen = AssertSeen(file, line);
+        if (seen <= kAssertLogEach || seen % kAssertLogEvery == 0)
+            rp::Log("crashguard: Radiant assert #%ld: %s (%s:%u, kind %u)%s%s%s", n, expr ? expr : "?", file ? file : "?", line, kind,
+                    msg[0] ? ": " : "", msg, seen == kAssertLogEach ? " (more of these are counted, not logged)" : "");
         if (IsDebuggerPresent()) return 0;                                        // break into the debugger, as Radiant does
         if (reinterpret_cast<uintptr_t>(file) == reinterpret_cast<uintptr_t>(rp::host->RadiantAddress(rp::self, kBrushFileInfo)) && line == 0x7E)
         {

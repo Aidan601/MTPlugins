@@ -196,6 +196,8 @@ namespace
         while (ok && !g_stopping)
         {
             const uint64_t now = GetTickCount64();
+            // Team Create marks a Radiant that closes: a reload would only slow its exit down
+            if (GetPropW(static_cast<HWND>(rp::host->MainWindow(rp::self)), L"MTPlugins.Closing")) { quietSince = now; Sleep(step); continue; }
             if (now - quietSince >= static_cast<uint64_t>(g_quietMs) || now >= deadline) break;
             Sleep(step);
             WIN32_FILE_ATTRIBUTE_DATA cur = {};
@@ -223,11 +225,12 @@ namespace
     // (sqlite64r's import of free is patched for that long), they are freed once SQLite let go of the mutex.
     using FreeFn = void (__cdecl*)(void*);
     constexpr size_t kDeferMax = 1 << 20;       // blocks, a full list frees the rest at once
-    constexpr size_t kFreeBatch = 2048;         // blocks between two breaks, the process heap is shared with the main thread
+    constexpr double kFreeSliceMs = 0.5;        // freeing between two breaks, the process heap is shared with the main thread
+    constexpr long long kFreeBreakUs = 1000;
     void** g_freeSlot = nullptr;
     FreeFn g_oFree = nullptr;
     void** g_blocks = nullptr;                  // worker thread only
-    size_t g_blockCount = 0, g_lastBlocks = 0;
+    size_t g_blockCount = 0, g_lastBlocks = 0, g_queued = 0;   // g_queued: entries the worker took and has not begun
     volatile DWORD g_deferTid = 0;
     volatile LONG g_inFree = 0;
     bool g_defer = true;                        // [gdtdb] defer_free
@@ -274,6 +277,14 @@ namespace
         g_blocks = static_cast<void**>(VirtualAlloc(nullptr, kDeferMax * sizeof(void*), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!g_blocks) g_freeSlot = nullptr;
     }
+    // Longer slices while more old copies wait, so they cannot pile up in memory.
+    double FreeSlice()
+    {
+        EnterCriticalSection(&g_cs);
+        const size_t waiting = g_pending.size() + g_queued;
+        LeaveCriticalSection(&g_cs);
+        return kFreeSliceMs * static_cast<double>(1 + waiting);
+    }
     // Worker thread. Returns the ms inside sqlite3_close_v2, the time a query of the main thread can have to wait.
     double CloseDeferred(void* db)
     {
@@ -286,11 +297,18 @@ namespace
         if (!defer) return ms;
         g_deferTid = 0;
         WriteSlot(g_freeSlot, reinterpret_cast<void*>(g_oFree));
+        HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        double sliceStart = NowMs(), slice = FreeSlice();
         for (size_t i = 0; i < g_blockCount; ++i)
         {
             g_oFree(g_blocks[i]);
-            if (!g_stopping && (i + 1) % kFreeBatch == 0) Sleep(1);
+            if (g_stopping || (i & 7) != 7 || NowMs() - sliceStart < slice) continue;
+            LARGE_INTEGER due; due.QuadPart = -kFreeBreakUs * 10;
+            if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, 100);
+            else Sleep(1);
+            slice = FreeSlice(); sliceStart = NowMs();
         }
+        if (timer) CloseHandle(timer);
         g_lastBlocks = g_blockCount;
         return ms;
     }
@@ -339,8 +357,10 @@ namespace
                 else ++i;
             }
             LeaveCriticalSection(&g_cs);
+            g_queued = todo.size();
             for (Pending& t : todo)
             {
+                --g_queued;
                 const uint64_t waitStart = GetTickCount64();
                 const bool idle1 = WaitMainIdle(waitStart, t.releasedMs);
                 const double t0 = NowMs();

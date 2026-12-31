@@ -16,7 +16,7 @@ to this file holds the layouts, addresses and traps that are already known.
 | -------- | ------------ |
 | `host->RadiantAddress(self, idaAddress)` | Turns an address of `Radiant_modtools.exe` as a disassembler shows it into a pointer you can call or read. Returns NULL when the running Radiant is not the build the addresses belong to. |
 | `host->ape->ApeAddress(self, idaAddress)` | The same for `asseteditor_modtools.exe`. APE loads at a random address (ASLR), so this one really rebases. NULL on another build. |
-| `host->Detour(self, target, myFunction, &original)` | Hooks `target` (MinHook): every call goes to `myFunction`, which calls `original` to run the real code. Removed automatically when your plugin unloads. Works in every application. |
+| `host->Detour(self, target, myFunction, &original)` | Hooks `target` (MinHook): every call goes to `myFunction`, which calls `original` to run the real code. Removed automatically when your plugin unloads. Works in every application. Since host 1.4.0 several plugins can hook the same function: `original` is then the next hook, the last one installed runs first. Older hosts return 0 for the second. |
 
 A typical hook:
 
@@ -49,6 +49,7 @@ static int OnLoad(void)
 2. **Match the prototype exactly**: argument count, types and return type. A wrong one corrupts registers or the
    stack, often far from the hook. If you do not know a function's arguments yet, hook it with four pointer-sized
    arguments and pass them all through: x64 passes the first four in registers, so that is safe for reading.
+   A decompiler can show an argument narrower than it is (`char` for a pointer). Check what the callers put there.
 3. **A crash in a detour is not caught.** The host's crash isolation covers your callbacks only. A fault inside a
    hook takes the editor down, at every start if it happens every time (the host then offers to start without
    plugins). Check every pointer you read.
@@ -189,6 +190,26 @@ For plugins that apply other people's edits or preview geometry, the host has a 
 - One request is drawn at a time: the first plugin that asked. The others get BUSY and follow when it is cleared.
 - `CameraDofPreviewStatus`: WAITING until a camera frame used it, ACTIVE, UNSUPPORTED or FAILED (the view stays as it is, tried again only after a resize or a new request).
 - Sample: `example\CameraDofExample`.
+
+### What the 3D view draws, and hiding some of it
+
+- Host API 1.4.0, Radiant, check `rp::HasScene()`. `ForEachRenderInstance` lists every brush, patch, model and other entity the 3D view can draw, on screen or not, once per placed prefab copy at every depth.
+- `id` is for `SetHiddenInstances` and ends with the instance. `key` is a hash of the GUID chain: use it to find the same thing after a reload.
+- `OnCameraFrame` comes before a frame of the user's Camera window is filtered. Choose there, and a list you set counts for that same frame. Hidden preview frames of other plugins never call it.
+- Walk the map only when `mapRevision` changed. The walk costs about 0.5 us per instance.
+- `SetHiddenInstances` wants the revision your ids belong to. After any map change everything is drawn again until you send a new list. This is on purpose, so old results never hide edited geometry.
+- Hidden objects keep their shadows, stay in the 2D views and can still be picked. Selected ones are drawn unless you pass `MODTOOLS_HIDE_SELECTED_TOO`. Helper lines such as the box of a `misc_model` stay.
+- Lists of several plugins add up. Unloading, a crash, a map load and entering or leaving a prefab clear yours.
+- Do not hook the record dispatcher yourself: this composes with Radiant+'s pre-culling and with cubic clipping.
+- Sample: `example\SceneExample`.
+
+### Frozen culling view for map effects
+
+- `GetFxCullingView` gives the 14 floats of the live view, `SetFxCullingViewOverride` makes the map's effects cull by the view you pass. The `origin` to `tanHalfX` floats of a `ModToolsCameraFrame` have the same layout.
+- Covered: spawn range, spawn frustum radius, the effect's box against the frustum, fade in and fade out. Pick with `MODTOOLS_FX_CULL_*`. LOD ranges and emission density by distance are not covered.
+- Playback, retriggering, billboards and drawing stay live, FX Browser previews keep their own camera. Particles that exist live out their time. Nothing in the map or the effect is changed.
+- It ends with NULL, an unload, a map load or a prefab scope change. Two plugins: the first one counts, the other gets BUSY.
+- `FxCullingViewStatus` proves it works: `steps` counts updates, `changed` the decisions the live camera would have made differently.
 
 ### Canvas: your own 2D widget
 

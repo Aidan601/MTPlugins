@@ -130,6 +130,7 @@ namespace qt
 
     // top-level dialogs, parented to the main window
     void* Dialog(const char* title, void* parent);          // QDialog, hidden, not deleted on close
+    void  SetWindowTitle(void* topLevel, const char* title);
     void  Move(void* widget, int x, int y);
     void  ActivateWindow(void* widget);
     void  Geometry(void* widget, int& x, int& y, int& w, int& h);   // QWidgetData::crect (screen coordinates for top levels)
@@ -179,13 +180,15 @@ namespace qt
     void  MenuAddSeparator(void* menu);
 
     // Event filter without moc (eventFilter vtable slot redirected to `fn`). fn returns true to swallow the event.
-    // Types used: 3 MouseButtonRelease, 6 KeyPress.
+    // Types used: 3 MouseButtonRelease, 6 KeyPress, 51 ShortcutOverride.
     using FilterFn = bool (*)(void* user, void* watched, int type);
     void* MakeEventFilter(FilterFn fn, void* user);
+    void  AcceptFilterEvent();                  // inside fn: accepting type 51 keeps the editor's shortcut from firing
     void  DisarmEventFilter(void* filter);      // fn is never called again (plugin unload)
     bool  PassWheelWhenUnfocused(void* widget); // the wheel over it goes to its parent unless it has focus (combos in a scroll area)
     void  InstallFilter(void* obj, void* filter);
     void  RemoveFilter(void* obj, void* filter);
+    void  CursorIn(void* widget, int& x, int& y);   // the Win32 cursor in the widget's coordinates
     bool  CursorInside(void* widget);           // the Win32 cursor is over the widget's rectangle
 
     // Panel widgets: resolved on first use, creators return null when an export is missing.
@@ -201,6 +204,13 @@ namespace qt
     void* TabWidget(void* parent);
     int   TabAdd(void* tabs, void* page, const char* title);
     void  TabSetCurrent(void* tabs, int index);
+    void* TabBar(void* parent);                   // the tabs alone, without pages
+    int   TabBarAdd(void* bar, const char* title);
+    int   TabBarCurrent(void* bar);
+    void  TabBarSetCurrent(void* bar, int index);
+    void  TabBarSetText(void* bar, int index, const char* title);
+    void  SetStyleSheet(void* widget, const char* sheet);   // added to the application's, select by object name
+    void  NoAutoDefault(void* button);     // Enter in a dialog no longer presses it
     void* ScrollArea(void* content, void* parent);   // frameless, content resizes with the area, vertical scrolling only
     void* Splitter(bool horizontal, void* parent);
     void  SplitterAdd(void* splitter, void* widget, int stretch);

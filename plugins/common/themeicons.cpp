@@ -1089,6 +1089,41 @@ namespace
     }
 }
 
+namespace
+{
+    // The editor's icons that are too dark for a dark theme. Main thread.
+    bool g_darkTheme = false;
+    const wchar_t* const kDarkGlyphs[] = { L":/AEMainWindow/Resources/bones.png" };
+
+    // The white version of an icon, drawn once from the editor's own image. "" when it cannot be made.
+    std::wstring WhiteIcon(const wchar_t* path)
+    {
+        const std::wstring dir = g_root + L"\\bin\\themes\\icons\\_generated\\_white", file = dir + (wcsrchr(path, L'/') ? L"\\" + std::wstring(wcsrchr(path, L'/') + 1) : L"");
+        if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) return file;
+        const bool was = g_exporting; g_exporting = true; UpdateLive();   // read the editor's own image
+        alignas(16) unsigned char img[64] = {}, argb[64] = {};
+        { QStr q{ std::wstring(path) }; qt.imageFromFile(img, &q.d, nullptr); }
+        bool ok = false;
+        if (!qt.imageIsNull(img))
+        {
+            qt.imageConvert(img, argb, 5, 0);                    // QImage::Format_ARGB32
+            const int w = qt.imageWidth(argb), h = qt.imageHeight(argb), bpl = qt.imageBytesPerLine(argb);
+            if (uint32_t* px = reinterpret_cast<uint32_t*>(qt.imageBits(argb)))
+            {
+                Recolor(px, w, h, bpl / 4, Rgb{ 255, 255, 255 }, Rgb{ 30, 30, 30 }, 2);
+                MakeDirs(dir);
+                QStr q(file);
+                ok = qt.imageSave(argb, &q.d, "PNG", -1);
+            }
+            qt.imageDtor(argb);
+        }
+        qt.imageDtor(img);
+        g_exporting = was; UpdateLive();
+        if (!ok) rp::Log("icons: no white version of %s", Narrow(path).c_str());
+        return ok ? file : L"";
+    }
+}
+
 unsigned Switches() { return g_switches; }
 
 void Use(const std::wstring& pack, const std::wstring& logo)
@@ -1098,7 +1133,7 @@ void Use(const std::wstring& pack, const std::wstring& logo)
     AcquireSRWLockShared(&g_lock);
     if (g_pack) cur = g_pack->dir;
     ReleaseSRWLockShared(&g_lock);
-    if (cur.empty() && pack.empty() && logo.empty()) return;
+    if (cur.empty() && pack.empty() && logo.empty() && !g_darkTheme) return;
     uint64_t t0 = GetTickCount64();
     Pack* next = pack.empty() ? nullptr : LoadPack(pack);
     if (next && next->files.empty()) { rp::Log("icons: %s holds no images, using the editor's own icons", Narrow(pack).c_str()); delete next; next = nullptr; }
@@ -1107,6 +1142,15 @@ void Use(const std::wstring& pack, const std::wstring& logo)
         if (!next) { next = new Pack(); next->dir = L"(logo only)"; }
         for (const wchar_t* k : kLogos) next->files[Key(std::wstring(k))] = logo;
         (*g_reverse)[Key(logo)] = kLogos[0];
+    }
+    for (const wchar_t* k : kDarkGlyphs)
+    {
+        if (!g_darkTheme || (next && next->files.count(Key(std::wstring(k))))) continue;   // a pack's own icon wins
+        const std::wstring white = WhiteIcon(k);
+        if (white.empty()) continue;
+        if (!next) { next = new Pack(); next->dir = L"(white icons only)"; }
+        next->files[Key(std::wstring(k))] = white;
+        (*g_reverse)[Key(white)] = k;
     }
     const bool logoChanged = _wcsicmp(g_logo.c_str(), logo.c_str()) != 0;
     g_logo = logo;
@@ -1194,6 +1238,47 @@ namespace
         }
         return "";
     }
+
+    // the title bar colours a sheet names, or the built-in ones of the editors' own two looks
+    TitleColors ColorsOf(const std::string& sheet, const std::string& themeName)
+    {
+        TitleColors t;
+        std::string v, pal;
+        if (!Directive(sheet, "titlebar:", v) && !Directive(sheet, "palette:", pal))   // the editors' own two looks
+        {
+            if (IsClassicTreyarch(themeName)) v = "#323232 #b1b1b1 #4a4a4a";   // radiant\stylesheet.qss: QWidget #323232 on #b1b1b1
+            else if (_stricmp(themeName.c_str(), "classic") == 0) v = "#ffffff #000000 #c2c2c2";   // Qt's WindowsVista menu bar is white
+        }
+        if (!v.empty() && _stricmp(v.c_str(), "none") != 0)
+        {
+            std::string c[3];
+            size_t n = 0;
+            for (size_t p = 0; p < v.size() && n < 3;)
+            {
+                size_t e = v.find(' ', p);
+                if (e == std::string::npos) e = v.size();
+                if (e > p) c[n++] = v.substr(p, e - p);
+                p = e + 1;
+            }
+            t.on = TitleHex(c[0], t.caption);
+            if (!TitleHex(c[1], t.text)) t.text = (GetRValue(t.caption) * 299 + GetGValue(t.caption) * 587 + GetBValue(t.caption) * 114) / 1000 < 128 ? RGB(255, 255, 255) : RGB(0, 0, 0);
+            if (!TitleHex(c[2], t.border)) t.border = t.caption;
+        }
+        else if (v.empty() && !pal.empty())        // the menu bar's colour, so the caption runs into it
+        {
+            t.on = TitleHex(PaletteKey(pal, "panel"), t.caption) || TitleHex(PaletteKey(pal, "bg"), t.caption);
+            if (!TitleHex(PaletteKey(pal, "text"), t.text)) t.text = RGB(255, 255, 255);
+            if (!TitleHex(PaletteKey(pal, "border"), t.border)) t.border = t.caption;
+        }
+        t.dark = (GetRValue(t.caption) * 299 + GetGValue(t.caption) * 587 + GetBValue(t.caption) * 114) / 1000 < 128;
+        return t;
+    }
+}
+
+void SetDark(const std::string& sheet, const std::string& themeName)
+{
+    const TitleColors t = ColorsOf(sheet, themeName);
+    g_darkTheme = t.on && t.dark;
 }
 
 void UseTitleBar(const std::string& sheet, const std::string& themeName)
@@ -1204,35 +1289,7 @@ void UseTitleBar(const std::string& sheet, const std::string& themeName)
         if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) g_dwmSet = reinterpret_cast<DwmSetFn>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
     }
     if (!g_dwmSet) return;
-    TitleColors t;
-    std::string v, pal;
-    if (!Directive(sheet, "titlebar:", v) && !Directive(sheet, "palette:", pal))   // the editors' own two looks
-    {
-        if (IsClassicTreyarch(themeName)) v = "#323232 #b1b1b1 #4a4a4a";   // radiant\stylesheet.qss: QWidget #323232 on #b1b1b1
-        else if (_stricmp(themeName.c_str(), "classic") == 0) v = "#ffffff #000000 #c2c2c2";   // Qt's WindowsVista menu bar is white
-    }
-    if (!v.empty() && _stricmp(v.c_str(), "none") != 0)
-    {
-        std::string c[3];
-        size_t n = 0;
-        for (size_t p = 0; p < v.size() && n < 3;)
-        {
-            size_t e = v.find(' ', p);
-            if (e == std::string::npos) e = v.size();
-            if (e > p) c[n++] = v.substr(p, e - p);
-            p = e + 1;
-        }
-        t.on = TitleHex(c[0], t.caption);
-        if (!TitleHex(c[1], t.text)) t.text = (GetRValue(t.caption) * 299 + GetGValue(t.caption) * 587 + GetBValue(t.caption) * 114) / 1000 < 128 ? RGB(255, 255, 255) : RGB(0, 0, 0);
-        if (!TitleHex(c[2], t.border)) t.border = t.caption;
-    }
-    else if (v.empty() && !pal.empty())        // the menu bar's colour, so the caption runs into it
-    {
-        t.on = TitleHex(PaletteKey(pal, "panel"), t.caption) || TitleHex(PaletteKey(pal, "bg"), t.caption);
-        if (!TitleHex(PaletteKey(pal, "text"), t.text)) t.text = RGB(255, 255, 255);
-        if (!TitleHex(PaletteKey(pal, "border"), t.border)) t.border = t.caption;
-    }
-    t.dark = (GetRValue(t.caption) * 299 + GetGValue(t.caption) * 587 + GetBValue(t.caption) * 114) / 1000 < 128;
+    const TitleColors t = ColorsOf(sheet, themeName);
     if (!t.on && !g_title.on) return;          // Windows' own already
     if (t.on && g_title.on && t.caption == g_title.caption && t.text == g_title.text && t.border == g_title.border) return;
     g_title = t;
@@ -1250,6 +1307,7 @@ void Shutdown()
 {
     UseTitleBar("");                          // before the DLL goes: the hook calls into it
     if (!g_registered) return;
+    g_darkTheme = false;
     Use(L"");
     qt.handlerDtor(g_handler);                 // unregisters it under Qt's write lock: no create() runs after this
     g_registered = false;

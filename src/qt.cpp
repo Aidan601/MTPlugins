@@ -185,11 +185,16 @@ namespace
     // one vtable copy shared by every filter object, fn stored behind the QObject
     void* g_filterVt[16] = {};
     struct FilterObj { char qobject[32]; qt::FilterFn fn; void* user; };
+    void* g_filterEvent = nullptr;       // the event the innermost running filter looks at
     bool __fastcall FilterThunk(void* self, void* watched, void* ev)
     {
         auto* fo = static_cast<FilterObj*>(self);
         int type = *reinterpret_cast<unsigned short*>(static_cast<char*>(ev) + 16);   // QEvent::t
-        return fo->fn && fo->fn(fo->user, watched, type);
+        void* const outer = g_filterEvent;
+        g_filterEvent = ev;
+        const bool used = fo->fn && fo->fn(fo->user, watched, type);
+        g_filterEvent = outer;
+        return used;
     }
 
     // QtPrivate::QSlotObjectBase: { QAtomicInt ref, ImplFn impl } and our payload behind it.
@@ -263,6 +268,14 @@ namespace
     void* p_QAbstractItemModel_rowsInserted; void* p_QAbstractItemModel_rowsRemoved; const void* p_QAbstractItemModel_meta;
     const void* p_QLineEdit_meta;   // editingFinished is bound in Bind (EmitEditingFinished)
     void* p_QAbstractButton_toggled;
+    void* (*p_QTabBar_ctor)(void*, void*);
+    int   (*p_QTabBar_addTab)(void*, const void*);
+    int   (*p_QTabBar_currentIndex)(const void*);
+    void  (*p_QTabBar_setCurrentIndex)(void*, int);
+    void  (*p_QTabBar_setTabText)(void*, int, const void*);
+    void  (*p_QTabBar_setExpanding)(void*, bool);
+    void  (*p_QWidget_setStyleSheet)(void*, const void*);
+    void  (*p_QPushButton_setAutoDefault)(void*, bool);
 }
 
 namespace qt
@@ -697,6 +710,7 @@ namespace qt
         QStr s(title); p_QWidget_setWindowTitle(d, &s);
         return d;
     }
+    void  SetWindowTitle(void* topLevel, const char* title) { QStr s(title); p_QWidget_setWindowTitle(topLevel, &s); }
     void  Move(void* widget, int x, int y) { p_QWidget_move(widget, x, y); }
     void  ActivateWindow(void* widget) { p_QWidget_activateWindow(widget); }
     void  Geometry(void* widget, int& x, int& y, int& w, int& h)
@@ -843,6 +857,13 @@ namespace qt
         fo->fn = fn; fo->user = user;
         return fo;
     }
+    void AcceptFilterEvent()
+    {
+        static void (*setAccepted)(void*, bool) = nullptr;
+        bool ok = true;
+        if (!setAccepted) Res(setAccepted, kCore, "?setAccepted@QEvent@@QEAAX_N@Z", ok);
+        if (setAccepted && g_filterEvent) setAccepted(g_filterEvent, true);
+    }
     void DisarmEventFilter(void* filter) { if (filter) static_cast<FilterObj*>(filter)->fn = nullptr; }
 
     bool PassWheelWhenUnfocused(void* widget)
@@ -885,15 +906,20 @@ namespace qt
     void InstallFilter(void* obj, void* filter) { p_QObject_installEventFilter(obj, filter); }
     void RemoveFilter(void* obj, void* filter) { p_QObject_removeEventFilter(obj, filter); }
 
-    bool CursorInside(void* widget)
+    void CursorIn(void* widget, int& x, int& y)
     {
         POINT p{}; GetCursorPos(&p);
         QPoint g{ p.x, p.y }, l{};
         p_QWidget_mapFromGlobal(widget, &l, &g);
+        x = l.x; y = l.y;
+    }
+    bool CursorInside(void* widget)
+    {
+        int x, y; CursorIn(widget, x, y);
         // QWidget+40 -> QWidgetData, whose QRect crect (x1, y1, x2, y2) sits at +20
         auto* data = *reinterpret_cast<char**>(static_cast<char*>(widget) + 40);
         const int* r = reinterpret_cast<const int*>(data + 20);
-        return l.x >= 0 && l.y >= 0 && l.x <= r[2] - r[0] && l.y <= r[3] - r[1];
+        return x >= 0 && y >= 0 && x <= r[2] - r[0] && y <= r[3] - r[1];
     }
 
     // QObject::connect without templates: the signal is a pointer to the member-function pointer, the receiver is
@@ -1007,6 +1033,14 @@ namespace qt
         Res(p_QAbstractItemModel_meta, kCore, "?staticMetaObject@QAbstractItemModel@@2UQMetaObject@@B", ok);
         Res(p_QLineEdit_meta, kWidgets, "?staticMetaObject@QLineEdit@@2UQMetaObject@@B", ok);
         Res(p_QAbstractButton_toggled, kWidgets, "?toggled@QAbstractButton@@QEAAX_N@Z", ok);
+        Res(p_QTabBar_ctor, kWidgets, "??0QTabBar@@QEAA@PEAVQWidget@@@Z", ok);
+        Res(p_QTabBar_addTab, kWidgets, "?addTab@QTabBar@@QEAAHAEBVQString@@@Z", ok);
+        Res(p_QTabBar_currentIndex, kWidgets, "?currentIndex@QTabBar@@QEBAHXZ", ok);
+        Res(p_QTabBar_setCurrentIndex, kWidgets, "?setCurrentIndex@QTabBar@@QEAAXH@Z", ok);
+        Res(p_QTabBar_setTabText, kWidgets, "?setTabText@QTabBar@@QEAAXHAEBVQString@@@Z", ok);
+        Res(p_QTabBar_setExpanding, kWidgets, "?setExpanding@QTabBar@@QEAAX_N@Z", ok);
+        Res(p_QWidget_setStyleSheet, kWidgets, "?setStyleSheet@QWidget@@QEAAXAEBVQString@@@Z", ok);
+        Res(p_QPushButton_setAutoDefault, kWidgets, "?setAutoDefault@QPushButton@@QEAAX_N@Z", ok);
         resolved = ok ? 1 : 0;
         if (!ok) LOG("qt: panel widgets unavailable (exports above are missing)");
         return ok;
@@ -1034,6 +1068,19 @@ namespace qt
     void* TabWidget(void* parent) { if (!PanelBound()) return nullptr; void* w = New(kWidgetAlloc); p_QTabWidget_ctor(w, parent); return w; }
     int   TabAdd(void* tabs, void* page, const char* title) { if (!tabs || !page || !PanelBound()) return -1; QStr s(title ? title : ""); return p_QTabWidget_addTab(tabs, page, &s); }
     void  TabSetCurrent(void* tabs, int index) { if (tabs && PanelBound()) p_QTabWidget_setCurrentIndex(tabs, index); }
+    void* TabBar(void* parent)
+    {
+        if (!PanelBound()) return nullptr;
+        void* w = New(kWidgetAlloc); p_QTabBar_ctor(w, parent);
+        p_QTabBar_setExpanding(w, false);
+        return w;
+    }
+    int   TabBarAdd(void* bar, const char* title) { if (!bar || !PanelBound()) return -1; QStr s(title ? title : ""); return p_QTabBar_addTab(bar, &s); }
+    int   TabBarCurrent(void* bar) { return bar && PanelBound() ? p_QTabBar_currentIndex(bar) : -1; }
+    void  TabBarSetCurrent(void* bar, int index) { if (bar && PanelBound()) p_QTabBar_setCurrentIndex(bar, index); }
+    void  TabBarSetText(void* bar, int index, const char* title) { if (!bar || !PanelBound()) return; QStr s(title ? title : ""); p_QTabBar_setTabText(bar, index, &s); }
+    void  NoAutoDefault(void* button) { if (button && PanelBound()) p_QPushButton_setAutoDefault(button, false); }
+    void  SetStyleSheet(void* widget, const char* sheet) { if (!widget || !PanelBound()) return; QStr s(sheet ? sheet : ""); p_QWidget_setStyleSheet(widget, &s); }
     void* ScrollArea(void* content, void* parent)
     {
         if (!PanelBound()) return nullptr;

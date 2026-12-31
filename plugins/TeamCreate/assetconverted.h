@@ -34,10 +34,11 @@ namespace assetfiles
         std::multimap<std::string, std::string> byKey_;       // key hex -> "<settings>/<file>"
         std::string imageVersion_;
         uint64_t refreshed_ = 0;
+        HashCache* hashes_ = nullptr;
         void RefreshImages();
         bool Stat(const fs::path& path, uint64_t& size, int64_t& time);
     public:
-        explicit ConvertedCache(const fs::path& convertRoot);
+        explicit ConvertedCache(const fs::path& convertRoot, HashCache* hashes = nullptr);
         const fs::path& Root() const { return root_; }
         // The converted files Radiant made from this source file, as "ToolsGfx/..." paths (empty for other file types).
         std::vector<std::string> For(const fs::path& source);

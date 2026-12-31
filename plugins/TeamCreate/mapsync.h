@@ -30,9 +30,9 @@ namespace mapsync
     // only unexplained mass deletions are held back as a suspected diff error
     void NoteSelected(const std::vector<hooks::SelectedBrush>& sel);
     std::string DeletesCommand(const std::string& arg);   // "TeamCreate deletes [send]"
-    void OnSessionStarted(bool host);                 // any thread: a client holds its capture until the full sync arrived
+    void OnSessionStarted(bool host);                 // main thread: a client holds its capture until the full sync arrived
     void OnMessage(const net::Message& m);            // net thread
-    void OnPeerJoined(uint32_t peerId);               // net thread, host sends the full map
+    void OnPeerJoined(uint32_t peerId);               // any thread, the host sends the full map at the next tick
     std::string Status();
     std::string Warning();   // non-empty when edits cannot be shared (different map open), cleared on map load
     void Warn(const std::string& text);   // set that line ("" clears)
@@ -53,7 +53,10 @@ namespace mapsync
     // Prefab mirror (prefabs.cpp). Client: the next MSG_FULL_SYNCs for `keys` are written to the mirror, then `done()`
     // runs on the main thread (empty keys = cancel). Host: the map's prefab inventory and one prefab file for a peer.
     void ExpectFiles(const std::vector<std::string>& keys, std::function<void()> done);
-    std::vector<prefabs::Item> HostInventory();
+    std::vector<prefabs::Item> HostInventory();   // main thread
     std::string AssetText(); // main thread: snapshot of all scope models for the asset worker
-    void SendPrefabFile(uint32_t peerId, const std::string& key);
+    void SendPrefabFile(uint32_t peerId, const std::string& key);      // any thread
+    void SendPrefabFileNow(uint32_t peerId, const std::string& key);   // main thread
+    void RunOnTick(std::function<void()> job);   // any thread: runs on the main thread at the next sync tick, where the models may be read
+    std::string CheckCommand();                  // "TeamCreate check"
 }

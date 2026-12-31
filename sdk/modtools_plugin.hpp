@@ -66,6 +66,8 @@ namespace rp
         std::string s(n, '\0'); host->ui->EditText(edit, &s[0], n + 1); return s;
     }
     // The canvas functions (CreateCanvas ... CanvasSetCursor, host 1.3.0) are there
+    // Render instances, hidden instances and the fx culling view (host 1.4.0)
+    inline bool HasScene() { return Has(&host->FxCullingViewStatus) && host->ForEachRenderInstance && host->FxCullingViewStatus; }
     inline bool HasSettings() { return Has(&host->ShowSettings) && host->RegisterSettings && host->ShowSettings; }
     // One row of a RegisterSettings list: rp::Setting(MODTOOLS_SETTING_BOOL, "fps", "uncap", "1", "Uncap the frame rate", "tooltip", "Frame rate")
     inline ModToolsSetting Setting(int type, const char* section, const char* key, const char* def, const char* label, const char* tooltip = nullptr,

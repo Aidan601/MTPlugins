@@ -26,7 +26,7 @@
 namespace brlive
 {
     static constexpr uint32_t kMagic = 0x394C5242u; // "BRL9"
-    static constexpr uint32_t kVersion = 40u;  // bump on every layout change
+    static constexpr uint32_t kVersion = 41u;  // bump on every layout change
     static constexpr int kMaxVertices = 96;
     static constexpr int kMaxEdges = 256;
     // A closed convex polyhedron with V vertices needs 2V-4 face triangles, plus spare room for patches.
@@ -201,6 +201,7 @@ namespace brlive
         uint16_t triCount;
         uint16_t idx[kMaxFaceVerts];
         float uv[kMaxFaceVerts][2];
+        uint32_t color[kMaxFaceVerts];   // vertex color, red in the low byte: terrain blends use the alpha
     };
     static_assert(kMaxTriangles>=2*kMaxVertices-4,
         "Triangle capacity must cover every closed convex object at vertex capacity.");
@@ -237,6 +238,7 @@ namespace brlive
         float mins[3];
         float maxs[3];
         float points[kMaxPatchHidePoints][3];   // row-major, rows * cols used
+        char material[kMaterialNameLen];        // only world surfaces with it are hidden: layers lie on one spot. Empty = any
     };
 
     // Hidden baked static models: the compiled placement of a deleted or moved misc_model. The bridge hides the matching
@@ -762,6 +764,7 @@ namespace brlive
         volatile LONG navSwapResult;
         char navSwapText[256];
         volatile LONG navSwapOp;  // 1 revert to the base zone's nav mesh (before a live zone that frees earlier ones loads), 2 swap to navSwapAssetName
+        volatile LONG zoneCount;          // zones loaded in the game, written every frame (the engine dies at 64)
         volatile LONG zoneLoadSyncedSeq;  // the zoneLoadDoneSeq whose DB_Sync has run (asset overrides apply from here on)
         // Live occlusion: the compiled Umbra data still occludes through a hidden baked brush, so after the engine's Umbra camera query the
         // bridge marks visible every world surface and static model in the shadow volume a hide record's box casts (and all light / fx bits).

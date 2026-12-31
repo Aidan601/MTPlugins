@@ -198,7 +198,7 @@ namespace prefabs
         return true;
     }
 
-    std::vector<Item> Inventory(const std::string& rootText, const std::vector<std::wstring>*)
+    std::vector<Item> Inventory(const std::string& rootText, const std::function<std::string(const std::string&)>& memory)
     {
         std::vector<Item> items; std::set<std::string> seen;
         std::vector<std::string> todo = Refs(rootText);
@@ -208,8 +208,8 @@ namespace prefabs
             if (!seen.insert(key).second) continue;
             Item it; it.key = key;
             std::wstring path = IsMirrored(key) ? MirrorPath(key) : RealPath(key);
-            std::string bytes;
-            if (!path.empty() && ReadBytes(path, bytes))
+            std::string bytes = memory(key);
+            if (!bytes.empty() || (!path.empty() && ReadBytes(path, bytes)))
             {
                 std::string real = Delocalize(bytes);          // what the file means to everybody else
                 it.size = uint32_t(real.size()); it.hash = Hash(real);

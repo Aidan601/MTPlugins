@@ -49,6 +49,7 @@ copy /y build\Release\plugins\LauncherPlus\BuildPlusLightRT.dll "%OUT%\plugins\L
 copy /y plugins\LauncherPlus\LauncherPlus.ini "%OUT%\plugins\LauncherPlus\" >nul
 copy /y plugins\LauncherPlus\README.md "%OUT%\plugins\LauncherPlus\" >nul
 copy /y plugins\LauncherPlus\defender_exclusions.ps1 "%OUT%\plugins\LauncherPlus\" >nul
+for /d %%p in (plugins\*) do if exist "%%p\icon.png" if exist "%OUT%\plugins\%%~nxp" copy /y "%%p\icon.png" "%OUT%\plugins\%%~nxp\" >nul
 rem Code signing: set RP_SIGN_THUMBPRINT (certificate in the user's store) or RP_SIGN_PFX + RP_SIGN_PFX_PASSWORD
 rem and every exe and dll is signed (SHA-256, timestamped). Unsigned otherwise, this step then only prints a note.
 if defined RP_SIGN_THUMBPRINT goto :sign

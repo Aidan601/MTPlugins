@@ -11,6 +11,7 @@ namespace backup
     void         NewSession();                         // StartHost/StartClient: next rewrite copies again
     void         NoteWritten(const std::wstring& path); // after Team Create wrote the file: no copy while it stays as is
     void         Snapshot(const std::wstring& path);   // main thread, session start: copy once, a failure warns in chat
+    bool         SaveText(const std::wstring& path, const std::string& text);   // main thread: keep a version of the map that never was on disk
     bool         BeforeWrite(const std::wstring& path); // main thread: copy, on failure ask in a modal box, false = do not write
     Gate         BeforeWriteLater(const std::wstring& path); // main thread, from a tick: same, the question is posted (no modal loop)
     std::wstring Dir();                                // backup folder for the open map (empty when no root is known)

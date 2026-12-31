@@ -24,6 +24,8 @@
 #include "zonesync.h"
 #include "direct.h"
 #include "compat.h"
+#include "buildkeep.h"
+#include "prefabs.h"
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "cabinet.lib")
 
@@ -75,6 +77,7 @@ namespace
         while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
         return root.empty() ? L"" : root + L"\\usermaps\\" + Widen(map) + L"\\zone";
     }
+    fs::path MapDir(const std::string& map) { return fs::path(ZoneDir(map)).parent_path(); }
     std::wstring PathOf(const std::wstring& dir, const std::string& rel)
     {
         std::wstring p = dir + L"\\" + Widen(rel);
@@ -175,6 +178,19 @@ namespace
         if (!FileInfo(path, s, t)) return;
         std::lock_guard<std::mutex> lock(g_hashMutex);
         g_hashCache[path] = { s, t, blocks };
+    }
+
+    // The files kept their contents, only their folder has another name
+    void MoveHashes(const std::wstring& from, const std::wstring& to)
+    {
+        std::lock_guard<std::mutex> lock(g_hashMutex);
+        std::unordered_map<std::wstring, HashCacheItem> moved;
+        for (auto it = g_hashCache.begin(); it != g_hashCache.end();)
+        {
+            if (it->first.compare(0, from.size() + 1, from + L"\\") != 0) { ++it; continue; }
+            moved[to + it->first.substr(from.size())] = std::move(it->second); it = g_hashCache.erase(it);
+        }
+        for (auto& m : moved) g_hashCache[m.first] = std::move(m.second);
     }
 
     // The files of a build (host side), without hashes.
@@ -638,6 +654,28 @@ namespace
         return true;
     }
 
+    constexpr uint64_t kRoomLeft = 2ull << 30;     // stays free on the drive
+    std::atomic<bool> g_putBack{ true };           // look for own builds that wait: at start, and after a swap
+
+    // Main thread, no session: own builds go back in place. A running BO3 holds the files, then it is tried again
+    void PutBackTick()
+    {
+        static ULONGLONG next = 0; const ULONGLONG now = GetTickCount64();
+        if (!g_putBack || now < next || (net::IsRunning() && !net::IsHost())) return;
+        next = now + 3000;
+        { std::lock_guard<std::mutex> lock(g_m); if (g_state == ASKING || g_state == FETCHING) return; }
+        const std::wstring any = ZoneDir("x"); if (any.empty()) return;
+        static std::set<std::string> told; bool again = false;
+        for (const auto& map : buildkeep::Pending(fs::path(any).parent_path().parent_path()))
+        {
+            const fs::path d = MapDir(map); const std::string why = buildkeep::PutBack(d, map);
+            if (why.empty()) { MoveHashes(ZoneDir(map), (d / "zone_host").wstring()); MoveHashes((d / "zone_mine").wstring(), ZoneDir(map)); LOG("zonesync: %s: your own build is back in place", map.c_str()); continue; }
+            again = again || !buildkeep::IsMine(d, map);
+            if (told.insert(map + why).second) LOG("zonesync: %s: your own build is not back yet: %s", map.c_str(), why.c_str());
+        }
+        g_putBack = again;
+    }
+
     // One round: the host's list, the plan, every part file, then the renames. Rebuilt = the host is linking or rewrote a file, ask again.
     Got FetchOnce(const std::string& map)
     {
@@ -665,25 +703,28 @@ namespace
         if (!g_manifestOk) { Finish(FAILED, g_manifestError.empty() ? "the host refused" : g_manifestError); return Got::Failed; }
         if (g_manifestBlock != kBlock) { Finish(FAILED, "the host uses another piece size: both PCs need the same Team Create"); return Got::Failed; }
 
-        // 2. what this PC has: every block of every file in its copy of the zone folder, and of the part files a stopped fetch left
-        const std::wstring dir = ZoneDir(map);
+        // 2. what this PC has: every block of every file in its copy of the zone folder, and of the part files a stopped fetch left.
+        // An own build of the same name is a source of blocks and nothing else, the host's files get a folder beside it
+        const std::wstring own = ZoneDir(map), dir = buildkeep::FetchDir(MapDir(map), map).wstring();
+        if (dir != own) buildkeep::DropOthers(MapDir(map).parent_path(), map);
         std::unordered_map<std::string, Source> have;
         std::map<std::string, std::vector<Hash>> local, parts;   // rel -> blocks of the file, of its part file
         {
             std::error_code ec;
-            if (fs::exists(dir, ec))
-                for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end && !g_cancel; it.increment(ec))
+            for (const std::wstring& at : dir == own ? std::vector<std::wstring>{ dir } : std::vector<std::wstring>{ dir, own })
+                if (fs::exists(at, ec)) for (fs::recursive_directory_iterator it(at, ec), end; !ec && it != end && !g_cancel; it.increment(ec))
                 {
                     if (!it->is_regular_file(ec)) continue;
-                    std::string rel = Narrow(fs::relative(it->path(), dir, ec).wstring());
+                    std::string rel = Narrow(fs::relative(it->path(), at, ec).wstring());
                     for (auto& c : rel) if (c == '\\') c = '/';
                     const bool part = IsPart(rel);
                     if (ec || !ValidRel(rel) || !Wanted(rel, map)) continue;
                     uint64_t s = 0, t = 0; std::vector<Hash> blocks;
                     if (!HashFile(it->path().wstring(), s, t, blocks, &g_cancel)) continue;
+                    if (part && at != dir) continue;
                     if (part) { parts[rel] = std::move(blocks); continue; }
                     for (size_t i = 0; i < blocks.size(); ++i) have.emplace(HashKey(blocks[i]), Source{ it->path().wstring(), uint64_t(i) * kBlock });
-                    local[rel] = std::move(blocks);
+                    if (at == dir) local[rel] = std::move(blocks);
                 }
         }
         if (g_cancel) return Got::Failed;
@@ -720,6 +761,16 @@ namespace
         }
         LOG("zonesync: %s: %zu of %zu file(s) differ from the host's; %.1f MB to fetch, %.1f MB kept from a stopped fetch, the rest from this PC", map.c_str(), plans.size(), g_manifest.size(), fetchTotal / 1048576.0, kept / 1048576.0);
 
+        {
+            uint64_t need = 0; for (const auto& p : plans) need += p.resume ? 0 : p.e.size;
+            std::error_code ec; const auto room = fs::space(MapDir(map).parent_path(), ec);
+            if (!ec && room.available < need + kRoomLeft)
+            {
+                char why[200]; snprintf(why, sizeof why, "not enough room on the drive: the host's build needs %.1f GB, %.1f GB are free", need / 1073741824.0, room.available / 1073741824.0);
+                Finish(FAILED, why); return Got::Failed;
+            }
+        }
+
         // 4. every part file first (the old files stay readable as sources), then all renames
         for (size_t i = 0; i < plans.size(); ++i)
         {
@@ -729,6 +780,12 @@ namespace
             if (r == Got::Failed && g_cancel) Finish(FAILED, "cancelled");
             if (r != Got::Ok) return r;
         }
+        if (buildkeep::FetchDir(MapDir(map), map).wstring() != dir)
+        {
+            Finish(FAILED, "the map was built on this PC during the download: your build was left alone, press Join Host again");
+            return Got::Failed;
+        }
+        for (const auto& p : plans) if (Lower(p.e.rel) == Lower(map) + ".ff") buildkeep::MarkNext(dir, map, p.part);   // a rename that stops halfway still leaves the host's build marked
         for (size_t i = 0; i < plans.size(); ++i)
         {
             if (!MoveFileExW(plans[i].part.c_str(), plans[i].final.c_str(), MOVEFILE_REPLACE_EXISTING))
@@ -738,7 +795,16 @@ namespace
             }
             RememberHashes(plans[i].final, plans[i].e.blocks);
         }
-        DeleteFileW((dir + L"\\teamcreate_host.txt").c_str());   // record of the first protocol version
+        buildkeep::Mark(dir, map);
+        bool background; { std::lock_guard<std::mutex> lock(g_m); background = g_background; }
+        if (dir != own && !background)
+        {
+            const std::string why = buildkeep::UseHosts(MapDir(map), map);
+            if (!why.empty()) { Finish(FAILED, why + ". Close BO3 on this PC and press Join Host again (nothing is fetched twice)"); return Got::Failed; }
+            MoveHashes(own, (MapDir(map) / "zone_mine").wstring()); MoveHashes(dir, own);
+            g_putBack = true;
+            LOG("zonesync: %s: your own build waits in zone_mine until the session ends", map.c_str());
+        }
         char msg[320];
         const unsigned long long secs = (unsigned long long)((GetTickCount64() - g_startedAt) / 1000);
         if (plans.empty()) snprintf(msg, sizeof msg, "already up to date (%zu file(s), checked in %llu s)", g_manifest.size(), secs);
@@ -844,6 +910,8 @@ namespace
     {
         if (!rp::ConfigGetBool("zonesync", "prefetch", true)) return;
         if (!ValidMap(map) || _stricmp(MapBaseOf(net::LocalMap()).c_str(), map.c_str()) != 0) return;
+        std::error_code ec; const fs::path d = MapDir(map);
+        if (buildkeep::IsMine(d, map) && !fs::exists(d / "zone_host", ec)) { LOG("zonesync: the host has a new build of %s; not fetched, this PC has its own (Join Host asks)", map.c_str()); return; }
         if (ProcessRunning(L"BlackOps3.exe")) { LOG("zonesync: the host has a new build of %s; not fetched now (BO3 is running here), Join Host gets it", map.c_str()); return; }
         StartFetch(map, true, false);
     }
@@ -887,6 +955,43 @@ namespace
         if (net::IsHost() && net::IsRunning()) SendPlayState(0);
         LOG("zonesync: host Play Test game %s%s", playing ? "up, map " : "down", map.c_str());
     }
+
+    // The .map text the host's level was built from, for a joined game's Live Edit. Only the main thread may ask Play Test.
+    std::mutex g_levelMutex;               // guards the four below
+    std::vector<std::pair<uint32_t, std::string>> g_levelAsks;   // host: peer, map
+    std::string g_levelMap, g_levelText;   // client: the map asked for, its text
+    int g_levelState = 0;                  // client: 0 = none, 1 = asked, 2 = here, 3 = the host does not know it
+    void LevelTick()
+    {
+        std::vector<std::pair<uint32_t, std::string>> asks;
+        { std::lock_guard<std::mutex> lock(g_levelMutex); asks.swap(g_levelAsks); }
+        if (asks.empty() || !net::IsHost()) return;
+        const char* r = rp::host->Command ? rp::host->Command(rp::self, "PlayTest", "level text") : nullptr;
+        const std::string text = r && (r[0] == '{' || !strncmp(r, "iwmap", 5)) ? prefabs::Delocalize(r) : std::string();
+        std::string packed;
+        const bool known = !text.empty() && Pack(text, packed);
+        const std::string ours = MapBaseOf(net::LocalMap());
+        for (const auto& ask : asks)
+        {
+            const bool ok = known && _stricmp(ours.c_str(), ask.second.c_str()) == 0;
+            net::Writer w; w.str(ask.second); w.u32(ok ? uint32_t(text.size()) : 0); w.blob(ok ? packed : std::string());
+            net::SendTo(ask.first, net::MSG_LEVEL_TEXT, w.buf);
+            LOG("zonesync: what the level of %s was built from sent to peer %u: %zu bytes", ask.second.c_str(), ask.first, ok ? packed.size() : size_t(0));
+        }
+    }
+    std::string LevelCommand(const std::string& map)
+    {
+        if (!ValidMap(map) || net::IsHost() || !net::IsConnected()) return "NONE";
+        {
+            std::lock_guard<std::mutex> lock(g_levelMutex);
+            if (_stricmp(g_levelMap.c_str(), map.c_str()) == 0 && g_levelState == 1) return "ASKING";
+            if (_stricmp(g_levelMap.c_str(), map.c_str()) == 0 && g_levelState == 2) return "READY";
+            if (_stricmp(g_levelMap.c_str(), map.c_str()) == 0 && g_levelState == 3) { g_levelState = 0; return "NONE"; }
+            g_levelMap = map; g_levelText.clear(); g_levelState = 1;
+        }
+        net::Writer w; w.str(map); net::Send(net::MSG_LEVEL_REQUEST, w.buf);
+        return "ASKING";
+    }
 }
 
 namespace zonesync
@@ -919,6 +1024,7 @@ namespace zonesync
                 QueueManifest(m.from, map);
             }
             else if (m.type == net::MSG_ZONE_GET) ServeChunk(m.from, r, map);
+            else if (m.type == net::MSG_LEVEL_REQUEST) { std::lock_guard<std::mutex> lock(g_levelMutex); if (ValidMap(map) && g_levelAsks.size() < 64) g_levelAsks.push_back({ m.from, map }); }
             else if (m.type == net::MSG_DIRECT_PUNCH) { const uint16_t port = r.u16(); if (r.ok) direct::HostPunch(map, port); }   // the first string is the address
             return;
         }
@@ -927,6 +1033,14 @@ namespace zonesync
         else if (m.type == net::MSG_ZONE_CHUNK) OnChunk(r, map);
         else if (m.type == net::MSG_ZONE_ANNOUNCE) OnAnnounce(map);
         else if (m.type == net::MSG_DIRECT_OFFER) OnOffer(r, map);
+        else if (m.type == net::MSG_LEVEL_TEXT)
+        {
+            const uint32_t size = r.u32(); const std::string packed = r.blob(); std::string text;
+            const bool ok = r.ok && size && size <= (512u << 20) && Unpack(packed, size, text);
+            std::lock_guard<std::mutex> lock(g_levelMutex);
+            if (g_levelState != 1 || _stricmp(map.c_str(), g_levelMap.c_str()) != 0) return;
+            g_levelText = ok ? prefabs::Localize(text) : std::string(); g_levelState = ok ? 2 : 3;
+        }
         else if (m.type == net::MSG_PLAY_STATE)
         {
             const bool playing = r.u8() != 0;
@@ -947,7 +1061,7 @@ namespace zonesync
 
     void Tick()
     {
-        PlayStateTick();
+        PlayStateTick(); PutBackTick(); LevelTick();
         const ULONGLONG now = GetTickCount64();
         if (now - g_watchAt < 3000) return;
         g_watchAt = now;
@@ -994,7 +1108,30 @@ namespace zonesync
             if (!ValidMap(map)) return "FAILED bad map name '" + map + "'";
             if (net::IsHost() || !net::IsConnected()) return "FAILED not connected to a Team Create host";
             if (ZoneDir(map).empty()) return "FAILED the Black Ops III folder is unknown";
+            static std::set<std::string> agreed;     // once per map and Radiant run
+            if (buildkeep::IsMine(MapDir(map), map) && !agreed.count(map))
+            {
+                const std::wstring text = L"You have your own build of " + Widen(map) + L".\n\nJoin Host plays the host's build instead. Yours is set aside and put back when you leave the session.\n\nGet the host's build?";
+                if (MessageBoxW(mt::MainWindow(), text.c_str(), L"Team Create", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES) return "DECLINED";
+                agreed.insert(map);
+                if (net::IsHost() || !net::IsConnected()) return "FAILED the session ended";
+            }
             return StartFetch(map, false, true);
+        }
+        if (arg.rfind("mine ", 0) == 0)          // Play Test builds and plays here: the own build has to be in place
+        {
+            const std::string map = arg.substr(5);
+            if (!ValidMap(map) || ZoneDir(map).empty()) return "OK";
+            const std::string why = buildkeep::PutBack(MapDir(map), map);
+            if (!why.empty() && !buildkeep::IsMine(MapDir(map), map)) return "BLOCKED " + why;
+            return buildkeep::IsMine(MapDir(map), map) ? "OK own" : "OK";
+        }
+        if (arg.rfind("level ", 0) == 0) return LevelCommand(arg.substr(6));   // Play Test, joined: ASKING, READY or NONE
+        if (arg == "leveltext")                                                // the text once READY, handed out once
+        {
+            std::lock_guard<std::mutex> lock(g_levelMutex);
+            std::string text; text.swap(g_levelText); g_levelState = 0;
+            return text;
         }
         if (arg == "hostplaying")   // Play Test's Play button: "1 <map>" while the Team Create host's Play Test game is up, else "0"
         {

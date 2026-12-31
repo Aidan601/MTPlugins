@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,7 @@
 namespace browse
 {
     struct File { std::string path, url, sha256; bool config = false; };   // config: installed only when missing
+    struct Shot { std::string url, sha256; bool local = false; };          // a screenshot, local = url is a file path (tests)
     struct Entry
     {
         std::string name, displayName, author, description, url, version;
@@ -17,6 +19,7 @@ namespace browse
         uint32_t apps = 0;             // MODTOOLS_APP_* mask
         uint32_t apiVersion = 0;
         std::vector<File> files;
+        std::vector<Shot> screenshots;
         // One of MTPlugins' own plugins not picked in Setup (see "Bundled plugins" in browse.cpp): no download,
         // Install runs the Setup kept beside the uninstaller, which adds `component`.
         bool bundled = false;
@@ -34,6 +37,9 @@ namespace browse
     bool Loading();
     bool Loaded();                     // an index is in hand (possibly empty)
     std::vector<Entry> Entries();      // main thread: the bundled plugins that are not installed, official updates, then the index
+    bool Known(const std::string& name, Entry& out);   // what the lists say about a plugin, installed or not
+    std::shared_ptr<const std::string> Icon(const std::string& name);   // main thread: the plugin's optional icon.png, null = none
+    std::vector<Shot> Screenshots(const std::string& name);   // main thread, in the order to show them
     Status StatusOf(const Entry& e);   // main thread, compares installed files with the index hashes
     const char* StatusName(Status s);
 

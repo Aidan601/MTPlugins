@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <unordered_set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,6 +41,9 @@ namespace
     const uintptr_t kFxSpawn         = 0x1405B2BD0;  // (int def, const float origin[3], const float axis[9], int delayMs, float unused) -> effect handle, 0 = failed
     const uintptr_t kFxKill          = 0x1405B29C0;  // (unsigned effect): kills the effect and its children, the references stay
     const uintptr_t kPlaybackStopAll = 0x140472F00;  // FX playback's stop-all (Stop Effect, Retrigger FX): kill-all 0x14015A540 on client 0
+    const uintptr_t kFxDefsChanged   = 0x14013C4A0;  // () -> any registered def uses a changed or missing asset: asked every tick, true reloads every effect
+    const uintptr_t kFxDefChanged    = 0x1401406E0;  // (def handle) -> the same for one def and its children
+    const uintptr_t kFxDefList       = 0x1443A1150;  // std::list head pointer of the registry: +16 handle, +33 marked changed
     const uintptr_t kFxKillOne       = 0x140159060;  // (sys, effect): kills one effect and its children, the kill-all's per-effect call
     const uintptr_t kFxRelease       = 0x1405B28C0;  // (unsigned effect): drops the spawner's reference and the effect's own, the slot is freed
     const uintptr_t kFxEffectPtr     = 0x140160490;  // (int client, unsigned effect) -> the live effect or NULL
@@ -110,6 +114,7 @@ namespace
     const uintptr_t kSwapChain0      = 0x145584A78;  // IDXGISwapChain* of view 0 (the camera)
 
     const size_t off_Bridge_CamWnd      = 240;
+    const uintptr_t kDockToggleView     = 0x140E89040;  // TADockWidget::toggleView(this, bool show): "dbg raise" (tests)
     const size_t off_Dock_Content       = 80;   // TADockWidget: the content QWidget in its QVBoxLayout
     const size_t off_Toolbox_Model      = 424;  // QtAbstractToolbox: QStandardItemModel*
     const size_t off_Toolbox_Unsorted   = 568;  // QStandardItem*, the "Unsorted" row (empty for effects)
@@ -1087,9 +1092,61 @@ namespace
         memcpy(kStage, at, sizeof kStage);
         rp::Log("fxpreview: stage at %.0f %.0f %.0f (%zu brushes)", at[0], at[1], at[2], brushes);
     }
+    // ---- defs only the thumbnails and the box use ----
+    // Radiant reloads every effect when one registered def names a missing model or beam, which restarts the map's
+    // effects. Defs we registered stay out of that check.
+    std::unordered_set<int> g_ourDefs;
+    int g_inLoadDef = 0;
+    bool g_defCheck = true;             // "fxpreview dbg defcheck 0" = Radiant's own check
+    unsigned g_defSkips = 0, g_defCalls = 0;
+    struct DefNode { DefNode* next; DefNode* prev; int handle; int pad; void** def; char flags[8]; };
+    DefNode* DefHead() { DefNode** head = At<DefNode**>(kFxDefList); return head ? *head : nullptr; }
+    struct OwnDefs      // what gets registered while it lives and was not there before is ours
+    {
+        std::unordered_set<int> before;
+        OwnDefs()
+        {
+            ++g_inLoadDef;
+            DefNode* head = DefHead();
+            if (head) for (DefNode* n = head->next; n != head; n = n->next) before.insert(n->handle);
+        }
+        ~OwnDefs()
+        {
+            --g_inLoadDef;
+            DefNode* head = DefHead();
+            if (head) for (DefNode* n = head->next; n != head; n = n->next) if (!before.count(n->handle)) g_ourDefs.insert(n->handle);
+        }
+    };
+    typedef unsigned char (*DefsChangedFn)();
+    DefsChangedFn g_origDefsChanged = nullptr;
+    unsigned char hk_DefsChanged()
+    {
+        typedef __int64 (*DefChangedFn)(unsigned handle);
+        static DefChangedFn changed = At<DefChangedFn>(kFxDefChanged);
+        DefNode* head = DefHead();
+        ++g_defCalls;
+        if (!g_defCheck || g_ourDefs.empty() || !changed || !head) return g_origDefsChanged();
+        unsigned char any = 0;
+        for (DefNode* n = head->next; n != head; n = n->next)
+        {
+            if (n->flags[1] || !n->def) continue;
+            if (g_ourDefs.count(n->handle)) { ++g_defSkips; continue; }
+            if (static_cast<unsigned char>(changed(unsigned(n->handle)))) any = 1;
+        }
+        return any;
+    }
+    RegisterDefFn g_origRegisterDef = nullptr;
+    int* hk_RegisterDef(int* out, void* def, char keep)      // keep 0 = Radiant's reload of a def it already has
+    {
+        int* r = g_origRegisterDef(out, def, keep);
+        if (keep && !g_inLoadDef && out && !g_ourDefs.empty()) g_ourDefs.erase(*out);      // an fx entity uses it now
+        return r;
+    }
+
     int LoadDef(const std::string& name)
     {
         for (const Loaded& l : g_loaded) if (l.name == name) return l.handle;
+        OwnDefs own;
         void* holder = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, kHolderSize);
         if (!holder) return 0;
         rt.holderCtor(holder);
@@ -3963,6 +4020,8 @@ namespace
         return BoxPlaying() && !g_job.active && !RowsWaiting();
     }
     const uint64_t kAheadSliceUs = 6000;
+    uint64_t g_lastSliceUs = 0;         // what the last slice took
+    unsigned g_aheadShare = 10;         // rows nobody sees yet get one part in this many of the time ("fxpreview dbg aheadshare <n>", 1 = no limit)
     uint64_t SliceUs(uint64_t now)
     {
         if (!g_paceThumbs) return 80000;
@@ -4000,9 +4059,11 @@ namespace
     unsigned g_batchStrips = 0;
     void WorkQueue(uint64_t budgetUs)
     {
-        if (!g_batchBeganUs) { g_batchBeganUs = NowUs(); g_batchStrips = 0; }
+        const uint64_t t0 = NowUs();
+        if (!g_batchBeganUs) { g_batchBeganUs = t0; g_batchStrips = 0; }
         while (!g_job.active && !g_queue.empty())
         {
+            if (g_paceThumbs && NowUs() - t0 >= budgetUs) return;       // unreadable effects cost a load each
             size_t at = g_queue.size();
             for (size_t i = 0; i < g_queue.size() && i < 32; ++i)
                 if (Scouted(FullName(g_all[size_t(g_queue[i])])) && at == g_queue.size()) at = i;
@@ -4014,6 +4075,7 @@ namespace
             if (NeedsModels(FullName(e))) { g_modelSkipped.insert(idx); FinishThumb(idx, false, std::string()); }
             else if (!BeginJob(idx, FullName(e), ThumbPath(e), why)) FinishThumb(idx, false, why);
         }
+        if (g_paceThumbs && NowUs() - t0 >= budgetUs) return;           // a slow load is a slice of its own
         if (g_job.active)
         {
             const int idx = g_job.idx;
@@ -4647,7 +4709,7 @@ namespace
     }
 
     void ApplyLegacy();
-    // the Previews (Experimental) box: ticked = our thumbnails and preview box, unticked = Radiant's own browser
+    // the Previews box: ticked = our thumbnails and preview box, unticked = Radiant's own browser
     void OnPreviewsBox(void*, int v)
     {
         g_legacy = v == 0;
@@ -4736,7 +4798,7 @@ namespace
         ui->BoxAddWidget(rcol, g_slider, 0);
         ui->SetLayout(right, rcol);
         row = ui->HBox();
-        g_legacyBox2 = ui->CheckBox("Previews (Experimental)", left);
+        g_legacyBox2 = ui->CheckBox("Previews", left);
         ui->SetChecked(g_legacyBox2, g_legacy ? 0 : 1);
         ui->SetToolTip(g_legacyBox2, "Every effect as a playing thumbnail with a preview box, unticked shows Radiant's own FX Browser");
         ui->BoxAddWidget(row, g_legacyBox2, 0);
@@ -4803,7 +4865,7 @@ namespace
         g_bar = ui->Widget(nullptr);
         void* barRow = ui->HBox();
         ui->LayoutMargins(barRow, 4, 0, 4, 2);
-        g_legacyBox = ui->CheckBox("Previews (Experimental)", g_bar);
+        g_legacyBox = ui->CheckBox("Previews", g_bar);
         ui->SetChecked(g_legacyBox, g_legacy ? 0 : 1);
         ui->SetToolTip(g_legacyBox, "Every effect as a playing thumbnail with a preview box, unticked shows Radiant's own FX Browser");
         ui->BoxAddWidget(barRow, g_legacyBox, 0);
@@ -4932,6 +4994,10 @@ void Setup()
         if (!rp::host->Detour || !rp::host->Detour(rp::self, icon, reinterpret_cast<void*>(&hk_LightIcon), reinterpret_cast<void**>(&g_origLightIcon))) g_origLightIcon = nullptr;
     if (void* stopAll = At<void*>(kPlaybackStopAll))
         if (!rp::host->Detour || !rp::host->Detour(rp::self, stopAll, reinterpret_cast<void*>(&hk_StopAll), reinterpret_cast<void**>(&g_origStopAll))) g_origStopAll = nullptr;
+    if (void* defs = At<void*>(kFxDefsChanged))
+        if (!rp::host->Detour || !rp::host->Detour(rp::self, defs, reinterpret_cast<void*>(&hk_DefsChanged), reinterpret_cast<void**>(&g_origDefsChanged))) g_origDefsChanged = nullptr;
+    if (void* reg = g_origDefsChanged ? At<void*>(kFxRegisterDef) : nullptr)
+        if (!rp::host->Detour(rp::self, reg, reinterpret_cast<void*>(&hk_RegisterDef), reinterpret_cast<void**>(&g_origRegisterDef))) { g_origRegisterDef = nullptr; g_defCheck = false; }
     if (void* killOne = At<void*>(kFxKillOne))
         if (!rp::host->Detour || !rp::host->Detour(rp::self, killOne, reinterpret_cast<void*>(&hk_KillOne), reinterpret_cast<void**>(&g_origKillOne))) g_origKillOne = nullptr;
     if (void* childSpawns = At<void*>(kFxChildSpawns))
@@ -5038,7 +5104,8 @@ void Tick()
         if ((!g_queue.empty() || g_job.active) && !QueueWaits() && !(g_idleOnly && g_paceThumbs && UserBusy(now)))
         {
             const uint64_t us = NowUs(), gap = us - g_lastUserUs > 250000 ? g_idleGapUs : 33000;
-            if (!g_paceThumbs || g_hiddenSince == 0 || us - g_lastWorkUs > gap) { WorkQueue(SliceUs(now)); g_lastWorkUs = NowUs(); }
+            const bool rest = g_paceThumbs && !RowsWaiting() && us - g_lastWorkUs < g_lastSliceUs * (g_aheadShare - 1);
+            if (!rest && (!g_paceThumbs || g_hiddenSince == 0 || us - g_lastWorkUs > gap)) { WorkQueue(SliceUs(now)); g_lastWorkUs = NowUs(); g_lastSliceUs = g_lastWorkUs - us; }
         }
         if (g_search && now >= g_nextTypedMs)      // the filter follows typing after a short pause
         {
@@ -5067,8 +5134,8 @@ void Tick()
     if (g_elapsed) SetLabel(g_elapsed, g_lastLabel, buf);
     if (g_animSlider)
     {
-        const float top = float(SliderTopMs()) / 1000.0f;
-        reinterpret_cast<float*>(g_animSlider + 96)[0] = float(ShownElapsed());
+        const float top = float(SliderTopMs()) / 1000.0f, at = float(ShownElapsed());
+        reinterpret_cast<float*>(g_animSlider + 96)[0] = g_lengthMs <= 0 && top > 0 ? fmodf(at, top) : at;
         reinterpret_cast<float*>(g_animSlider + 96)[1] = top;
         *reinterpret_cast<int*>(g_animSlider + 116) = int(top * 30.0f + 0.5f) + 1;
     }
@@ -5128,6 +5195,7 @@ void MapLoaded()
 
 bool HidingMap() { return g_thumbFrame && GetCurrentThreadId() == g_thumbThread; }
 bool HidingMapHelpers() { return g_skipMapDraws && HidingMap(); }
+bool HiddenFrame() { return g_thumbFrame; }
 
 bool Command(const std::string& command, std::string& reply)
 {
@@ -5266,6 +5334,7 @@ bool Command(const std::string& command, std::string& reply)
             reply = buf;
             return true;
         }
+        if (arg == "dbg raise" && g_host) { At<void (*)(void*, bool)>(kDockToggleView)(g_host, true); reply = "fxpreview: raised\n"; return true; }      // the FX Browser's tab in front (tests)
         if (arg.find("gameview") != std::string::npos) g_dbgNoGameView = arg.back() == '0';
         if (arg.compare(4, 10, "stagelock ") == 0) g_dbgNoSunLock = arg.back() == '0';
         if (arg == "dbg stopall" && g_origStopAll) { g_origStopAll(nullptr, nullptr); reply = "fxpreview: FX playback stop-all called\n"; return true; }     // the real function takes no arguments
@@ -5297,6 +5366,8 @@ bool Command(const std::string& command, std::string& reply)
         }
         if (arg.compare(4, 6, "ahead ") == 0) { g_ahead = arg.back() == '1'; g_aheadRow = -1; }
         if (arg.compare(4, 11, "asynclooks ") == 0) g_asyncLooks = arg.back() == '1';
+        if (arg.compare(4, 9, "defcheck ") == 0) { g_defCheck = arg.back() == '1'; reply = "fxpreview: defcheck " + std::to_string(g_defCheck) + ", our defs " + std::to_string(g_ourDefs.size()) + ", calls " + std::to_string(g_defCalls) + ", skips " + std::to_string(g_defSkips) + "\n"; return true; }
+        if (arg.compare(4, 11, "aheadshare ") == 0) g_aheadShare = unsigned(std::max(1, atoi(arg.c_str() + 15)));
         if (arg.compare(4, 9, "idleslice ") == 0) g_idleSliceUs = uint64_t(std::max(1, atoi(arg.c_str() + 14))) * 1000;
         if (arg.compare(4, 8, "vispass ") == 0) g_skipVis = arg.back() == '0';
         if (arg.compare(4, 7, "nodraw ") == 0) g_dbgNoDraw = arg.back() == '1';

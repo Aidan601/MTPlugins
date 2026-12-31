@@ -26,6 +26,8 @@
 #include "config.h"
 #include "bench.h"
 #include "dof.h"
+#include "fxcull.h"
+#include "scene.h"
 #include "log.h"
 #include "hangwatch.h"
 
@@ -551,6 +553,8 @@ namespace
 
     void OnMapLoading(const char* filename)
     {
+        scene::MapReplaced();
+        fxcull::ClearAll("map load");
         if (filename && *filename) plugins::OnMapLoading(ResolveMapPath(Widen(filename)));
     }
 
@@ -561,6 +565,7 @@ namespace
         g_placements.clear();
         LOGW(L"hook: map now '%s' (Radiant name '%S', modified=%d, prefabDepth=%d)", path.c_str(),
             Global<char>(rt::g_currentMapName), *Global<int>(rt::g_modified), PrefabDepthNow());
+        scene::MapReplaced();
         plugins::OnMapLoaded(path);
     }
 
@@ -570,6 +575,8 @@ namespace
         std::wstring path = hooks::CurrentScopePath();
         int depth = PrefabDepthNow();
         LOGW(L"hook: editing scope now '%s' (prefabDepth=%d)", path.c_str(), depth);
+        scene::MapReplaced();
+        fxcull::ClearAll("scope change");
         plugins::OnScopeChanged(path, depth);
     }
 
@@ -658,11 +665,14 @@ namespace
         ui::Tick();
         pluginmgr::Tick();
         uint64_t pluginsBegin = PerfBegin();
+        fxcull::BeginTick();
         plugins::OnTick();
         dock::RememberVisibility();
         PerfEnd(MODTOOLS_HOST_PERF_PLUGINS_ON_TICK, pluginsBegin);
         uint64_t radiantBegin = PerfBegin();
+        fxcull::EnterRoutine();
         __int64 result = o_RoutineProcessing(mainWin);
+        fxcull::LeaveRoutine();
         PerfEnd(MODTOOLS_HOST_PERF_RADIANT_ROUTINE_PROCESSING, radiantBegin);
         PerfEnd(MODTOOLS_HOST_PERF_ROUTINE_HOOK, routineBegin);
         return result;
@@ -681,12 +691,13 @@ namespace
         render::BeginCamView(p);
         // only OnRender's frames reach the pane, hidden preview frames call Cam_Draw from a plugin
         const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress()) - rt::Rva(rt::CCamWnd_OnRender);
-        if (caller < rt::kCamOnRenderSize) dof::BeginUserFrame(camWnd);
+        if (caller < rt::kCamOnRenderSize) { dof::BeginUserFrame(camWnd); scene::BeginUserFrame(camWnd); }
         LARGE_INTEGER benchBegin{}, benchEnd{};
         QueryPerformanceCounter(&benchBegin);
         uint64_t begin = PerfBegin();
         __int64 r = o_Cam_Draw(camWnd, a2, a3, a4);
         dof::EndUserFrame();
+        scene::EndUserFrame();
         PerfEnd(MODTOOLS_HOST_PERF_CAM_DRAW, begin);
         QueryPerformanceCounter(&benchEnd);
         bench::NoteDraw(3, benchBegin.QuadPart, benchEnd.QuadPart, 0);
@@ -972,6 +983,7 @@ namespace hooks
         return true;
     }
 
+    void* CamWndObject() { return rt::VerifyBinary() ? CamWnd() : nullptr; }
     bool GameView() { return rt::VerifyBinary() && *Global<char>(rt::g_gameView) != 0; }
     void SetGameView(bool on) { if (rt::VerifyBinary()) *Global<char>(rt::g_gameView) = on ? 1 : 0; }
 
@@ -1222,11 +1234,21 @@ namespace hooks
         {
             HWND h = mt::MainWindow();
             if (!h) return;
-            // primary monitor first so the maximize lands there
-            SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            ShowWindow(h, SW_MAXIMIZE);
-            SetForegroundWindow(h);
             RECT r{}; GetWindowRect(h, &r);
+            MONITORINFO mi{ sizeof mi };
+            GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
+            const RECT& m = mi.rcMonitor;
+            const int frame = 16;   // a maximized window hangs over its monitor by the frame width
+            const bool fits = IsZoomed(h) && r.left >= m.left - frame && r.top >= m.top - frame && r.right <= m.right + frame && r.bottom <= m.bottom + frame;
+            if (!fits)
+            {
+                // a maximized window keeps its old size when moved, so restore it first
+                if (IsZoomed(h) || IsIconic(h)) ShowWindow(h, SW_RESTORE);
+                SetWindowPos(h, nullptr, mi.rcWork.left, mi.rcWork.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                ShowWindow(h, SW_MAXIMIZE);
+            }
+            SetForegroundWindow(h);
+            GetWindowRect(h, &r);
             LOG("window: maximized 0x%p -> %ld,%ld %ldx%ld", h, r.left, r.top, r.right - r.left, r.bottom - r.top);
         });
     }

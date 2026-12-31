@@ -3,6 +3,7 @@
 #include "modtools_plugin.hpp"
 #include <windows.h>
 #include <cstring>
+#include "light/ahead.h"
 
 namespace lightquality
 {
@@ -28,6 +29,8 @@ namespace
         void (*qsDtor)(void**) = nullptr;
         void (*variantCtor)(void*) = nullptr;
         void (*variantDtor)(void*) = nullptr;
+        void** (*buttonText)(const void*, void**) = nullptr;
+        bool (*isChecked)(const void*) = nullptr;
     } qt;
     template <class T> bool Get(T& fn, HMODULE m, const char* name) { fn = reinterpret_cast<T>(GetProcAddress(m, name)); return fn != nullptr; }
 
@@ -49,6 +52,8 @@ namespace
         ok &= Get(qt.qsDtor, c, "??1QString@@QEAA@XZ");
         ok &= Get(qt.variantCtor, c, "??0QVariant@@QEAA@XZ");
         ok &= Get(qt.variantDtor, c, "??1QVariant@@QEAA@XZ");
+        Get(qt.buttonText, w, "?text@QAbstractButton@@QEBA?AVQString@@XZ");   // optional, only the light-ahead state needs them
+        Get(qt.isChecked, w, "?isChecked@QAbstractButton@@QEBA_NXZ");
         return qt.bound = ok;
     }
 
@@ -74,6 +79,9 @@ namespace
     std::wstring g_ini;
     bool (*g_lightRouted)() = nullptr;
     void* g_combo = nullptr;
+    void* g_check = nullptr;   // the "Light" check box, found with the combo
+    HANDLE g_stateMap = nullptr;
+    ahead::LauncherState* g_state = nullptr;
     bool g_added = false;
     int g_lastIndex = -2;
     ULONGLONG g_nextSearch = 0;
@@ -83,20 +91,35 @@ namespace
     void* FindCombo()
     {
         void* hit = nullptr;
+        g_check = nullptr;
         QListRaw list = {}; qt.allWidgets(&list);
         if (list.d)
-            for (int i = list.d->begin; i < list.d->end && !hit; ++i)
+            for (int i = list.d->begin; i < list.d->end && !(hit && g_check); ++i)
             {
                 void* w = list.d->array[i];
                 if (!w) continue;
                 auto metaObject = (*reinterpret_cast<const QMetaObjectRaw* (__fastcall***)(void*)>(w))[0];
                 const char* cls = qt.className(metaObject(w));
-                if (!cls || strcmp(cls, "QComboBox") != 0) continue;
+                if (cls && !g_check && qt.buttonText && qt.isChecked && !strcmp(cls, "QCheckBox"))
+                {
+                    void* qs = nullptr; qt.buttonText(w, &qs);
+                    if (Ascii(&qs) == "Light") g_check = w;
+                    qt.qsDtor(&qs);
+                }
+                if (hit || !cls || strcmp(cls, "QComboBox") != 0) continue;
                 const int n = qt.count(w), first = n == 4 && ItemText(w, 0) == "Draft" ? 1 : 0;
                 if (n - first == 3 && ItemText(w, first) == "Low" && ItemText(w, first + 1) == "Medium" && ItemText(w, first + 2) == "High") hit = w;
             }
         if (list.d && list.d->ref != -1 && InterlockedDecrement(reinterpret_cast<volatile long*>(&list.d->ref)) == 0) qt.listDispose(list.d);
         return hit;
+    }
+
+    // for the bridge: is the Light step ticked, and at which quality (index counts Draft)
+    void Publish(int index)
+    {
+        if (!g_state) return;
+        InterlockedExchange(&g_state->quality, index);
+        InterlockedExchange(&g_state->lightChecked, g_check && index >= 0 && qt.isChecked(g_check) ? 1 : 0);
     }
 
     void Record(int index)
@@ -146,6 +169,8 @@ void Setup(const std::wstring& ini, bool (*lightRouted)())
 {
     g_ini = ini; g_lightRouted = lightRouted;
     Forget();   // a pick is on record only while Draft is in the box
+    g_stateMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(ahead::LauncherState), ahead::StateName(GetCurrentProcessId()).c_str());
+    g_state = g_stateMap ? static_cast<ahead::LauncherState*>(MapViewOfFile(g_stateMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ahead::LauncherState))) : nullptr;
     if (!BindQt()) { g_status = "Qt functions for the quality box not found"; rp::Log("Light quality box: %s", g_status.c_str()); }
 }
 
@@ -164,15 +189,18 @@ void Tick()
     }
     if (want && !g_added) Add();
     else if (!want && g_added) Remove();
-    if (!g_added) return;
+    if (!g_added) { Publish(-1); return; }
     const int index = qt.currentIndex(g_combo);
+    Publish(index);
     if (index != g_lastIndex) { Record(index); g_lastIndex = index; }
 }
 
 void Shutdown()
 {
     if (qt.bound && g_added) Remove();
-    g_combo = nullptr; g_added = false;
+    g_combo = g_check = nullptr; g_added = false;
+    if (g_state) { InterlockedExchange(&g_state->lightChecked, 0); UnmapViewOfFile(g_state); g_state = nullptr; }
+    if (g_stateMap) { CloseHandle(g_stateMap); g_stateMap = nullptr; }
 }
 
 std::string Status()
@@ -180,6 +208,6 @@ std::string Status()
     if (!qt.bound || !g_combo) return g_status;
     std::string items;
     for (int i = 0, n = qt.count(g_combo); i < n; ++i) items += (i ? ", " : "") + ItemText(g_combo, i);
-    return g_status + " (box: " + items + ")";
+    return g_status + " (box: " + items + "), Light step " + (!g_check ? "box not found" : qt.isChecked(g_check) ? "ticked" : "not ticked");
 }
 }

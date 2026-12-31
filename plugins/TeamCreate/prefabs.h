@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -34,7 +35,8 @@ namespace prefabs
     uint64_t Hash(const std::string& bytes);                     // FNV-1a 64
     bool ReadBytes(const std::wstring& path, std::string& out);
     // walk from `rootText`, files read on this side
-    std::vector<Item> Inventory(const std::string& rootText, const std::vector<std::wstring>* dummy = nullptr);
+    // `memory` returns the text of a prefab whose edits are not in its file yet ("" = read the file)
+    std::vector<Item> Inventory(const std::string& rootText, const std::function<std::string(const std::string& key)>& memory);
 
     // Leaving a temporary map: move the mirror onto _prefabs (existing files backed up through backup.cpp, references rewritten) or just delete it.
     struct MoveResult { size_t moved = 0, overwritten = 0, failed = 0; };

@@ -8,6 +8,7 @@
 #include <fstream>
 #include "presence.h"
 #include "net.h"
+#include "direct.h"
 #include "compat.h"
 #include "mapsync.h"
 #include "savesync.h"
@@ -15,9 +16,11 @@
 #include "blobs.h"
 #include "lightsync.h"
 #include "assets.h"
+#include "fastexit.h"
 #include "diag.h"
 #include "backup.h"
 #include "prefabs.h"
+#include "joinwindow.h"
 
 // MAP (grep the names, line numbers drift):
 //   State ..................... g_mutex guards g_peers, g_chat, g_conflicts, g_hostKey, g_inventory (written on
@@ -56,11 +59,15 @@ namespace
     float                              g_lastOrigin[3] = { 0, 0, 0 }, g_lastAngles[3] = { 0, 0, 0 };
     bool                               g_started = false;
     std::atomic<bool>                  g_endedByHost{ false };  // set by MSG_BYE on the net thread
+    std::string                        g_rejected;              // why the host refused us, empty = it ended the session
+    std::string                        g_version;               // our Team Create version
     std::string                        g_endReason;             // shown in the pane after a session ended on its own
     uint64_t                           g_lastReconnectTick = 0;
     uint64_t                           g_dialSince = 0;          // client: when StartClient began dialing (the first connect gives up after a minute)
     bool                               g_wasConnected = false;  // client: IsConnected() seen true since the last (re)connect
     std::vector<presence::Conflict>    g_conflicts;
+    std::map<std::string, uint64_t>    g_atDoor;                // host, main thread: joiners the user was told about -> last seen
+    bool                               g_newAtDoor = false;
     std::deque<presence::ChatLine>     g_chat;
 
     // Map match: is the map this Radiant has open the host's? (host: which peers are elsewhere)
@@ -84,6 +91,7 @@ namespace
     std::wstring g_lastSavedPath;       // the last file Radiant wrote (OnMapSaved), cleared before a Save As we ask for
     void*        g_closeFilter = nullptr;
     bool         g_leaving = false;     // LeaveTempMap's box is up
+    uint8_t      g_sentStage = 0;       // main thread: the last MSG_MAP_STAGE
     bool         g_switching = false;   // inside the ReloadMap of a switch (its OnMapLoaded must not start another one)
     int          g_switchAttempts = 0;  // reloads of the same host map that did not leave us on it
     std::string  g_switchAttemptKey;
@@ -202,6 +210,7 @@ namespace
         {
             if (!tempPath.empty()) { DeleteFileW(tempPath.c_str()); LOG("presence: temporary copy %S removed again", tempPath.c_str()); }
             g_declinedKey = hostKey;
+            mapsync::Warn("The host has '" + hostKey + "' open" + (local.empty() ? "." : ", you have '" + local + "'. Edits are not shared."));
         }
         else
         {
@@ -218,11 +227,65 @@ namespace
     void OnTempMapWritten(const std::string& hostKey, const std::wstring& temp, bool ok)
     {
         if (!ok) { g_tempRequested = false; g_declinedKey = hostKey; mapsync::Warn("Could not write a temporary copy of the host's '" + hostKey + "'. Edits are not shared."); return; }
-        mapsync::Warn("Opening a temporary copy of the host's '" + hostKey + "'.");
+        mapsync::Warn("Opening the host's map...");
         g_prompting = true;
         std::string local = LocalMapKey();
         mt::Post([hostKey, local, temp] { BeginSwitch(hostKey, local, temp); });
     }
+
+    std::string ShortMap(const std::string& key)
+    {
+        const std::string file = key.substr(key.find_last_of('/') + 1);     // npos + 1 = 0
+        return file.substr(0, file.find_last_of('.'));
+    }
+
+    joinwindow::Colors WindowColors()
+    {
+        joinwindow::Colors colors; ModToolsThemeColors t{}; t.size = sizeof t;
+        if (rp::Has(&rp::host->ThemeColors) && rp::host->ThemeColors && rp::host->ThemeColors(rp::self, &t))
+        {
+            colors.back = t.window; colors.base = t.base; colors.border = colors.captionBorder = t.border; colors.text = colors.captionText = t.text; colors.dim = t.textDim; colors.accent = t.accent; colors.caption = t.panel;
+            // The editors' own two looks have no palette line: their title bars as Radiant+ paints them (plugins/common/themeicons.cpp ColorsOf)
+            colors.treyarch = t.window == 0x323232 && t.text == 0xB1B1B1;
+            if (colors.treyarch) { const joinwindow::Colors own; colors = own; }
+            else if (t.window == 0xF0F0F0 && t.text == 0) { colors.caption = 0xFFFFFF; colors.captionBorder = 0xC2C2C2; }
+        }
+        return colors;
+    }
+    // Someone saved a streamed asset in APE. The box comes up in front of APE, once per session, the pane's status line names every one
+    std::atomic<bool> g_editShown{false};
+    void ShowEdited(const std::string& names, bool host)
+    {
+        if (g_editShown.exchange(true)) return;
+        std::wstring text = L"You changed an asset that " + std::wstring(host ? L"another mapper brought into the session" : L"belongs to the host") + L":\n\n" + ToWide(names) +
+            L"\n\nThe others won't see your change, and it's gone when the session ends unless you keep the asset." + (host ? L"" : L"\n\nTo share a change, ask the host to make it on their PC.");
+        mt::Post([text] { MessageBoxW(mt::MainWindow(), text.c_str(), L"Team Create", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST); });
+    }
+    void ShowFinishing(bool on)
+    {
+        if (!on) { joinwindow::Hide(); return; }
+        joinwindow::Show(mt::MainWindow(), L"Finishing the Team Create session", L"", L"Your own assets are being put back, then Radiant closes.", L"After a big map this can take a minute.", WindowColors());
+    }
+    void ShowLoading(const std::string& key)
+    {
+        std::string host; { std::lock_guard<std::mutex> lock(g_mutex); auto it = g_peers.find(net::kHostPeerId); if (it != g_peers.end()) host = it->second.name; }
+        joinwindow::Show(mt::MainWindow(), L"Opening " + (host.empty() ? L"the host" : ToWide(host)) + L"'s map", ToWide(ShortMap(key)),
+                         L"Radiant does not respond until the map is open.", L"Big maps take a few minutes.", WindowColors());
+    }
+
+    // Tells the others where we are on the way to the host's map. Main thread
+    void TickMapStage()
+    {
+        if (!g_started || net::IsHost() || !net::IsConnected()) { g_sentStage = 0; return; }
+        std::string hostKey; { std::lock_guard<std::mutex> lock(g_mutex); hostKey = g_hostKey; }
+        const uint8_t stage = !g_blocked ? 0 : g_declinedKey == hostKey ? 2 : 1;
+        if (stage == g_sentStage) return;
+        g_sentStage = stage; net::Writer w; w.u8(stage); net::Send(net::MSG_MAP_STAGE, w.buf);
+    }
+
+    // Still on another map after this long without a word about it: they stay there
+    constexpr uint64_t kLoadingMs = 300000;
+    bool StaysElsewhere(const presence::Peer& p) { return p.mapStage == 2 || (p.mapStage == 0 && !p.mapKey.empty() && GetTickCount64() - p.joinedTick > kLoadingMs); }
 
     // Main thread: the reload we agreed to, retried until the host accepts it (not inside a prefab, no
     // mouse button held, no reload in progress). Camera not kept: it is another map.
@@ -248,7 +311,9 @@ namespace
         std::string target = g_switchTarget; std::wstring spath = g_switchPath;
         g_switchTarget.clear(); g_switchPath.clear();
         g_switching = true;
+        ShowLoading(target);
         bool ok = rp::host->ReloadMap(rp::self, path.c_str(), 0) != 0;
+        joinwindow::Hide();
         g_switching = false;
         if (!ok) { g_switchTarget = target; g_switchPath = spath; --g_switchAttempts; if (now - g_lastSwitchNote > 5000) { g_lastSwitchNote = now; LOG("presence: the host refused to open '%s'; retrying", target.c_str()); } }
     }
@@ -266,7 +331,7 @@ namespace
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 for (const auto& kv : g_peers)
-                    if (!kv.second.mapKey.empty() && !mapsync::SameMap(kv.second.mapKey, local))
+                    if (!kv.second.mapKey.empty() && !mapsync::SameMap(kv.second.mapKey, local) && StaysElsewhere(kv.second))
                         bad += (bad.empty() ? "" : ", ") + kv.second.name + " has '" + kv.second.mapKey + "'";
             }
             if (!bad.empty()) { if (!g_hostWarned) LOG("presence: %s open; our map is '%s'", bad.c_str(), local.c_str()); mapsync::Warn(bad + " open, you have '" + local + "'. Their edits are not shared until they open your map."); g_hostWarned = true; }
@@ -365,7 +430,7 @@ namespace
             g_tempRequested = true; g_tempRequestTick = now;
             mapsync::SetTempTarget(hostKey, temp, [hostKey, temp](bool ok) { OnTempMapWritten(hostKey, temp, ok); });
             net::Writer w; w.str(hostKey); net::Send(net::MSG_MAP_REQUEST, w.buf);
-            mapsync::Warn(std::string(exists ? "Some prefabs differ from the host's; " : "You have no copy of the host's '" + hostKey + "'; ") + "getting the map from the host as a temporary copy.");
+            mapsync::Warn("Getting the host's map...");
             LOG("presence: %s; asked the host for '%s', temporary copy: %S", exists ? "mirrored prefabs in use" : "no copy of the map here", hostKey.c_str(), temp.c_str());
             return;
         }
@@ -400,11 +465,15 @@ namespace
             uint32_t id = r.u32(); std::string name = r.str();
             uint32_t color = r.u32(); if (!r.ok) color = 0;
             std::string map = r.str(); if (!r.ok) map.clear();
+            std::string version = r.str(); if (!r.ok) version.clear();
             if (id == net::LocalPeerId()) break;
+            // a third-party host sends no version either, so only our own host speaks up about a missing one
+            if (net::IsHost() ? version != g_version : id == net::kHostPeerId && !version.empty() && version != g_version)
+                PushChat(0, "Team Create", name + " has " + (version.empty() ? "an older Team Create" : "Team Create " + version) + ", you have " + g_version + ". Use the same version if something does not sync.");
             presence::Peer& p = PeerRef(id);
             p.name = name; p.lastSeenTick = GetTickCount64();
             p.color = Resolve(id, color);
-            p.mapKey = map;
+            p.mapKey = map; p.mapStage = 0; p.joinedTick = GetTickCount64();
             g_scopeAnnounce = true;                                  // tell the newcomer where we are editing
             LOG("presence: peer %u '%s' joined (color %s, map '%s')", id, name.c_str(), presence::ColorHex(p.color).c_str(), map.c_str());
             if (net::IsHost())
@@ -412,6 +481,7 @@ namespace
                 // the full map goes to a newcomer on our map, or one that has not loaded yet (it is applied
                 // after its load), one on another map gets it when it announces ours (MSG_MAP_INFO)
                 std::string ours = mapsync::RootKey();
+                if (!ours.empty() && !mapsync::SameMap(map, ours)) PushChat(0, "Team Create", name + " joined and is loading the map.");
                 if (map.empty() || ours.empty() || mapsync::SameMap(map, ours)) mapsync::OnPeerJoined(id);
                 else LOG("presence: full map not sent to peer %u '%s': it has '%s' open, we have '%s'", id, name.c_str(), map.c_str(), ours.c_str());
                 diag::OnPeerJoined(id);
@@ -525,6 +595,30 @@ namespace
             if (!net::IsHost()) g_endedByHost = true;      // handled on the main thread in Tick
             break;
         }
+        case net::MSG_REJECT:
+        {
+            if (net::IsHost()) break;
+            net::Reader r(m.payload);
+            uint8_t why = r.u8(); r.u16(); std::string theirs = r.str();
+            if (why == net::kPasswordNeeded)     g_rejected = "This session has a password. Enter it and join again.";
+            else if (why == net::kWrongPassword) g_rejected = "Wrong password.";
+            else if (why == net::kTooManyTries)  g_rejected = "Too many wrong passwords. Wait a minute and try again.";
+            else if (why == net::kOtherVersion)  g_rejected = "The host has Team Create " + (theirs.empty() ? "in another version" : theirs) + ", you have " + g_version + ". Both need the same version.";
+            else if (why == net::kRemoved)       g_rejected = "The host removed you from the session.";
+            else if (why == net::kNotLetIn)      g_rejected = "The host did not let you in.";
+            else if (why == net::kNoAnswer)      g_rejected = "The host did not answer.";
+            else                                 g_rejected = "The host refused the connection.";
+            g_endedByHost = true;                              // handled on the main thread in Tick
+            break;
+        }
+        case net::MSG_ROLE:
+        {
+            net::Reader r(m.payload);
+            const uint32_t id = r.u32(); const bool on = (r.u8() & 1) != 0;
+            if (net::IsHost() || !r.ok || id != net::LocalPeerId()) break;
+            PushChat(0, "Team Create", on ? "The host set you to view only. You can look around and select things, but not change them." : "You can edit again.");
+            break;
+        }
         case net::MSG_WELCOME:
         {
             net::Reader r(m.payload);
@@ -534,6 +628,13 @@ namespace
             p.name = hostName; p.lastSeenTick = GetTickCount64();
             p.color = Resolve(net::kHostPeerId, color);
             p.mapKey = map; g_hostKey = map;                   // compared with ours on the main thread (TickMapMatch)
+            break;
+        }
+        case net::MSG_MAP_STAGE:
+        {
+            if (m.from == net::LocalPeerId() || m.from == 0) break;
+            net::Reader r(m.payload); const uint8_t stage = r.u8();
+            if (r.ok) PeerRef(m.from).mapStage = stage;
             break;
         }
         case net::MSG_MAP_INFO:
@@ -547,12 +648,17 @@ namespace
             p.mapKey = map;
             LOG("presence: peer %u '%s' now has '%s' open (was '%s')", m.from, p.name.c_str(), map.c_str(), prev.c_str());
             if (m.from == net::kHostPeerId && !net::IsHost()) g_hostKey = map;
+            else
+            {
+                const std::string shared = net::IsHost() ? mapsync::RootKey() : g_hostKey;
+                if (!shared.empty() && mapsync::SameMap(map, shared) && !mapsync::SameMap(prev, shared)) PushChat(0, "Team Create", p.name + " has the map open now.");
+            }
             if (net::IsHost())
             {
-                // a client that was on another map (its join-time full map was dropped there, or never sent)
+                // a client that was on another map or on none (its join-time full map was dropped there, or never sent)
                 // and is on ours now: send the full map again, it applies as a diff on the client
                 std::string ours = mapsync::RootKey();
-                if (!ours.empty() && mapsync::SameMap(map, ours) && !prev.empty() && !mapsync::SameMap(prev, ours))
+                if (!ours.empty() && mapsync::SameMap(map, ours) && !mapsync::SameMap(prev, ours))
                 { LOG("presence: peer %u '%s' switched to our map; sending the full map", m.from, p.name.c_str()); mapsync::OnPeerJoined(m.from); }
             }
             break;
@@ -575,15 +681,18 @@ namespace
         {
             if (!net::IsHost() || m.from == net::LocalPeerId()) break;
             net::Reader r(m.payload); std::string map = r.str(); if (!r.ok) break;
-            std::vector<prefabs::Item> items = mapsync::HostInventory();
-            net::Writer w; w.str(mapsync::RootKey()); w.u16(uint16_t(items.size() > 65535 ? 65535 : items.size()));
-            for (size_t i = 0; i < items.size() && i < 65535; ++i)
+            mapsync::RunOnTick([from = m.from, map]
             {
-                char hex[24]; _snprintf_s(hex, _TRUNCATE, "%016llx", (unsigned long long)items[i].hash);
-                w.str(items[i].key); w.u32(items[i].size); w.str(hex); w.u8(items[i].missing ? 1 : 0);
-            }
-            net::SendTo(m.from, net::MSG_INVENTORY, w.buf);
-            LOG("presence: peer %u asked for the prefab inventory of '%s': %zu prefab(s) sent", m.from, map.c_str(), items.size());
+                std::vector<prefabs::Item> items = mapsync::HostInventory();
+                net::Writer w; w.str(mapsync::RootKey()); w.u16(uint16_t(items.size() > 65535 ? 65535 : items.size()));
+                for (size_t i = 0; i < items.size() && i < 65535; ++i)
+                {
+                    char hex[24]; _snprintf_s(hex, _TRUNCATE, "%016llx", (unsigned long long)items[i].hash);
+                    w.str(items[i].key); w.u32(items[i].size); w.str(hex); w.u8(items[i].missing ? 1 : 0);
+                }
+                net::SendTo(from, net::MSG_INVENTORY, w.buf);
+                LOG("presence: peer %u asked for the prefab inventory of '%s': %zu prefab(s) sent", from, map.c_str(), items.size());
+            });
             break;
         }
         case net::MSG_INVENTORY:
@@ -617,7 +726,8 @@ namespace
         case net::MSG_ASSET_CHUNK_Z:
         case net::MSG_ASSET_REQUEST_Z:
         case net::MSG_ASSET_CAPS:
-        case net::MSG_ASSET_CONVERTED: assets::OnMessage(m); break;
+        case net::MSG_ASSET_CONVERTED:
+        case net::MSG_ASSET_SHADERS: assets::OnMessage(m); break;
         case net::MSG_SAVE: savesync::OnMessage(m); break;
         case net::MSG_ZONE_REQUEST:
         case net::MSG_ZONE_MANIFEST:
@@ -628,6 +738,8 @@ namespace
         case net::MSG_ZONE_ANNOUNCE:
         case net::MSG_DIRECT_OFFER: zonesync::OnMessage(m); blobs::OnMessage(m); break;
         case net::MSG_DIRECT_PUNCH:
+        case net::MSG_LEVEL_REQUEST:
+        case net::MSG_LEVEL_TEXT:
         case net::MSG_PLAY_STATE: zonesync::OnMessage(m); break;
         case net::MSG_BLOB_GET:
         case net::MSG_BLOB_DATA:
@@ -665,9 +777,13 @@ namespace presence
         ResolveName(name);
         backup::NewSession();
         ResetMapMatch();
+        { std::lock_guard<std::mutex> lock(g_mutex); g_endReason.clear(); g_rejected.clear(); }
         g_sessPort = port; g_sessBind = bindAddr.empty() ? "0.0.0.0" : bindAddr; g_sessHost.clear();
         net::SetLocalColor(Cfg().cameraColor);
         net::SetHandler(OnMessage);
+        net::SetPassword(Cfg().password);
+        net::SetAskFirst(Cfg().askToJoin);
+        g_atDoor.clear(); g_newAtDoor = false;
         bool ok = net::StartHost(port, g_localName, LocalMapKey(), g_sessBind);
         g_started = ok;
         if (ok) assets::Start(true);
@@ -684,14 +800,16 @@ namespace presence
         backup::NewSession();
         ResetMapMatch();
         g_sessHost = host; g_sessPort = port;
-        g_endedByHost = false; g_endReason.clear(); g_wasConnected = false;
+        g_endedByHost = false; g_wasConnected = false;
+        { std::lock_guard<std::mutex> lock(g_mutex); g_endReason.clear(); g_rejected.clear(); }
+        net::SetPassword(Cfg().password);
         net::SetLocalColor(Cfg().cameraColor);
         net::SetHandler(OnMessage);
         // the dial runs on a worker thread (a dead VPN address blocks connect() for ~20 s), Tick adopts
         // the link when it comes up and retries every 5 s until Stop or the host says goodbye
         net::ConnectAsync(host, port, g_localName, LocalMapKey());
         g_lastReconnectTick = g_dialSince = GetTickCount64();
-        g_started = true;
+        g_started = true; g_editShown = false;
         assets::Start(false);
         LOG("presence: connecting as '%s' to %s:%u", g_localName.c_str(), host.c_str(), port);
         return true;
@@ -702,6 +820,7 @@ namespace presence
         const Config& c = Cfg();
         if (!c.autostart) { LOG("presence: no session started with Radiant ([net] autostart=0); Ctrl+Shift+T opens the Team Create pane"); return; }
         if (c.role != L"host" && c.role != L"client") { LOG("presence: role=off, networking disabled (Ctrl+Shift+T in Radiant opens the session dialog)"); return; }
+        if (c.role == L"host" && c.passwordLost) { LOG("presence: not hosting at start: the saved password cannot be read on this PC"); return; }
         if (c.role == L"host") StartHost(uint16_t(c.port), Narrow(c.userName), Narrow(c.bindAddr));
         else StartClient(Narrow(c.hostAddr), uint16_t(c.port), Narrow(c.userName));
     }
@@ -725,14 +844,52 @@ namespace presence
     std::string SessionText(bool hideAddress)
     {
         if (!g_started) { std::string r = EndReason(); return r.empty() ? "Not connected" : "Not connected. " + r; }
-        if (net::IsHost()) return "Hosting on " + g_sessBind + ":" + std::to_string(g_sessPort) + " as " + g_localName;   // the bind address, never the public one
+        if (net::IsHost()) return "Hosting on " + g_sessBind + ":" + std::to_string(g_sessPort) + " as " + g_localName + (net::HasPassword() ? ", password on" : ", no password");   // the bind address, never the public one
         std::string where = hideAddress ? "the host" : g_sessHost + ":" + std::to_string(g_sessPort);
-        if (net::IsConnected()) return "Connected to " + where + " as " + g_localName;
+        if (net::IsConnected()) return "Connected to " + where + " as " + g_localName + (net::ViewOnly() ? ", view only" : "");
+        if (net::Held()) return "Waiting for the host to let you in";
         std::string st = net::Status();       // net's own lines carry the address too ("connect to 1.2.3.4:27960 failed ...")
         if (hideAddress && !g_sessHost.empty())
             for (size_t at = st.find(g_sessHost); at != std::string::npos; at = st.find(g_sessHost, at + 4)) st.replace(at, g_sessHost.size(), "host");
         return "Connecting to " + where + " ... (retries every 5 s; " + st + ")";
     }
+
+    void RemovePeer(uint32_t id)
+    {
+        std::string name; { std::lock_guard<std::mutex> lock(g_mutex); auto it = g_peers.find(id); if (it == g_peers.end()) return; name = it->second.name; }
+        net::Remove(id);
+        direct::HostRevoke();                     // the file links share one token
+        Notice(name + " was removed. To come back they have to ask you.");
+    }
+    void SetViewOnly(uint32_t id, bool on)
+    {
+        std::string name; { std::lock_guard<std::mutex> lock(g_mutex); auto it = g_peers.find(id); if (it == g_peers.end()) return; name = it->second.name; }
+        if (net::IsViewOnly(id) == on) return;
+        net::SetViewOnly(id, on);
+        // an older version neither undoes its own edits nor compares maps
+        if (!on && net::OldPeer(id)) mapsync::OnPeerJoined(id);
+        Notice(name + (on ? " can only watch now." : " can edit again."));
+    }
+
+    void TickDoor(uint64_t now)
+    {
+        static uint64_t last = 0;
+        if (now - last < 500) return;
+        last = now;
+        net::HostTick();
+        for (const auto& w : net::WaitingToJoin())
+        {
+            if (!g_atDoor.count(w.key))
+            {
+                Notice(w.name + (w.removed ? " wants to come back." : " wants to join.") + " Answer in the Team Create pane (Ctrl+Shift+T).");
+                g_newAtDoor = true;
+            }
+            g_atDoor[w.key] = now;
+        }
+        // an older client leaves and dials again every few seconds
+        for (auto it = g_atDoor.begin(); it != g_atDoor.end();) if (now - it->second > 15000) it = g_atDoor.erase(it); else ++it;
+    }
+    bool WantsAnswer() { const bool b = g_newAtDoor; g_newAtDoor = false; return b; }
 
     uint64_t    g_lastSelTick = 0;
     std::string g_lastSelKey;
@@ -917,13 +1074,16 @@ namespace presence
         {
             // the host closed the session on purpose: stop cleanly instead of reconnecting forever
             Stop();
-            { std::lock_guard<std::mutex> lock(g_mutex); g_endReason = "The host ended the session."; }
-            LOG("presence: the host ended the session; stopped");
-            presence::LeaveTempMap("the host ended the session", false);
+            std::string why; bool rejected;
+            { std::lock_guard<std::mutex> lock(g_mutex); rejected = !g_rejected.empty(); why = g_endReason = rejected ? g_rejected : "The host ended the session."; }
+            LOG("presence: stopped: %s", why.c_str());
+            presence::LeaveTempMap(rejected ? "you are no longer in the session" : "the host ended the session", false);
             return;
         }
+        if (net::IsHost()) TickDoor(now);
         if (!net::IsConnected())
         {
+            if (net::Held()) { g_dialSince = g_lastReconnectTick = now; return; }      // the host is being asked
             if (!net::IsHost() && g_wasConnected)
             {
                 // client: the host link dropped (host crashed, network gone): stop like a BYE instead of reconnecting forever
@@ -977,7 +1137,7 @@ namespace presence
         }
         TickSelection(now);
         TickLiveMove();
-        TickMapMatch(now);
+        TickMapMatch(now); TickMapStage();
         mapsync::Tick();
         if (now - g_lastSendTick < kSendIntervalMs) return;
         float o[3], a[3];
@@ -1001,7 +1161,16 @@ namespace presence
         return v;
     }
 
+    std::string PeerMapText(const Peer& p)
+    {
+        if (p.id == net::kHostPeerId) return {};
+        const std::string shared = net::IsHost() ? mapsync::RootKey() : [] { std::lock_guard<std::mutex> lock(g_mutex); return g_hostKey; }();
+        if (shared.empty() || (!p.mapKey.empty() && mapsync::SameMap(p.mapKey, shared))) return {};
+        return !StaysElsewhere(p) ? "loading the map" : p.mapKey.empty() ? "not on this map" : "on another map: " + ShortMap(p.mapKey);
+    }
+
     std::string LocalName() { return g_localName; }
+    void SetVersion(const std::string& version) { { std::lock_guard<std::mutex> lock(g_mutex); g_version = version; } net::SetVersion(version); }
 
     void OnScopeChanged(const std::wstring& fullPath, int depth)
     {
@@ -1131,6 +1300,14 @@ namespace presence
         if (g_askAfterSave) { g_askAfterSave = false; LOG("presence: map saved; asking about the host's map again"); }
     }
 
+    std::string OpeningHostMap()
+    {
+        if (!g_started || !g_blocked || net::IsHost() || !net::IsConnected()) return {};
+        std::string hostKey; { std::lock_guard<std::mutex> lock(g_mutex); hostKey = g_hostKey; }
+        const bool going = g_fetch != Fetch::None || g_prompting || g_switching || g_tempRequested || !g_switchTarget.empty();
+        return going && hostKey != g_declinedKey ? hostKey : std::string();
+    }
+
     bool OnTempMap() { return OnTempMapNow(); }
 
     bool LeaveTempMap(const char* reason, bool closing)
@@ -1198,7 +1375,11 @@ namespace presence
 
     int CloseFilter(void*, ModToolsWidget, int type)
     {
-        if (type != 19 /* QEvent::Close */ || (g_tempPath.empty() && !g_started)) return 0;
+        if (type != 19 /* QEvent::Close */) return 0;
+        if (g_tempPath.empty() && !g_started && !assets::Finishing()) return 0;
+        fastexit::Announce();
+        mt::Post([] { fastexit::Cancel(); });                 // the next tick only comes when Radiant stayed open
+        if (g_tempPath.empty() && !g_started) { assets::FinishNow(); fastexit::SkipFrees(); return 0; }
         if (!g_tempPath.empty()) { LOG("presence: Radiant is closing with a temporary map open"); LeaveTempMap("Radiant is closing", true); }
         else if (assets::HasStreamed() && rp::host->IsMapModified(rp::self))
         {
@@ -1215,7 +1396,8 @@ namespace presence
             else { ClearModifiedFlag(); LOG("presence: Radiant closing: changes discarded"); }
         }
         // streamed assets the saved map uses: asked now, the process may not get another tick
-        assets::EndSession("Radiant is closing");
+        assets::EndSession("Radiant is closing", true);
+        fastexit::SkipFrees();
         // a close cancelled later (Radiant's own unsaved-changes box) keeps Radiant and the session: streaming resumes
         if (g_started) mt::Post([] { if (g_started) { LOG("presence: Radiant stayed open; asset streaming resumes"); assets::Start(net::IsHost()); } });
         return 0;                                             // never swallow the close (see LeaveTempMap), Radiant's own close handling follows
@@ -1223,6 +1405,8 @@ namespace presence
 
     void InstallCloseWatch()
     {
+        assets::SetWaitNotice(ShowFinishing);
+        assets::SetEditNotice(ShowEdited);
         if (!rp::host->RadiantAddress || !rp::host->MakeEventFilter || !rp::host->ui || !rp::host->ui->InstallFilter) return;
         void** pp = static_cast<void**>(rp::host->RadiantAddress(rp::self, kAddr_g_pMainWin));
         if (!pp || !*pp) { LOG("presence: main window object not available; no close watch for temporary maps"); return; }

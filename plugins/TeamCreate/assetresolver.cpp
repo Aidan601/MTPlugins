@@ -67,12 +67,60 @@ namespace assetfiles
         int (*step)(void*) = nullptr;
         const unsigned char* (*column)(void*, int) = nullptr;
         int (*finalize)(void*) = nullptr;
-        struct CachedGdt { fs::file_time_type stamp; std::vector<Block> blocks; };
+        struct CachedGdt { int64_t time = 0; uint64_t size = 0; std::vector<Block> blocks; std::string error; };
         std::map<std::string, CachedGdt> gdts;
-        struct CachedFile { fs::file_time_type stamp; uintmax_t size; File file; std::set<std::string> materials; };
+        struct CachedFile { int64_t time; uint64_t size; File file; std::set<std::string> materials; };
         std::map<std::string, CachedFile> files;
-        std::map<std::string, uint64_t> missing;
-        explicit Impl(const fs::path& r) : root(r)
+        // An asset as last worked out, with everything it was worked out from
+        struct Known
+        {
+            bool found = false; Asset asset; uint64_t serial = 0, at = 0, epoch = 0; std::string version;
+            std::map<std::string, std::string> lookups;                         // id -> GDT ("" = not defined)
+            std::map<std::string, std::pair<int64_t, uint64_t>> stamps;         // file -> write time, size
+        };
+        std::map<std::string, Known> known; uint64_t serials = 0, epoch = 0; Known* recording = nullptr;
+        std::map<std::string, std::string> lookups; std::string lookupsOf;      // id -> GDT, of one version of gdt.db
+        std::string version; uint64_t versionAt = 0;
+        struct Stat { int64_t time = 0; uint64_t size = 0, at = 0; bool there = false; };
+        std::map<std::string, Stat> stats;                                      // looked at within the last second
+        HashCache* hashes = nullptr; std::string base;                          // base: the root as Normalize gives it, with a slash
+        // SQLite's own counter of commits by other connections
+        const std::string& Version()
+        {
+            if (!version.empty() && GetTickCount64() - versionAt < 250) return version;
+            versionAt = GetTickCount64(); void* stmt = nullptr; std::string v;
+            if (prepare(db, "PRAGMA data_version", -1, &stmt, nullptr) == 0 && step(stmt) == 100) { const unsigned char* c = column(stmt, 0); if (c) v = reinterpret_cast<const char*>(c); }
+            if (stmt) finalize(stmt);
+            version = v.empty() ? "t" + std::to_string(GetTickCount64() / 5000) : v;
+            if (lookupsOf != version) { lookups.clear(); lookupsOf = version; }
+            return version;
+        }
+        const Stat& StatOf(const std::string& path)
+        {
+            Stat& s = stats[path]; if (s.at && GetTickCount64() - s.at < 1000) return s;
+            WIN32_FILE_ATTRIBUTE_DATA a; s = Stat(); s.at = GetTickCount64();
+            if (GetFileAttributesExW(Under(root, path).c_str(), GetFileExInfoStandard, &a) && !(a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            {
+                s.there = true; s.size = uint64_t(a.nFileSizeHigh) << 32 | a.nFileSizeLow;
+                s.time = int64_t(uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32 | a.ftLastWriteTime.dwLowDateTime);
+            }
+            return s;
+        }
+        void Uses(const std::string& path, const Stat& s) { if (recording) recording->stamps[path] = {s.time, s.size}; }
+        bool StillGood(Known& k)
+        {
+            // a file named by the definition and not on this PC may turn up later
+            const bool whole = k.found && k.asset.missingFiles.empty();
+            if (GetTickCount64() - k.at > (whole ? 600000ull : 30000ull) || (!whole && k.epoch != epoch)) return false;
+            if (k.version != Version())
+            {
+                for (const auto& l : k.lookups) { auto colon = l.first.find(':'); if (Gdt(l.first.substr(colon + 1), l.first.substr(0, colon)) != l.second) return false; }
+                k.version = Version();
+            }
+            for (const auto& s : k.stamps) { const Stat& now = StatOf(s.first); if (!now.there || now.time != s.second.first || now.size != s.second.second) return false; }
+            return true;
+        }
+        Impl(const fs::path& r, HashCache* h) : root(r), hashes(h), base(Normalize(r.u8string()) + "/")
         {
             library = LoadLibraryW((root / L"bin/sqlite64r.dll").c_str());
             if (!library) throw std::runtime_error("cannot load BO3 sqlite64r.dll");
@@ -90,7 +138,9 @@ namespace assetfiles
         std::string Gdt(const std::string& name, const std::string& type)
         {
             std::string id = type + ":" + name;
-            auto miss = missing.find(id); if (miss != missing.end() && GetTickCount64() - miss->second < 5000) return {};
+            Version();
+            auto known = lookups.find(id);
+            if (known != lookups.end()) { if (recording) recording->lookups[id] = known->second; return known->second; }
             const char* sql = "SELECT t.name FROM _entity e JOIN _gdf g ON e.FK_gdf=g.PK_id JOIN _gdt t ON e.FK_gdt=t.PK_id WHERE e.name=?1 AND g.name=?2";
             void* stmt = nullptr;
             if (prepare(db, sql, -1, &stmt, nullptr) != 0) throw std::runtime_error("gdt.db query failed");
@@ -100,22 +150,24 @@ namespace assetfiles
             {
                 const unsigned char* c = column(stmt, 0); if (!c) continue;
                 std::string p = Normalize(reinterpret_cast<const char*>(c));
-                std::string base = Normalize(root.u8string()) + "/";
                 if (p.rfind(base, 0) == 0) p.erase(0, base.size());
                 if (SafeRelative(p) && p.rfind("__streamed_assets/", 0) != 0) { result = p; break; }
             }
-            finalize(stmt); if (result.empty()) missing[id] = GetTickCount64(); else missing.erase(id); return result;
+            finalize(stmt); lookups[id] = result; if (recording) recording->lookups[id] = result; return result;
         }
         const std::vector<Block>& Blocks(const std::string& path)
         {
-            auto p = Under(root, path); auto stamp = fs::last_write_time(p);
+            const Stat s = StatOf(path); Uses(path, s); if (!s.there) throw std::runtime_error("cannot read " + path);
             auto it = gdts.find(path);
-            if (it == gdts.end() || it->second.stamp != stamp)
+            if (it == gdts.end() || it->second.time != s.time || it->second.size != s.size)
             {
-                try { gdts[path] = {stamp, Parse(Read(p, 64 * 1024 * 1024))}; }
-                catch (const std::exception& e) { throw std::runtime_error(std::string(e.what()) + " in " + path); }   // names the file to repair
+                CachedGdt g; g.time = s.time; g.size = s.size;
+                try { g.blocks = Parse(Read(Under(root, path), 64 * 1024 * 1024)); }
+                catch (const std::exception& e) { g.error = std::string(e.what()) + " in " + path; }   // names the file to repair
+                it = gdts.insert_or_assign(path, std::move(g)).first;
             }
-            return gdts.at(path).blocks;
+            if (!it->second.error.empty()) throw std::runtime_error(it->second.error);
+            return it->second.blocks;
         }
         bool Definition(const std::string& id, Block& b, std::string& gdt, std::set<std::string>& parents)
         {
@@ -140,8 +192,10 @@ namespace assetfiles
         // on this PC (then `missing` names it: the definition is streamed without it, mirroring this PC's state).
         std::string FilePath(const std::string& value, const std::string& type, std::string& missing)
         {
+            // most values are numbers and names: only one that ends in a source extension can name a file
+            static const std::set<std::string> any = {".xmodel_bin", ".xmodel_export", ".xanim_bin", ".xanim_export", ".tga", ".tif", ".tiff", ".dds", ".png", ".jpg", ".jpeg", ".exr", ".hdr", ".wav", ".flac", ".fbx", ".obj", ".smd", ".xmodel_json"};
+            const size_t dot = value.rfind('.'); if (dot == std::string::npos || !any.count(Lower(value.substr(dot)))) return {};
             std::string path = Normalize(value);
-            std::string base = Normalize(root.u8string()) + "/";
             if (path.rfind(base, 0) == 0) path.erase(0, base.size());
             // Exporters often retain a developer's drive prefix, resolve only the asset-root suffix locally.
             if (path.find(':') != std::string::npos)
@@ -168,14 +222,39 @@ namespace assetfiles
             missing = value; return {};
         }
     };
-    Resolver::Resolver(const fs::path& root) : impl_(new Impl(root)) {}
+    Resolver::Resolver(const fs::path& root, HashCache* hashes) : impl_(new Impl(root, hashes)) {}
+    std::string Resolver::Version() { return impl_->Version(); }
+    void Resolver::Touched() { impl_->stats.clear(); impl_->versionAt = 0; ++impl_->epoch; }
     Resolver::~Resolver() = default;
     bool Resolver::Exists(const std::string& id)
     {
         Block b; std::string gdt; std::set<std::string> parents;
         return impl_->Definition(id, b, gdt, parents);
     }
+    bool Resolver::Named(const std::string& id)
+    {
+        const size_t colon = id.find(':');
+        return colon != std::string::npos && !impl_->Gdt(id.substr(colon + 1), id.substr(0, colon)).empty();
+    }
+    const Asset* Resolver::Look(const std::string& id, uint64_t* serial)
+    {
+        auto it = impl_->known.find(id);
+        if (it == impl_->known.end() || !impl_->StillGood(it->second))
+        {
+            Impl::Known k; k.version = impl_->Version(); k.at = GetTickCount64(); k.serial = ++impl_->serials; k.epoch = impl_->epoch;
+            struct Recording { Impl& i; ~Recording() { i.recording = nullptr; } } recording{*impl_}; impl_->recording = &k;
+            k.found = Work(id, k.asset);     // throws for a definition that cannot be read, nothing is kept then
+            it = impl_->known.insert_or_assign(id, std::move(k)).first;
+        }
+        if (serial) *serial = it->second.serial;
+        return it->second.found ? &it->second.asset : nullptr;
+    }
     bool Resolver::Find(const std::string& id, Asset& result)
+    {
+        const Asset* a = Look(id); if (!a) return false;
+        result = *a; return true;
+    }
+    bool Resolver::Work(const std::string& id, Asset& result)
     {
         Asset a; std::set<std::string> parents;
         if (!impl_->Definition(id, a.block, a.gdt, parents)) return false;
@@ -199,6 +278,8 @@ namespace assetfiles
             if (!lost.empty()) a.missingFiles.push_back(lost);
             if (a.block.type == "material" && key.find("map") != std::string::npos) add("image", kv.second);
             if (a.block.type == "image" && key.rfind("compositeimage", 0) == 0) add("image", kv.second);
+            if (a.block.type == "ssi" && key == "skyboxmodel") add("xmodel", kv.second);
+            if (a.block.type == "ssi" && key == "suncookielightdefname") add("light", kv.second);
             if (a.block.type == "xmodel")
             {
                 // The model's materials: the GDT "materials" list and the names inside the export, with "skinOverride" ("from to" pairs) applied,
@@ -210,14 +291,27 @@ namespace assetfiles
         }
         for (const auto& path : paths)
         {
-            auto p = Under(impl_->root, path); auto stamp = fs::last_write_time(p); auto size = fs::file_size(p);
+            const Impl::Stat s = impl_->StatOf(path); if (!s.there) throw std::runtime_error("cannot read " + path);
+            impl_->Uses(path, s);
             auto cached = impl_->files.find(path);
-            if (cached == impl_->files.end() || cached->second.stamp != stamp || cached->second.size != size)
+            if (cached == impl_->files.end() || cached->second.time != s.time || cached->second.size != s.size)
             {
-                std::string bytes = Read(p);
-                Impl::CachedFile c{stamp, size, {path, Hash(bytes), uint32_t(bytes.size())}, {}};
-                if (path.find(".xmodel_bin") != std::string::npos || path.find(".xmodel_export") != std::string::npos)
-                    c.materials = ModelMaterials(bytes);
+                const fs::path p = Under(impl_->root, path); std::string value;   // the hash, then the model's materials, comma separated
+                Impl::CachedFile c{s.time, s.size, {path, {}, uint32_t(s.size)}, {}};
+                if (impl_->hashes && impl_->hashes->Get('s', p, s.size, s.time, value) && value.size() >= 16)
+                {
+                    c.file.hash = value.substr(0, 16);
+                    for (size_t at = 16; at < value.size();) { size_t end = std::min(value.find(',', at + 1), value.size()); c.materials.insert(value.substr(at + 1, end - at - 1)); at = end; }
+                }
+                else
+                {
+                    std::string bytes = Read(p); c.file.hash = Hash(bytes); c.file.size = uint32_t(bytes.size());
+                    if (path.find(".xmodel_bin") != std::string::npos || path.find(".xmodel_export") != std::string::npos)
+                        c.materials = ModelMaterials(bytes);
+                    value = c.file.hash; bool plain = bytes.size() == s.size;
+                    for (const auto& m : c.materials) { plain = plain && m.find(',') == std::string::npos; value += "," + m; }
+                    if (impl_->hashes && plain) impl_->hashes->Put('s', p, s.size, s.time, value);
+                }
                 impl_->files[path] = std::move(c);
             }
             const auto& c = impl_->files.at(path); a.files.push_back(c.file);
@@ -238,6 +332,11 @@ namespace assetfiles
         for (const auto& t : Tokens(mapText))
             for (const char* type : {"xmodel", "material"})
                 if (!impl_->Gdt(t, type).empty()) out.insert(std::string(type) + ":" + t);
+        for (const auto& id : LightingReferences(mapText))
+        {
+            const size_t colon = id.find(':');
+            if (!impl_->Gdt(id.substr(colon + 1), id.substr(0, colon)).empty()) out.insert(id);
+        }
         return out;
     }
     std::vector<std::string> Resolver::Bytes(const Asset& asset)

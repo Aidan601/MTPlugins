@@ -3,6 +3,7 @@
 // +1648 voxel flags, +1672 reference radiance, +1696 positions, +1720 AO (6 per voxel, not grids), +1752 cube, +1784 quality.
 #include "bake_tracecache.h"
 #include "bake_lowrays.h"
+#include "bake_reach.h"
 #include "../common/diskcap.h"
 #include <windows.h>
 #include <atomic>
@@ -12,9 +13,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace br::baketrace
@@ -29,6 +32,9 @@ const uintptr_t kBlockResize = 0x141165750;   // vector<Block>::resize(vec*, n),
 const uintptr_t kMalloc      = 0x140B894B0;   // Radiant's malloc / free wrappers (std::vector storage)
 const uintptr_t kFree        = 0x140B894F0;
 const uintptr_t kBlockMalloc = 0x140B89520;   // block data (the store clear frees it with 0x140B89560)
+const uintptr_t kBlockFree   = 0x140B89560;
+const uintptr_t kFixup       = 0x141124790;   // void(probe*, args*, volumes*, a4, char grid): hit fix-up driver
+const uintptr_t kPack        = 0x141120450;   // void(store*, voxel flags*): packs the hit store, frees the unpacked arrays
 const uintptr_t kLz4         = 0x140E95120;   // int(src, dst, size): LZ4_compress, dst >= size + size/255 + 16
 const uintptr_t kUnLz4       = 0x140E920C0;   // int(src, dst, compressed, maxOut): LZ4_decompress_safe
 
@@ -115,6 +121,8 @@ struct Geom
     uint64_t idx = 0, vtx = 0, xfm = 0;
     void* source = nullptr;   // instanced RTCScene
     bool instance = false;
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};   // vertex bounds
+    float m[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};                      // instance placement, column by column
 };
 std::mutex g_sceneLock;
 std::unordered_map<void*, std::vector<Geom>> g_scenes;   // RTCScene -> geometries by geomID
@@ -189,10 +197,15 @@ void __cdecl hk_UnmapBuffer(void* s, unsigned id, int type)
         bytes = type == kIndexBuffer ? g.tris * 12 : g.verts * 16;
     }
     const uint64_t h = p && bytes ? Hash(p, bytes, uint64_t(type)) : Mix(uint64_t(type), 0);
+    Geom b;
+    if (p && type != kIndexBuffer)
+        for (const float *v = static_cast<const float*>(p), *e = v + bytes / 4; v < e; v += 4)
+            for (int a = 0; a < 3; ++a) { b.lo[a] = std::min(b.lo[a], v[a]); b.hi[a] = std::max(b.hi[a], v[a]); }
     {
         std::lock_guard<std::mutex> lk(g_sceneLock);
         Geom& g = GeomAt(s, id);
         (type == kIndexBuffer ? g.idx : g.vtx) = h;
+        if (type != kIndexBuffer) { std::memcpy(g.lo, b.lo, sizeof g.lo); std::memcpy(g.hi, b.hi, sizeof g.hi); }
     }
     o_UnmapBuffer(s, id, type);
 }
@@ -211,7 +224,10 @@ void __cdecl hk_SetTransform(void* s, unsigned id, int layout, const float* m)
     const uint64_t h = m ? Hash(m, n * 4, 0x7F + uint64_t(layout)) : 0;
     {
         std::lock_guard<std::mutex> lk(g_sceneLock);
-        GeomAt(s, id).xfm = h;
+        Geom& g = GeomAt(s, id);
+        g.xfm = h;
+        for (int c = 0; m && c < 4; ++c)
+            for (int a = 0; a < 3; ++a) g.m[3 * c + a] = layout == 0 ? m[4 * a + c] : layout == 1 ? m[3 * c + a] : m[4 * c + a];
     }
     o_SetTransform(s, id, layout, m);
 }
@@ -253,6 +269,88 @@ uint64_t SceneFp(const uint8_t* obj)
     return Mix(h, At<uint8_t>(obj, 16));
 }
 
+// ---- what an edit changed ----
+struct Piece { uint64_t h; br::bakereach::Box box; };   // one geometry of a scene
+struct Manifest { uint64_t tag = 0; std::vector<Piece> pieces; };   // sorted by h
+
+void SceneBounds(void* scene, br::bakereach::Box& b, int depth);
+void GeomBounds(const Geom& g, br::bakereach::Box& b, int depth)   // g_sceneLock held, grows b
+{
+    if (!g.instance)
+    {
+        for (int a = 0; a < 3; ++a) { b.lo[a] = std::min(b.lo[a], g.lo[a]); b.hi[a] = std::max(b.hi[a], g.hi[a]); }
+        return;
+    }
+    br::bakereach::Box s{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
+    SceneBounds(g.source, s, depth + 1);
+    if (s.lo[0] > s.hi[0]) return;
+    for (int k = 0; k < 8; ++k)
+    {
+        const float c[3] = {k & 1 ? s.hi[0] : s.lo[0], k & 2 ? s.hi[1] : s.lo[1], k & 4 ? s.hi[2] : s.lo[2]};
+        for (int a = 0; a < 3; ++a)
+        {
+            const float v = g.m[a] * c[0] + g.m[3 + a] * c[1] + g.m[6 + a] * c[2] + g.m[9 + a];
+            b.lo[a] = std::min(b.lo[a], v); b.hi[a] = std::max(b.hi[a], v);
+        }
+    }
+}
+void SceneBounds(void* scene, br::bakereach::Box& b, int depth)
+{
+    auto it = g_scenes.find(scene);
+    if (it == g_scenes.end() || depth > 4) return;
+    for (const Geom& g : it->second) GeomBounds(g, b, depth);
+}
+
+// The scene's geometries with the records the tracer reads through a hit. Null when a geometry has no record.
+std::shared_ptr<const Manifest> BuildManifest(const uint8_t* obj)
+{
+    auto out = std::make_shared<Manifest>();
+    if (!obj) return out;
+    std::lock_guard<std::mutex> lk(g_sceneLock);
+    auto it = g_scenes.find(At<void*>(obj, 0));
+    if (it == g_scenes.end()) return nullptr;
+    const std::vector<Geom>& geoms = it->second;
+    out->tag = At<uint8_t>(obj, 16);
+    // three bytes per geomID, meshes in the first vector and instances in the second, each as long as its last entry
+    const uint8_t* rec[2]; size_t count[2];
+    for (int v = 0; v < 2; ++v)
+    {
+        rec[v] = At<const uint8_t*>(obj, v ? 48 : 24);
+        const uint8_t* e = At<const uint8_t*>(obj, (v ? 48 : 24) + 8);
+        count[v] = rec[v] && e > rec[v] ? size_t(e - rec[v]) / 3 : 0;
+    }
+    out->pieces.reserve(geoms.size());
+    for (size_t i = 0; i < geoms.size(); ++i)
+    {
+        const Geom& g = geoms[i];
+        if (!g.instance && !g.tris && !g.verts) continue;
+        const int v = g.instance ? 1 : 0;
+        if (i >= count[v]) { Log("bake: trace cache: object %zu of %zu has no record, no reuse after an edit", i, geoms.size()); return nullptr; }
+        Piece p{};
+        p.h = g.instance ? Mix(Mix(0x1157, GeometryFp(g.source, 1)), g.xfm) : Mix(Mix(Mix(0x3E5, g.tris), g.verts), Mix(g.idx, g.vtx));
+        p.h = Mix(p.h, Hash(rec[v] + 3 * i, 3, uint64_t(v)));
+        p.box = {{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
+        GeomBounds(g, p.box, 0);
+        if (p.box.lo[0] <= p.box.hi[0]) out->pieces.push_back(p);
+    }
+    std::sort(out->pieces.begin(), out->pieces.end(), [](const Piece& a, const Piece& b) { return a.h < b.h; });
+    return out;
+}
+
+// Bounds of every geometry only one of the two scenes has
+std::vector<br::bakereach::Box> Changed(const Manifest& a, const Manifest& b)
+{
+    std::vector<br::bakereach::Box> out;
+    size_t i = 0, j = 0;
+    while (i < a.pieces.size() || j < b.pieces.size())
+    {
+        if (j == b.pieces.size() || (i < a.pieces.size() && a.pieces[i].h < b.pieces[j].h)) out.push_back(a.pieces[i++].box);
+        else if (i == a.pieces.size() || b.pieces[j].h < a.pieces[i].h) out.push_back(b.pieces[j++].box);
+        else { ++i; ++j; }
+    }
+    return out;
+}
+
 // ---- Embree rays for the guard ----
 struct alignas(16) Ray4
 {
@@ -264,6 +362,72 @@ struct alignas(16) Ray4
 using Intersect4Fn = void(__cdecl*)(const void* valid, void* scene, Ray4& ray);
 Intersect4Fn g_intersect4 = nullptr;
 
+// ---- ray recording ----
+// The grids are never freed: a ray of another probe can still be marking one when its trace ends, which only adds cells.
+struct Recording { std::unique_ptr<br::bakereach::Reach> reach; void* scene = nullptr; float radius = 0; };
+std::mutex g_recLock;
+const int kRecordings = 8;   // Radiant runs at most two traces at once
+Recording g_rec[kRecordings];
+std::atomic<int> g_recording{0};
+std::atomic<uint32_t> g_recUsed{0};
+
+template <int N> void Record(const int* valid, void* scene, const float* ray)   // the ray packet's first eight rows are org, dir, tnear, tfar
+{
+    // a probe's extra scene is not recorded: rays run through walls there, and any change to it traces the probe again
+    const uint32_t used = g_recUsed.load(std::memory_order_acquire);
+    int slots[kRecordings], n = 0;
+    for (int k = 0; k < kRecordings; ++k) if (used >> k & 1 && g_rec[k].scene == scene) slots[n++] = k;
+    if (!n) return;
+    for (int l = 0; l < N; ++l)
+    {
+        if (!valid[l]) continue;
+        const float org[3] = {ray[l], ray[N + l], ray[2 * N + l]}, dir[3] = {ray[3 * N + l], ray[4 * N + l], ray[5 * N + l]};
+        const float t = std::min(ray[7 * N + l], 1e6f);
+        // two overlapping probes both get the ray, which only makes them more careful
+        bool found = false;
+        for (int pass = 0; pass < 2 && !found; ++pass)
+            for (int i = 0; i < n; ++i)
+            {
+                const int k = slots[i];
+                const float* c = g_rec[k].reach->Center();
+                const float d[3] = {org[0] - c[0], org[1] - c[1], org[2] - c[2]}, r = g_rec[k].radius;
+                if (!pass && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > r * r) continue;
+                g_rec[k].reach->Mark(org, dir, t);
+                found = true;
+            }
+    }
+}
+using IntersectNFn = void(__cdecl*)(const int* valid, void* scene, float* ray);
+IntersectNFn o_Intersect4 = nullptr, o_Intersect8 = nullptr;
+void __cdecl hk_Intersect4(const int* valid, void* scene, float* ray)
+{
+    o_Intersect4(valid, scene, ray);
+    if (g_recording.load(std::memory_order_relaxed)) Record<4>(valid, scene, ray);
+}
+void __cdecl hk_Intersect8(const int* valid, void* scene, float* ray)
+{
+    o_Intersect8(valid, scene, ray);
+    if (g_recording.load(std::memory_order_relaxed)) Record<8>(valid, scene, ray);
+}
+br::bakereach::Reach* StartRecording(const float center[3], void* scene, float radius, int& slot)
+{
+    std::lock_guard<std::mutex> lk(g_recLock);
+    for (slot = 0; slot < kRecordings; ++slot)
+    {
+        if (g_recUsed.load() >> slot & 1) continue;
+        if (!g_rec[slot].reach) g_rec[slot].reach = std::make_unique<br::bakereach::Reach>();
+        g_rec[slot].reach->Reset(center);
+        g_rec[slot].scene = scene;
+        g_rec[slot].radius = radius;
+        g_recUsed.fetch_or(1u << slot, std::memory_order_release);
+        ++g_recording;
+        return g_rec[slot].reach.get();
+    }
+    return nullptr;
+}
+void FreeRecording(int slot) { g_recUsed.fetch_and(~(1u << slot), std::memory_order_acq_rel); }
+
+bool g_partial = true;   // [trace_partial]
 bool HookEmbree()
 {
     if (g_embreeHooked) return true;
@@ -287,7 +451,15 @@ bool HookEmbree()
             return false;
         }
     }
-    g_intersect4 = reinterpret_cast<Intersect4Fn>(GetProcAddress(m, "rtcIntersect4"));
+    void* i4 = reinterpret_cast<void*>(GetProcAddress(m, "rtcIntersect4"));
+    void* i8 = reinterpret_cast<void*>(GetProcAddress(m, "rtcIntersect8"));
+    g_intersect4 = reinterpret_cast<Intersect4Fn>(i4);
+    if (g_partial && i4 && i8 && g_env.detour(i4, reinterpret_cast<void*>(&hk_Intersect4), reinterpret_cast<void**>(&o_Intersect4)))
+    {
+        g_intersect4 = reinterpret_cast<Intersect4Fn>(o_Intersect4);
+        g_partial = g_env.detour(i8, reinterpret_cast<void*>(&hk_Intersect8), reinterpret_cast<void**>(&o_Intersect8));
+    }
+    else g_partial = false;
     g_embreeHooked = true;
     Log("bake: trace cache: Embree scene hooks installed");
     return true;
@@ -805,6 +977,7 @@ struct Key
 {
     uint64_t value = 0;
     uint64_t scene = 0, extra = 0;
+    uint64_t place = 0;   // everything but the scenes
     bool usable = false;
 };
 
@@ -818,10 +991,55 @@ Key MakeKey(uint8_t* probe, const uint8_t* sceneObj, int quality, char grid, con
     h = Mix(h, At<uint8_t>(probe, 363));
     if (debugVoxel) h = Mix(h, Hash(debugVoxel, 12));
     if (const uint32_t salt = br::bakell::KeySalt(quality)) h = Mix(h, salt);   // the draft tier's ray count and direction sets
+    k.place = h;
     h = Mix(Mix(h, k.scene), k.extra);
     k.value = h;
     k.usable = k.scene && k.extra;
     return k;
+}
+
+// The distances and flags of one hit store, block data in place
+struct StoreView { std::vector<uint8_t> raw[2]; bool ok = true; };
+void Unpack(StoreView& v, int s, const uint8_t* data, int32_t comp, int32_t raw)
+{
+    if (!v.ok || raw <= 0 || comp <= 0) { v.ok = false; return; }
+    const size_t at = v.raw[s].size();
+    v.raw[s].resize(at + size_t(raw));
+    if (g_unlz4(reinterpret_cast<const char*>(data), reinterpret_cast<char*>(v.raw[s].data() + at), comp, raw) != raw) v.ok = false;
+}
+struct RayStats { uint64_t voxels = 0, rays = 0, off = 0; };
+// Rays of voxels both traces put at the same place: how many end elsewhere now (more than one step of the 16-bit distance)
+RayStats CompareRays(const uint8_t* probe, const Snapshot& snap)
+{
+    RayStats st;
+    StoreView was, now;
+    for (int s = 0; s < 2; ++s)
+    {
+        for (const Snapshot::Block& b : snap.blocks[s]) Unpack(was, s, b.data, b.comp, b.raw);
+        const uint8_t *b = At<const uint8_t*>(probe, off_Store + 24 * size_t(s)), *e = At<const uint8_t*>(probe, off_Store + 24 * size_t(s) + 8);
+        for (; b && b + 24 <= e; b += 24) Unpack(now, s, At<const uint8_t*>(b, 0), At<int32_t>(b, 8), At<int32_t>(b, 12));
+    }
+    const uint32_t rays = snap.h.rays, voxels = snap.h.voxels;
+    const uint8_t* flags = At<const uint8_t*>(probe, off_Flags);
+    const uint8_t* pos = At<const uint8_t*>(probe, off_Pos);
+    if (!was.ok || !now.ok || !flags || !pos || At<uint32_t>(probe, off_Rays) != rays) return st;
+    size_t i = 0, j = 0;   // traced voxels so far in each store
+    for (uint32_t v = 0; v < voxels; ++v)
+    {
+        const bool a = At<uint64_t>(snap.vec[0].data(), 8 * size_t(v)) >> 40 & 1, b = At<uint64_t>(flags, 8 * size_t(v)) >> 40 & 1;
+        const size_t x = i * rays * 2, y = j * rays * 2;
+        i += a; j += b;
+        if (!a || !b || std::memcmp(snap.vec[2].data() + 12 * size_t(v), pos + 12 * size_t(v), 12)) continue;
+        if (was.raw[1].size() < x + rays * 2 || now.raw[1].size() < y + rays * 2 || was.raw[0].size() < x + rays * 2 || now.raw[0].size() < y + rays * 2) return st;
+        ++st.voxels; st.rays += rays;
+        for (uint32_t k = 0; k < rays; ++k)
+        {
+            const int d0 = At<uint16_t>(was.raw[1].data(), x + 2 * k), d1 = At<uint16_t>(now.raw[1].data(), y + 2 * k);
+            const bool m0 = (At<uint16_t>(was.raw[0].data(), x + 2 * k) & 0x3000) == 0x3000, m1 = (At<uint16_t>(now.raw[0].data(), y + 2 * k) & 0x3000) == 0x3000;
+            if (m0 != m1 || (!m0 && std::abs(d0 - d1) > 1)) ++st.off;
+        }
+    }
+    return st;
 }
 
 struct VerifyStats { uint64_t flagsDiff = 0; double posMax = 0, aoMean = 0; int64_t storeCached = 0, storeFresh = 0; };
@@ -877,8 +1095,182 @@ int64_t Diag(uint8_t* probe, uint8_t** scene, int quality, char grid, int* debug
     return r;
 }
 
+// probes whose current trace is in the cache: only their fix-up can be found again by a later bake
+std::mutex g_keptLock;
+std::unordered_set<const void*> g_kept;
+void KeepTrace(const void* probe, bool kept)
+{
+    std::lock_guard<std::mutex> lk(g_keptLock);
+    if (kept) g_kept.insert(probe);
+    else g_kept.erase(probe);
+}
+bool TraceKept(const void* probe) { std::lock_guard<std::mutex> lk(g_keptLock); return g_kept.count(probe) != 0; }
+
+// ---- reuse after an edit ----
+std::mutex g_manLock;
+std::unordered_map<uint64_t, std::shared_ptr<const Manifest>> g_manifests;   // by scene fingerprint
+std::unordered_map<uint64_t, std::shared_ptr<const std::vector<br::bakereach::Box>>> g_changes;
+std::atomic<uint64_t> g_reused{0}, g_touched{0};
+std::atomic<int> g_noPartial{0};
+const size_t kMaxChanges = 20000;
+
+std::wstring SidePath(uint64_t key, wchar_t kind)
+{
+    wchar_t name[40];
+    swprintf(name, 40, L"\\%016llx_%c.bth", (unsigned long long)key, kind);
+    return g_dir + name;
+}
+void Touch(const std::wstring& path)
+{
+    HANDLE f = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    FILETIME now; GetSystemTimeAsFileTime(&now);
+    SetFileTime(f, nullptr, nullptr, &now);
+    CloseHandle(f);
+}
+// payload: u32 magic, u32 version, u64 hash of the rest, the rest
+bool WriteSide(const std::wstring& path, const std::vector<uint8_t>& body)
+{
+    std::vector<uint8_t> b;
+    PutV(b, kMagic); PutV(b, kVersion); PutV(b, Hash(body.data(), body.size(), 0x51DE));
+    b.insert(b.end(), body.begin(), body.end());
+    WIN32_FILE_ATTRIBUTE_DATA was{};
+    const uint64_t old = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &was) ? was.nFileSizeLow : 0;
+    if (!Reserve(b.size())) return false;
+    const std::wstring tmp = path + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD w = 0;
+    const bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, b.data(), DWORD(b.size()), &w, nullptr) && w == b.size();
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    if (ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) { Release(old); return true; }
+    DeleteFileW(tmp.c_str());
+    Release(b.size());
+    return false;
+}
+bool ReadSide(const std::wstring& path, std::vector<uint8_t>& body)
+{
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    std::vector<uint8_t> b;
+    DWORD got = 0;
+    bool ok = GetFileSizeEx(f, &size) && size.QuadPart > 16 && size.QuadPart < (LONGLONG(1) << 30);
+    if (ok) { b.resize(size_t(size.QuadPart)); ok = ReadFile(f, b.data(), DWORD(b.size()), &got, nullptr) && got == b.size(); }
+    CloseHandle(f);
+    if (!ok || At<uint32_t>(b.data(), 0) != kMagic || At<uint32_t>(b.data(), 4) != kVersion) return false;
+    body.assign(b.begin() + 16, b.end());
+    return Hash(body.data(), body.size(), 0x51DE) == At<uint64_t>(b.data(), 8);
+}
+
+// The manifest of a scene of this bake, saved once so a later bake can compare against it
+std::shared_ptr<const Manifest> SceneManifest(uint64_t fp, const uint8_t* obj)
+{
+    std::lock_guard<std::mutex> lk(g_manLock);
+    auto it = g_manifests.find(fp);
+    if (it != g_manifests.end()) return it->second;
+    std::shared_ptr<const Manifest> m = BuildManifest(obj);
+    const std::wstring path = SidePath(fp, L's');
+    if (m && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        std::vector<uint8_t> body;
+        PutV(body, m->tag);
+        PutLz4(body, reinterpret_cast<const uint8_t*>(m->pieces.data()), m->pieces.size() * sizeof(Piece));
+        if (!WriteSide(path, body)) m = nullptr;
+    }
+    else if (m) Touch(path);
+    return g_manifests[fp] = m;
+}
+std::shared_ptr<const Manifest> SavedManifest(uint64_t fp)
+{
+    std::lock_guard<std::mutex> lk(g_manLock);
+    auto it = g_manifests.find(fp);
+    if (it != g_manifests.end()) return it->second;
+    auto m = std::make_shared<Manifest>();
+    std::vector<uint8_t> body, raw;
+    const std::wstring path = SidePath(fp, L's');
+    bool ok = ReadSide(path, body);
+    Reader r{body.data(), body.data() + body.size()};
+    ok = ok && r.Get(&m->tag, 8) && GetLz4(r, raw) && raw.size() % sizeof(Piece) == 0;
+    if (ok && !raw.empty()) { m->pieces.resize(raw.size() / sizeof(Piece)); std::memcpy(m->pieces.data(), raw.data(), raw.size()); }
+    if (ok) Touch(path);
+    return g_manifests[fp] = ok ? m : nullptr;
+}
+std::shared_ptr<const std::vector<br::bakereach::Box>> SceneChanges(uint64_t was, uint64_t now, const uint8_t* obj)
+{
+    const auto a = SavedManifest(was), b = SceneManifest(now, obj);
+    if (!a || !b || a->tag != b->tag) return nullptr;
+    const uint64_t pair = Mix(was, now);
+    std::lock_guard<std::mutex> lk(g_manLock);
+    auto it = g_changes.find(pair);
+    if (it != g_changes.end()) return it->second;
+    auto c = std::make_shared<const std::vector<br::bakereach::Box>>(Changed(*a, *b));
+    if (!c->empty())
+    {
+        br::bakereach::Box u = c->front();
+        for (const br::bakereach::Box& x : *c)
+            for (int k = 0; k < 3; ++k) { u.lo[k] = std::min(u.lo[k], x.lo[k]); u.hi[k] = std::max(u.hi[k], x.hi[k]); }
+        Log("bake: trace cache: %zu of %zu objects differ from the traced scene, inside (%.0f %.0f %.0f) (%.0f %.0f %.0f)", c->size(),
+            b->pieces.size(), u.lo[0], u.lo[1], u.lo[2], u.hi[0], u.hi[1], u.hi[2]);
+    }
+    return g_changes[pair] = c;
+}
+
+struct LastTrace { uint64_t key = 0; bool touched = true; };
+// The last saved trace at this placement, and whether today's scene differs anywhere its rays went
+bool FindLastTrace(const uint8_t* probe, const uint8_t* sceneObj, const Key& key, LastTrace& last)
+{
+    std::vector<uint8_t> body, bits;
+    const std::wstring path = SidePath(key.place, L'r');
+    if (!ReadSide(path, body)) return false;
+    Reader r{body.data(), body.data() + body.size()};
+    uint64_t scene = 0, extra = 0;
+    float center[3];
+    if (!r.Get(&last.key, 8) || !r.Get(&scene, 8) || !r.Get(&extra, 8) || !r.Get(center, 12) || !GetLz4(r, bits) ||
+        bits.size() != br::bakereach::Reach::Bytes()) return false;
+    if (extra != key.extra) return last.touched = true;
+    const auto changes = SceneChanges(scene, key.scene, sceneObj);
+    if (!changes || changes->size() > kMaxChanges) return false;
+    br::bakereach::Reach reach;
+    reach.Reset(center);
+    reach.CopyFrom(reinterpret_cast<const uint64_t*>(bits.data()));
+    last.touched = false;
+    for (const br::bakereach::Box& box : *changes)
+        if (reach.Touches(box)) { last.touched = true; return true; }
+    Touch(path);
+    return true;
+}
+// Rays are given to a probe by the distance of their origin, so every voxel has to lie inside the radius
+bool VoxelsInside(const uint8_t* probe, const float c[3], float radius)
+{
+    const float* p = At<const float*>(probe, off_Pos);
+    const float* e = At<const float*>(probe, off_Pos + 8);
+    for (; p && p + 3 <= e; p += 3)
+    {
+        if (p[0] == 0 && p[1] == 0 && p[2] == 0) continue;   // never placed
+        const float d[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
+        if (!(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= radius * radius)) return false;
+    }
+    return true;
+}
+void SaveReach(const br::bakereach::Reach& reach, float radius, const uint8_t* probe, const uint8_t* sceneObj, const Key& key)
+{
+    const bool open = reach.Open(), inside = VoxelsInside(probe, reach.Center(), radius);
+    if (open || !inside) Log("bake: trace cache: probe %p not recorded (%s)", probe, open ? "a ray starts too far out" : "a voxel lies outside its radius");
+    if (open || !inside || !SceneManifest(key.scene, sceneObj)) { ++g_noPartial; return; }
+    std::vector<uint64_t> bits(br::bakereach::Reach::Bytes() / 8);
+    reach.CopyTo(bits.data());
+    // an empty grid would call every edit harmless
+    if (std::all_of(bits.begin(), bits.end(), [](uint64_t w) { return !w; })) { ++g_noPartial; Log("bake: trace cache: probe %p not recorded (no rays seen)", probe); return; }
+    std::vector<uint8_t> body;
+    PutV(body, key.value); PutV(body, key.scene); PutV(body, key.extra);
+    Put(body, reach.Center(), 12);
+    PutLz4(body, reinterpret_cast<const uint8_t*>(bits.data()), bits.size() * 8);
+    if (!WriteSide(SidePath(key.place, L'r'), body)) ++g_noPartial;
+}
+
 int64_t __fastcall hk_TracePass(uint8_t* probe, uint8_t** scene, int quality, char grid, int* debugVoxel, char freeSpace)
 {
+    if (probe) KeepTrace(probe, false);
     const int mode = g_mode.load(std::memory_order_relaxed);
     if (!mode || !probe) return o_TracePass(probe, scene, quality, grid, debugVoxel, freeSpace);
     ++g_passes;
@@ -904,7 +1296,21 @@ int64_t __fastcall hk_TracePass(uint8_t* probe, uint8_t** scene, int quality, ch
     QueryPerformanceCounter(&t0);
     Snapshot snap;
     bool have = false;
-    try { have = Load(key.value, snap) && snap.h.quality == quality && snap.h.grid == uint32_t(grid ? 1 : 0); } catch (...) { have = false; }
+    bool partial = false, touched = false;
+    try
+    {
+        have = Load(key.value, snap);
+        if (have && g_partial) Touch(SidePath(key.place, L'r'));
+        LastTrace last;
+        if (!have && g_partial && FindLastTrace(probe, sceneObj, key, last))
+        {
+            touched = last.touched;
+            if (touched) ++g_touched;
+            if (!touched || mode == 2) partial = have = Load(last.key, snap);
+        }
+        have = have && snap.h.quality == quality && snap.h.grid == uint32_t(grid ? 1 : 0);
+    }
+    catch (...) { have = false; }
     if (have && mode == 1)
     {
         std::string detail;
@@ -914,7 +1320,7 @@ int64_t __fastcall hk_TracePass(uint8_t* probe, uint8_t** scene, int quality, ch
             ++g_rejected;
             Log("bake: trace cache: probe %p key %016llx rejected, %d of %u guard rays hit differently:%s; tracing it", probe,
                 (unsigned long long)key.value, bad, snap.h.samples, detail.c_str());
-            DeleteFileW(FilePath(key.value).c_str());
+            if (!partial) DeleteFileW(FilePath(key.value).c_str());
         }
         else
         {
@@ -925,6 +1331,8 @@ int64_t __fastcall hk_TracePass(uint8_t* probe, uint8_t** scene, int quality, ch
             {
                 QueryPerformanceCounter(&t1);
                 ++g_hits;
+                if (partial) ++g_reused;
+                KeepTrace(probe, true);
                 std::lock_guard<std::mutex> lk(g_statLock);
                 g_bytesLoaded += snap.file.size();
                 g_msLoaded += Ms(t0, t1);
@@ -939,7 +1347,18 @@ int64_t __fastcall hk_TracePass(uint8_t* probe, uint8_t** scene, int quality, ch
         }
     }
     QueryPerformanceCounter(&t1);
+    br::bakereach::Reach* reach = nullptr;
+    float radius = 0;
+    int rec = -1;
+    if (g_partial && !g_full)
+    {
+        const float* f = reinterpret_cast<const float*>(probe);   // the volume reaches +48 and +60 to either side of the origin at +72
+        for (int a = 0; a < 3; ++a) { const float h = std::max(std::fabs(f[12 + a]), std::fabs(f[15 + a])); radius += h * h; }
+        radius = std::sqrt(radius) * 1.25f + 64.0f;
+        try { reach = StartRecording(f + 18, RtcOf(sceneObj), radius, rec); } catch (...) {}
+    }
     const int64_t r = o_TracePass(probe, scene, quality, grid, debugVoxel, freeSpace);
+    if (reach) --g_recording;
     QueryPerformanceCounter(&t2);
     ++g_misses;
     {
@@ -954,17 +1373,304 @@ int64_t __fastcall hk_TracePass(uint8_t* probe, uint8_t** scene, int quality, ch
         {
             ++g_verified;
             const VerifyStats s = Compare(probe, snap, grid != 0);
+            const RayStats rays = CompareRays(probe, snap);
             const int bad = GuardMismatches(snap, sceneObj, probe);
             if (bad > kGuardSlack) ++g_mismatches;
-            Log("bake: trace verify probe %p dims %dx%dx%d: %s, guard %d/%u rays differ, flags differ on %llu of %u voxels, positions max %.3g, AO mean %.4g, store %lld vs %lld bytes",
-                probe, At<int>(probe, off_Dims), At<int>(probe, off_Dims + 4), At<int>(probe, off_Dims + 8),
+            Log("bake: trace verify%s probe %p dims %dx%dx%d: %s, guard %d/%u rays differ, flags differ on %llu of %u voxels, positions max %.3g, AO mean %.4g, store %lld vs %lld bytes, %llu of %llu rays end elsewhere",
+                !partial ? "" : touched ? " (edit in reach)" : " (edit out of reach)", probe, At<int>(probe, off_Dims), At<int>(probe, off_Dims + 4), At<int>(probe, off_Dims + 8),
                 out == snap.h.outHash ? "identical" : "differs", bad, snap.h.samples, (unsigned long long)s.flagsDiff, snap.h.voxels,
-                s.posMax, s.aoMean, (long long)s.storeCached, (long long)s.storeFresh);
+                s.posMax, s.aoMean, (long long)s.storeCached, (long long)s.storeFresh, (unsigned long long)rays.off, (unsigned long long)rays.rays);
         }
-        else if (!g_full && Save(probe, key.value, out, parts, quality, grid != 0, sceneObj)) ++g_saved;
+        else if (!g_full && Save(probe, key.value, out, parts, quality, grid != 0, sceneObj))
+        {
+            ++g_saved;
+            KeepTrace(probe, true);
+            if (reach) SaveReach(*reach, radius, probe, sceneObj, key);
+        }
     }
     catch (...) {}
+    if (reach) FreeRecording(rec);
     return r;
+}
+
+// ---- the hit fix-up ----
+// Runs once per probe after the trace: the volume and detail level of every hit, then the hole fill of the AO.
+struct Volume { const uint8_t* data; float m[9]; int pad; };   // Radiant's neighbour table entry
+static_assert(sizeof(Volume) == 48, "volume entry");
+struct VolumeTable { const Volume* first; const Volume* last; };
+using FixupFn = void(__fastcall*)(uint8_t* probe, void* args, VolumeTable* volumes, int64_t a4, char grid);
+using PackFn = void(__fastcall*)(uint8_t* store, uint8_t* flags);
+FixupFn o_Fixup = nullptr;
+PackFn o_Pack = nullptr;
+void (*g_beforePack)(uint8_t* store) = nullptr;   // bake_probes.cpp
+void Pack(uint8_t* store, uint8_t* flags) { if (g_beforePack) g_beforePack(store); o_Pack(store, flags); }
+FreeFn g_blockFree = nullptr;
+std::atomic<int> g_fixMode{0};   // 0 off, 1 on, 2 verify
+std::atomic<uint64_t> g_fixHits{0}, g_fixMisses{0}, g_fixSaved{0}, g_fixVerified{0}, g_fixMismatches{0};
+std::atomic<uint64_t> g_fixUsRun{0}, g_fixUsLoad{0};   // summed over the probes, microseconds
+
+const size_t off_Volumes = 408, off_VolumeCount = 1008, off_Depth = 1928, off_Unused = 1600;
+const uint32_t kFixMagic = 0x46485442, kFixVersion = 1;   // "BTHF"
+struct FixHeader
+{
+    uint32_t magic, version;
+    uint64_t key, payloadBytes, payloadHash;
+    uint32_t voxels, blocks, marks, grid;
+};
+struct Fixed
+{
+    FixHeader h{};
+    std::vector<uint8_t> flags, ao, file;
+    std::vector<Snapshot::Block> blocks;
+};
+// the driver's hook leaves the rest of the work to the pack that follows it on the same thread
+struct FixJob { uint8_t* probe = nullptr; uint64_t key = 0, depth = 0; bool grid = false, skipPack = false, verify = false; VolumeTable volumes{}; Fixed was; };
+thread_local FixJob t_fix;
+
+uint32_t VolumeMarks(const uint8_t* probe)
+{
+    uint32_t marks = 0;
+    const int n = std::min(At<int>(probe, off_VolumeCount), 15);
+    for (int i = 0; i < n; ++i) if (At<uint8_t>(probe, off_Volumes + 40 * size_t(i) + 8)) marks |= 1u << i;
+    return marks;
+}
+
+uint64_t DepthHash(const uint8_t* data)
+{
+    uint64_t h = 0;
+    for (size_t face = 0; face < 6; ++face) h = HashVec(data, off_Depth + 24 * face, h);
+    return h;
+}
+
+// All depth cubes of a job, compared before and after the run: a cube that changed meanwhile is not saved.
+uint64_t DepthState(const uint8_t* probe, const VolumeTable& volumes)
+{
+    uint64_t h = DepthHash(probe);
+    for (const Volume* v = volumes.first; v != volumes.last; ++v) h = Mix(h, v->data ? DepthHash(v->data) : 0);
+    return h;
+}
+
+// Everything the driver reads. The neighbours count by placement and depth cube, not by address.
+uint64_t FixKey(const uint8_t* probe, const VolumeTable& volumes, bool grid, uint64_t depth)
+{
+    uint64_t parts[8];
+    uint64_t h = Mix(0xF1C5B00000ULL + kFixVersion, OutputHash(probe, grid, parts));
+    h = Mix(h, Hash(probe, 120));
+    h = Mix(h, Mix(Mix(At<uint32_t>(probe, 1780), At<uint32_t>(probe, off_Quality)), Mix(grid, At<uint32_t>(probe, off_VolumeCount))));
+    h = Mix(Mix(h, VolumeMarks(probe)), depth);
+    if (const uint32_t salt = br::bakell::KeySalt(At<int>(probe, off_Quality))) h = Mix(h, salt);
+    for (const Volume* v = volumes.first; v != volumes.last; ++v)
+        h = v->data ? Mix(Mix(h, Hash(v->data, 12)), Hash(v->m, sizeof v->m)) : Mix(h, 0);
+    return h ? h : 1;
+}
+
+std::wstring FixPath(uint64_t key)
+{
+    wchar_t name[40];
+    swprintf(name, 40, L"\\%016llx_f.bth", (unsigned long long)key);
+    return g_dir + name;
+}
+
+bool LoadFixed(uint64_t key, Fixed& fx)
+{
+    HANDLE f = CreateFileW(FixPath(key).c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(f, &size) && size.QuadPart >= LONGLONG(sizeof(FixHeader)) && size.QuadPart < (LONGLONG(1) << 31);
+    if (ok)
+    {
+        fx.file.resize(size_t(size.QuadPart));
+        DWORD got = 0;
+        ok = ReadFile(f, fx.file.data(), DWORD(fx.file.size()), &got, nullptr) && got == fx.file.size();
+    }
+    if (ok)
+    {
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        SetFileTime(f, nullptr, nullptr, &now);
+    }
+    CloseHandle(f);
+    if (!ok) return false;
+    std::memcpy(&fx.h, fx.file.data(), sizeof fx.h);
+    const FixHeader& h = fx.h;
+    const uint8_t* payload = fx.file.data() + sizeof h;
+    if (h.magic != kFixMagic || h.version != kFixVersion || h.key != key || h.payloadBytes != fx.file.size() - sizeof h ||
+        Hash(payload, size_t(h.payloadBytes), key) != h.payloadHash) return false;
+    Reader r{payload, payload + h.payloadBytes};
+    if (!GetLz4(r, fx.flags) || fx.flags.size() != size_t(h.voxels) * 8) return false;
+    if (!GetLz4(r, fx.ao) || fx.ao.size() != (h.grid ? 0 : size_t(h.voxels) * 24)) return false;
+    if (h.blocks > (1u << 20)) return false;
+    fx.blocks.resize(h.blocks);
+    for (Snapshot::Block& b : fx.blocks)
+    {
+        b.comp = r.V<int32_t>(); b.raw = r.V<int32_t>(); b.first = r.V<int32_t>();
+        if (!r.ok || b.comp <= 0 || !(b.data = r.Skip(size_t(b.comp)))) return false;
+    }
+    return r.ok && r.p == r.e;
+}
+
+// The state the driver and the pack leave, false (nothing changed) when the saved blocks do not line up with the probe's.
+bool ApplyFixed(uint8_t* probe, const Fixed& fx)
+{
+    uint8_t* b = At<uint8_t*>(probe, off_Store);
+    uint8_t* flags = At<uint8_t*>(probe, off_Flags);
+    uint8_t* ao = At<uint8_t*>(probe, off_AO);
+    if (fx.h.voxels != At<uint32_t>(probe, off_Voxels) || size_t(At<uint8_t*>(probe, off_Store + 8) - b) != fx.blocks.size() * 24 ||
+        size_t(At<uint8_t*>(probe, off_Flags + 8) - flags) != fx.flags.size() ||
+        (!fx.h.grid && size_t(At<uint8_t*>(probe, off_AO + 8) - ao) != fx.ao.size())) return false;
+    for (size_t k = 0; k < fx.blocks.size(); ++k)
+        if (At<int32_t>(b, 24 * k + 12) != fx.blocks[k].raw || At<int32_t>(b, 24 * k + 16) != fx.blocks[k].first) return false;
+    std::vector<void*> fresh(fx.blocks.size(), nullptr);
+    for (size_t k = 0; k < fresh.size(); ++k)
+        if (!(fresh[k] = g_blockMalloc(size_t(fx.blocks[k].comp))))
+        {
+            for (void* p : fresh) if (p) g_blockFree(p);
+            return false;
+        }
+    for (size_t k = 0; k < fresh.size(); ++k)
+    {
+        uint8_t* blk = b + 24 * k;
+        std::memcpy(fresh[k], fx.blocks[k].data, size_t(fx.blocks[k].comp));
+        g_blockFree(At<void*>(blk, 0));
+        *reinterpret_cast<void**>(blk) = fresh[k];
+        *reinterpret_cast<int32_t*>(blk + 8) = fx.blocks[k].comp;
+    }
+    std::memcpy(flags, fx.flags.data(), fx.flags.size());
+    if (!fx.ao.empty()) std::memcpy(ao, fx.ao.data(), fx.ao.size());
+    for (size_t i = 0; i < 15; ++i) if (fx.h.marks >> i & 1) *(probe + off_Volumes + 40 * i + 8) = 1;
+    void** spare = reinterpret_cast<void**>(probe + off_Unused);
+    if (spare[0]) g_free(spare[0]);
+    spare[0] = spare[1] = spare[2] = nullptr;
+    return true;
+}
+
+bool SameFixed(const uint8_t* probe, const Fixed& fx)
+{
+    const uint8_t* b = At<const uint8_t*>(probe, off_Store);
+    if (VolumeMarks(probe) != fx.h.marks || size_t(At<const uint8_t*>(probe, off_Store + 8) - b) != fx.blocks.size() * 24 ||
+        std::memcmp(At<const uint8_t*>(probe, off_Flags), fx.flags.data(), fx.flags.size()) ||
+        (!fx.ao.empty() && std::memcmp(At<const uint8_t*>(probe, off_AO), fx.ao.data(), fx.ao.size()))) return false;
+    for (size_t k = 0; k < fx.blocks.size(); ++k)
+        if (At<int32_t>(b, 24 * k + 8) != fx.blocks[k].comp || std::memcmp(At<const void*>(b, 24 * k), fx.blocks[k].data, size_t(fx.blocks[k].comp))) return false;
+    return true;
+}
+
+bool SaveFixed(const uint8_t* probe, uint64_t key, bool grid)
+{
+    const uint8_t* flags = At<const uint8_t*>(probe, off_Flags);
+    const uint8_t* ao = At<const uint8_t*>(probe, off_AO);
+    const uint8_t* b = At<const uint8_t*>(probe, off_Store);
+    FixHeader h{};
+    h.magic = kFixMagic; h.version = kFixVersion; h.key = key;
+    h.voxels = At<uint32_t>(probe, off_Voxels); h.grid = grid ? 1 : 0; h.marks = VolumeMarks(probe);
+    h.blocks = uint32_t(size_t(At<const uint8_t*>(probe, off_Store + 8) - b) / 24);
+    if (size_t(At<const uint8_t*>(probe, off_Flags + 8) - flags) != size_t(h.voxels) * 8 ||
+        (!grid && size_t(At<const uint8_t*>(probe, off_AO + 8) - ao) != size_t(h.voxels) * 24)) return false;
+    std::vector<uint8_t> payload;
+    PutLz4(payload, flags, size_t(h.voxels) * 8);
+    if (grid) PutV<uint64_t>(payload, 0);
+    else PutLz4(payload, ao, size_t(h.voxels) * 24);
+    for (uint32_t k = 0; k < h.blocks; ++k)
+    {
+        const uint8_t* blk = b + 24 * size_t(k);
+        const int32_t comp = At<int32_t>(blk, 8);
+        if (comp <= 0 || !At<const void*>(blk, 0)) return false;
+        PutV(payload, comp); PutV(payload, At<int32_t>(blk, 12)); PutV(payload, At<int32_t>(blk, 16));
+        Put(payload, At<const void*>(blk, 0), size_t(comp));
+    }
+    h.payloadBytes = payload.size(); h.payloadHash = Hash(payload.data(), payload.size(), key);
+    CreateDirectoryW(g_dir.c_str(), nullptr);
+    const uint64_t bytes = sizeof h + payload.size();
+    if (!Reserve(bytes)) return false;
+    const std::wstring path = FixPath(key), tmp = path + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) { Release(bytes); return false; }
+    DWORD w1 = 0, w2 = 0;
+    const bool ok = WriteFile(f, &h, sizeof h, &w1, nullptr) && w1 == sizeof h &&
+                    WriteFile(f, payload.data(), DWORD(payload.size()), &w2, nullptr) && w2 == payload.size();
+    CloseHandle(f);
+    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(tmp.c_str()); Release(bytes); return false; }
+    return true;
+}
+
+uint64_t Us(const LARGE_INTEGER& a, const LARGE_INTEGER& b) { return uint64_t(Ms(a, b) * 1000.0); }
+
+void __fastcall hk_Fixup(uint8_t* probe, void* args, VolumeTable* volumes, int64_t a4, char grid)
+{
+    FixJob& job = t_fix;
+    job.probe = nullptr;
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    const int mode = g_fixMode.load(std::memory_order_relaxed);
+    if (mode && probe && volumes && !At<uint8_t>(probe, off_StoreEmpty) && TraceKept(probe) && !MemoryLow())
+    {
+        try
+        {
+            job.volumes = *volumes;
+            job.grid = grid != 0;
+            job.skipPack = false;
+            job.depth = DepthState(probe, job.volumes);
+            job.key = FixKey(probe, job.volumes, job.grid, job.depth);
+            job.was = Fixed{};
+            const bool have = LoadFixed(job.key, job.was);
+            job.verify = have && mode == 2;
+            if (have && mode == 1 && ApplyFixed(probe, job.was))
+            {
+                job.was = Fixed{};
+                job.probe = probe;
+                job.skipPack = true;
+                ++g_fixHits;
+                QueryPerformanceCounter(&t1);
+                g_fixUsLoad += Us(t0, t1);
+                return;
+            }
+            job.probe = probe;
+        }
+        catch (...) { job.probe = nullptr; }
+    }
+    QueryPerformanceCounter(&t0);
+    o_Fixup(probe, args, volumes, a4, grid);
+    QueryPerformanceCounter(&t1);
+    g_fixUsRun += Us(t0, t1);
+    ++g_fixMisses;
+}
+
+void __fastcall hk_Pack(uint8_t* store, uint8_t* flags)
+{
+    FixJob& job = t_fix;
+    if (!job.probe || store != job.probe + off_Store) { Pack(store, flags); return; }
+    if (job.skipPack) { job.probe = nullptr; return; }
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    Pack(store, flags);
+    QueryPerformanceCounter(&t1);
+    g_fixUsRun += Us(t0, t1);
+    try
+    {
+        if (job.verify)
+        {
+            ++g_fixVerified;
+            if (!SameFixed(job.probe, job.was)) { ++g_fixMismatches; Log("bake: fix-up verify: probe %p key %016llx differs", job.probe, (unsigned long long)job.key); }
+        }
+        else if (!g_full && DepthState(job.probe, job.volumes) == job.depth && SaveFixed(job.probe, job.key, job.grid)) ++g_fixSaved;
+    }
+    catch (...) {}
+    job.was = Fixed{};
+    job.probe = nullptr;
+}
+
+bool InstallPack(const br::bakeguide::Env& env)
+{
+    if (o_Pack) return true;
+    const auto pack = env.address(kPack);
+    return pack && env.detour(pack, reinterpret_cast<void*>(&hk_Pack), reinterpret_cast<void**>(&o_Pack));
+}
+bool InstallFixup()
+{
+    if (o_Fixup) return true;
+    g_blockFree = reinterpret_cast<FreeFn>(g_env.address(kBlockFree));
+    const auto fixup = g_env.address(kFixup);
+    return g_blockFree && fixup && InstallPack(g_env) && g_env.detour(fixup, reinterpret_cast<void*>(&hk_Fixup), reinterpret_cast<void**>(&o_Fixup));
 }
 
 const char* ModeName(int m) { return m == 1 ? "on" : m == 2 ? "verify" : m == 3 ? "diag" : "off"; }
@@ -1018,6 +1724,13 @@ void Prune()
 }
 }
 
+bool BeforePack(const br::bakeguide::Env& env, void (*fn)(uint8_t* store))
+{
+    if (!InstallPack(env)) return false;
+    g_beforePack = fn;
+    return true;
+}
+
 std::string Status()
 {
     char buf[768];
@@ -1036,6 +1749,17 @@ std::string Status()
              (unsigned long long)g_restoreFailed.load(), (unsigned long long)g_bypassed.load(), (unsigned long long)g_lowSkips.load(),
              (unsigned long long)(g_floorBytes >> 20), (unsigned long long)g_verified.load(), (unsigned long long)g_mismatches.load());
     std::string s = buf;
+    snprintf(buf, sizeof buf, "; reuse after an edit %s: %llu probes out of its reach, %llu in reach, %d not recorded", g_partial ? "on" : "off",
+             (unsigned long long)g_reused.load(), (unsigned long long)g_touched.load(), g_noPartial.load());
+    s += buf;
+    if (o_Pack)
+    {
+        snprintf(buf, sizeof buf, "; fix-up cache %s: %llu loaded (%.1f s), %llu run (%.1f s), %llu saved, %llu verified, %llu mismatches",
+                 ModeName(g_fixMode.load()), (unsigned long long)g_fixHits.load(), double(g_fixUsLoad.load()) / 1e6,
+                 (unsigned long long)g_fixMisses.load(), double(g_fixUsRun.load()) / 1e6, (unsigned long long)g_fixSaved.load(),
+                 (unsigned long long)g_fixVerified.load(), (unsigned long long)g_fixMismatches.load());
+        s += buf;
+    }
     if (g_mode.load() == 3) s += "; changed probe bytes" + UnionRanges();
     return s;
 }
@@ -1043,7 +1767,9 @@ std::string Status()
 void ClearStats()
 {
     g_passes = 0; g_hits = 0; g_misses = 0; g_saved = 0; g_verified = 0; g_mismatches = 0; g_bypassed = 0; g_rejected = 0; g_restoreFailed = 0;
-    g_lowSkips = 0; g_full = false;
+    g_lowSkips = 0; g_full = false; g_reused = 0; g_touched = 0; g_noPartial = 0;
+    { std::lock_guard<std::mutex> man(g_manLock); g_manifests.clear(); g_changes.clear(); }
+    g_fixHits = 0; g_fixMisses = 0; g_fixSaved = 0; g_fixVerified = 0; g_fixMismatches = 0; g_fixUsRun = 0; g_fixUsLoad = 0;
     { std::lock_guard<std::mutex> room(g_roomLock); g_bakeStart = diskcap::Now(); }
     std::lock_guard<std::mutex> lk(g_statLock);
     g_msTraced = 0; g_msLoaded = 0; g_bytesSaved = 0; g_bytesLoaded = 0;
@@ -1058,7 +1784,10 @@ void Setup(const br::bakeguide::Env& env, const std::wstring& cacheDir)
     g_capMB = std::max<uint64_t>(64, std::strtoull(cap.c_str(), nullptr, 10));
     const int floorMb = env.get ? atoi(env.get("trace_min_free_mb", "3072").c_str()) : 3072;
     g_floorBytes = uint64_t(floorMb < 0 ? 0 : floorMb) << 20;
+    g_partial = !env.get || env.get("trace_partial", "1") != "0";
     g_mode = mode && Install() ? mode : 0;
+    const int fix = g_mode ? ParseMode(env.get ? env.get("fixup_cache", "1") : std::string("1")) : 0;
+    g_fixMode = fix && InstallFixup() ? (fix == 2 ? 2 : 1) : 0;
     try { Prune(); } catch (...) {}
     Log("bake: %s", Status().c_str());
 }

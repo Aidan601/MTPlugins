@@ -33,7 +33,6 @@ struct ModToolsPlugin        // the handle plugins get (opaque to them)
     std::vector<void*> filters;     // qt event filter objects
     std::vector<void*> slots;       // qt slot objects
     std::vector<void*> callbacks;   // hostapi heap contexts (freed on unload)
-    std::vector<void*> detours;     // MinHook targets
 };
 
 namespace plugins
@@ -66,6 +65,8 @@ namespace plugins
     void OnMapSaved(const std::wstring& path, bool autosave, bool selectedOnly);
     void OnBeforeScopeChange();
     void OnScopeChanged(const std::wstring& path, int depth);
+    bool WantCameraFrame();                                  // a loaded plugin has OnCameraFrame
+    void DispatchCameraFrame(const ModToolsCameraFrame& f);
     void DispatchDraw(const ModToolsDrawContext& ctx);
     void OnAssetChanged(const std::string& name, const std::string& type);   // APE
 

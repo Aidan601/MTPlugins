@@ -9,10 +9,12 @@ Live Edit and a few other features need BO3 Enhanced; Play itself works with the
 - Play builds only what changed since the last build (compile and link) and starts the game, so starting is quick.
 - The game runs inside Radiant in the BO3 Live pane.
 - End Session parks the game and keeps it ready, so the next Play only reloads the map. Close BO3 quits it.
+- Start BO3 in the background: tick it and, while the Play Test pane is open, BO3 waits hidden with the open map loaded, so Play takes a few seconds. The map must have been built once, and the PC needs enough free memory.
 - Restart Map and Fast Restart in the pane.
 - Boxes in the pane: Full build (rebuild everything), Live Edit, Disable AI, Fly and God.
 - Play From Here: you spawn where Radiant's 3D camera is, looking the same way.
 - Instant start: the zombies intro fade is skipped.
+- The level starts at once and the last textures load while you play. `wait_for_textures=1` in `PlayTest.ini` waits for them first.
 - A game over can restart the map instead of going back to the menu (`[playtest] restart_on_gameover=1` in PlayTest.ini, off by default).
 - Lighting baked in Radiant's 3D view is exported before the build, so the game shows the light you see.
 - Join Host: with Team Create, join the host's game to play the map together.

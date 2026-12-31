@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 
 namespace ba::playeranim
@@ -22,6 +23,8 @@ namespace
         std::map<std::string, std::string> dirBlends;                               // dir_blend name -> its 0 degree anim
         std::map<std::string, std::string> blendRefs;                               // speed_blend / turn_blend name -> first blend it names
         std::map<std::string, std::map<std::string, std::vector<std::string>>> defines;   // key -> name -> expression tokens
+        std::map<std::string, int> blendTimes;                                      // anim -> its blendtime in ms, lower case
+        std::set<std::string> timeScaled;                                           // anims with weaponTimeScale, lower case
         unsigned long long stamp = 0;
         ULONGLONG checked = 0;
     };
@@ -38,8 +41,13 @@ namespace
     std::vector<std::string> Tokens(const std::string& s)
     {
         std::vector<std::string> out;
-        std::istringstream in(s);
-        for (std::string t; in >> t;) out.push_back(t);
+        const char* const space = " \t\r\n\v\f";
+        for (size_t a = s.find_first_not_of(space); a != std::string::npos;)
+        {
+            const size_t b = s.find_first_of(space, a);
+            out.push_back(s.substr(a, b == std::string::npos ? b : b - a));
+            a = b == std::string::npos ? b : s.find_first_not_of(space, b);
+        }
         return out;
     }
 
@@ -88,21 +96,32 @@ namespace
             const std::string slot = Lower(t[0]);
             if (slot != "both" && slot != "torso" && slot != "legs") continue;
             bool female = false;
-            for (size_t i = 2; i < t.size(); ++i) female |= Lower(t[i]) == "female";
-            if (!female) { e.anim = t[1]; break; }
+            for (size_t i = 2; i < t.size(); ++i)
+            {
+                const std::string flag = Lower(t[i]);
+                female |= flag == "female";
+                if (flag == "weapontimescale") s.timeScaled.insert(Lower(t[1]));
+                if (flag == "blendtime" && i + 1 < t.size()) s.blendTimes[Lower(t[1])] = atoi(t[i + 1].c_str());
+            }
+            if (!female && e.anim.empty()) e.anim = t[1];
         }
         s.blocks[Lower(stack.back().header)].push_back(e);
     }
 
     void ParseFile(Script& s, const fs::path& path, const std::string& gametype)
     {
-        std::ifstream in(path);
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
         if (!in) return;
+        std::string all(size_t(in.tellg()), '\0');
+        in.seekg(0);
+        in.read(all.data(), std::streamsize(all.size()));
         const bool blends = Lower(path.filename().string()).find("blends") != std::string::npos;
         std::vector<Frame> stack(1);
         bool active = true;
-        for (std::string raw; std::getline(in, raw);)
+        for (size_t at = 0, end; at < all.size(); at = end + 1)
         {
+            end = std::min(all.find('\n', at), all.size());
+            const std::string raw = all.substr(at, end - at);
             const size_t c = raw.find("//");
             std::string line = Trim(c == std::string::npos ? raw : raw.substr(0, c));
             if (line.empty()) continue;
@@ -200,7 +219,7 @@ namespace
 
     bool Holds(const Script& s, const std::string& conds, const std::string& block, const Query& q)
     {
-        const bool sprint = block == "sprint";
+        const bool sprint = block == "sprint", moving = sprint || block == "slide_move";
         std::stringstream in(conds);
         for (std::string part; std::getline(in, part, ',');)
         {
@@ -216,7 +235,7 @@ namespace
             else if (key == "stance") value = "stand";
             else if (key == "weapon_position") value = q.ads ? "ads" : "hip";
             else if (key == "movestatus") value = sprint ? "sprint" : "stationary";
-            else if (key == "direction") value = sprint ? "forward" : "none";
+            else if (key == "direction") value = moving ? "forward" : "none";
             else if (key == "perk") value = "";
             else return false;   // swimming, wallrun, mounted, damage, low ready and the rest never hold in the preview
             if (!Match(s, key, t, 1, value)) return false;
@@ -288,5 +307,29 @@ std::string Resolve(const std::string& dir, const std::string& block, const Quer
     }
     catch (...) {}
     return {};
+}
+
+bool Warm(const std::vector<std::string>& dirs)
+{
+    try
+    {
+        for (const std::string& d : dirs)
+            for (const char* game : {"zm", "mp", "cp"})
+                if (!g_scripts.count(Lower(d) + "|" + game)) { Load(d, game); return false; }
+    }
+    catch (...) {}
+    return true;
+}
+
+int BlendTime(const std::string& dir, const std::string& gametype, const std::string& anim)
+{
+    try { const Script& s = Load(dir, Lower(gametype)); const auto it = s.blendTimes.find(Lower(anim)); return it == s.blendTimes.end() ? -1 : it->second; }
+    catch (...) { return -1; }
+}
+
+bool TimeScaled(const std::string& dir, const std::string& gametype, const std::string& anim)
+{
+    try { return Load(dir, Lower(gametype)).timeScaled.count(Lower(anim)) != 0; }
+    catch (...) { return false; }
 }
 }

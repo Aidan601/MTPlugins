@@ -16,6 +16,18 @@ void BeforeFrame(void* widget);
 void AfterFrame();
 // The fx player with its camera detour and material resolver, shared with the notetrack fx. True once it runs. APE main thread.
 bool EnsureFx();
+// Who hears the weapon scene: 1 the player (first person), -1 another player (third person), 0 no scene.
+int Perspective();
+// Units from the camera to the gun in third person, 0 when the sounds are the listener's own or there is no weapon.
+float ListenerDistance();
+// The preview entry is a shell the gun threw out. APE main thread.
+bool IsShellEntry(const void* entry);
+// The full path of an xanim asset's Model File, empty without one. APE main thread.
+std::string AnimModelFile(const std::string& anim);
+// A field of an asset as gdt.db has it, empty when unknown. APE main thread.
+std::string AssetField(const char* type, const std::string& name, const char* key);
+// A path relative to the mod tools folder, made full.
+std::string ToolsPath(const std::string& relative);
 // Stops every effect, hides the shells and redraws the preview, paused or not. APE main thread.
 void ClearFx();
 // Test harness: the preview's pause flag (the tool bar icon is not updated). False without a preview.

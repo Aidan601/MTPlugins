@@ -20,6 +20,9 @@ struct Config
     std::wstring bindAddr   = L"0.0.0.0";  // host listen address, 127.0.0.1 = local tests only (no firewall prompt)
     unsigned     port       = 27017;   // TCP, same number as BO3's LAN game (UDP), so one router rule covers both
     std::wstring userName   = L"";
+    std::string  password;            // asked of joiners when hosting, answered with when joining, empty = none
+    bool         passwordLost = false; // a saved password that this Windows account cannot decrypt
+    bool         askToJoin  = false;   // hosting: joiners wait until they are let in
     bool         hideIp     = true;    // pane "Hide": host address shown as dots and left out of the status line
     uint32_t     cameraColor = 0;       // ARGB the peers draw our camera in, 0 = automatic (palette colour of our peer id)
 
@@ -33,6 +36,9 @@ struct Config
     bool     syncSaves      = false;   // "Sync saves" (savesync.cpp)
     bool     syncLights     = false;   // "Sync light builds" (lightsync.cpp)
     bool     syncLiveMove   = true;    // follow a peer's drag live (translation only)
+    bool     syncCheck      = true;    // compare the map with the host's by hash and fetch what differs
+    int      syncPrefabs    = 1;       // the same for prefab files: 1 = ask before replacing files that differed on joining, 2 = never ask
+    bool     syncWatchTools = true;    // share edits of objects that never were selected here
     bool     syncLiveKeys   = true;    // send key/value edits of selected entities once they settle, not on deselect
     // Comma separated classes whose runtime instance the clipboard import does not build (reflection_probe asserts in
     // the lighting pass), so they arrive through the reload path
@@ -122,6 +128,8 @@ namespace hooks
     inline bool ImportMapText(const std::string& text, const char* label) { return rp::host->ImportMapText(rp::self, text.c_str(), label) != 0; }
     // Hands a peer's import to Play Test's Live Edit while still selected, no-op without PlayTest or a game
     inline void PublishToPlayTest() { if (rp::host->Command) rp::host->Command(rp::self, "PlayTest", "live publish peer"); }
+    // Changes without an import (deletes, entities Play Test does not draw as brushes)
+    inline void TellPlayTest() { if (rp::host->Command) rp::host->Command(rp::self, "PlayTest", "live peer changed"); }
     inline bool DeleteBrushes(const std::vector<RadPtr>& brushes, const char* label)
     {
         std::vector<ModToolsBrush> v(brushes.begin(), brushes.end());

@@ -351,18 +351,19 @@ namespace
         if (snap == INVALID_HANDLE_VALUE) return nullptr;
         const DWORD me = GetCurrentProcessId();
         const char* step = nullptr;
+        bool lighting = false;   // BuildPlusLight.exe also runs beside a compile, so any other step wins
         PROCESSENTRY32W e = { sizeof e };
         for (BOOL ok = Process32FirstW(snap, &e); ok && !step; ok = Process32NextW(snap, &e))
         {
             if (e.th32ParentProcessID != me) continue;
             if (!_wcsicmp(e.szExeFile, L"cod2map64.exe") || !_wcsicmp(e.szExeFile, L"BuildPlusWorker.exe")) step = "compiling";
-            else if (!_wcsicmp(e.szExeFile, L"BuildPlusLight.exe")) step = "lighting";
+            else if (!_wcsicmp(e.szExeFile, L"BuildPlusLight.exe")) lighting = true;
             else if (!_wcsicmp(e.szExeFile, L"Radiant_modtools.exe")) step = HasVisibleWindow(e.th32ProcessID) ? nullptr : "lighting";   // a Radiant with a window is the editor
             else if (!_wcsicmp(e.szExeFile, L"linker_modtools.exe") || !_wcsicmp(e.szExeFile, L"BuildPlusLinker.exe")) step = "linking";
             else if (!_wcsicmp(e.szExeFile, L"BlackOps3.exe")) step = "testing";
         }
         CloseHandle(snap);
-        return step;
+        return step ? step : lighting ? "lighting" : nullptr;
     }
 
     // detail mode: "Launcher: compiling <map>", plain "Launcher" between builds
@@ -482,7 +483,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.apiVersion = MODTOOLS_PLUGIN_API_VERSION;
     api.name = "LauncherPlus";
     api.displayName = "Launcher+";
-    api.version = "1.2.0";
+    api.version = "1.2.1";
     api.author = "Figglebottom";
     api.description = "QOL fixes and improvements to the Launcher.";
     api.url = "https://github.com/Aidan601/MTPlugins/tree/main/plugins/LauncherPlus";

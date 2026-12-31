@@ -17,6 +17,10 @@
 #include "net.h"
 #include "backup.h"
 #include "prefabs.h"
+#include "syncrepair.h"
+#include "viewonly.h"
+#include "prefabscan.h"
+#include "editwatch.h"
 #include "compat.h"
 
 // Scopes: Radiant edits one file at a time, the root map or (after "Enter Prefab") the prefab's own .map. Every sync message names its scope (a key relative to map_source).
@@ -35,7 +39,12 @@
 //   Outgoing .................. SendEntityUpsert, SendBrushUpsert, SendDelete
 //   Capture (local -> peers) .. NoteSelection, CaptureEntity, AnnounceSelectedNewImpl, CaptureSelectedKeys, Capture,
 //                               CaptureStats (g_cs), g_liveKeys, g_prevSelected, g_everSelected, g_writerSkips, g_heldDeletes, g_forceDeletes
+//   Edits made by tools ....... WatchEdits (called by Capture), g_watch, g_watchSkip (just applied from a peer), g_watchHeld, MarkOf
 //   Merge into a model ........ MergeInto, DiffGuids, SyntheticOps
+//   Check with the host ....... SendDigest (host), HandleDigest, HandleQuery, HandleRepair, SendKey, CheckCommand (hashing and
+//                               merging live in syncrepair.cpp), g_sent, g_tries, g_queries, RootModel, ScopeModel
+//   Prefab check .............. BuildPrefabList, SendPrefabList (host), HandlePrefabList, TickPrefabCheck, AskPrefabs, RequestPrefabs,
+//                               PrefabInfo, NotePrefabChange, g_unsaved (prefab models ahead of their file), g_pc (reading: prefabscan.cpp)
 //   In-place apply ............ LiveIndex, BuildIndex, WorldBrushImportText, EntityImportText, NeedsReloadClass,
 //                               DeferToReload, HasLinkKeys, ApplyOpsInPlace (batched), ApplyToRadiant (the reload path),
 //                               g_reloadClassPending
@@ -98,6 +107,7 @@ namespace
     unsigned              g_sentUpserts = 0, g_sentDeletes = 0, g_recvOps = 0, g_applies = 0;
     double                g_maxCaptureMs = 0;
     volatile bool         g_awaitFullSync = false;   // client: no broadcast before the host's snapshot is in
+    bool                  g_awaitAsked = false;      // client: asked the host for that snapshot again
     volatile uint64_t     g_awaitSince = 0;
     bool                  g_blocked = false;         // client: our map is not the host's, sync is off
     std::string           g_tempKey;                 // client: host map whose full sync goes to a temp file (SetTempTarget)
@@ -151,6 +161,76 @@ namespace
     bool                  g_worldKeysPending = false;   // worldspawn key/values changed remotely, applied via reload
     bool                  g_reloadClassPending = false; // a class needing Radiant's load path arrived (NeedsReloadClass)
     bool                  g_alignPending = false;       // scope switched outside a session: re-read at the first session tick
+
+    // check with the host
+    syncrepair::SentLog   g_sent;                // client: this PC's edits of the root map
+    syncrepair::TryLimit  g_tries;
+    bool                  g_joinPending = false; // client: the next full sync of the root map is merged with this PC's own edits
+    uint64_t              g_lastLinkTick = 0;    // client: last tick in sync with the host
+    uint64_t g_viewerTick = 0;   // view only: an edit here waits to be undone since then
+    RemoteOp g_lastDigest{};
+    std::map<std::string, uint64_t> g_queries;   // client: scope -> its query is open since then
+    bool QueryOpen(const std::string& scope, uint64_t now) { auto q = g_queries.find(scope); return q != g_queries.end() && now - q->second < 15000; }
+    uint64_t              g_rev = 0, g_digestRev = ~0ull, g_digestTick = 0;   // host: root map changes, state and time of the last digest
+    size_t                g_repaired = 0, g_resent = 0;
+    std::vector<std::function<void()>> g_jobs;   // under g_mutex: work of the net thread that reads the models, run by Tick
+
+    // The root map's model, also while a prefab is being edited
+    Model* RootModel()
+    {
+        if (g_scopeKey == g_rootKey) return &g_model;
+        auto it = g_scopes.find(g_rootKey);
+        return it == g_scopes.end() ? nullptr : &it->second.model;
+    }
+
+    // Prefab models whose edits are not in their file yet
+    struct Unsaved { uint64_t rev = 0; bool peer = false; uint64_t infoRev = 0; prefabscan::Info info; };   // peer: another mapper's edits are among them
+    std::map<std::string, Unsaved> g_unsaved;
+    struct PrefabCheck
+    {
+        // host
+        std::vector<syncrepair::PrefabRow> sent; uint64_t sentTick = 0, tryTick = 0; bool force = false;
+        std::vector<std::string> rootRefs; uint64_t rootRev = ~0ull;
+        // client
+        std::vector<syncrepair::PrefabRow> host;            // the host's last list
+        uint64_t hostTick = 0; bool todo = false;           // when it came, not compared to the end yet
+        std::map<std::string, uint64_t> changed;            // prefab -> last edit seen here, a list older than that says nothing
+        std::map<std::string, uint64_t> asked;              // file requested since
+        std::map<std::string, uint64_t> shared;             // prefab -> its hash when it last was the host's
+        std::set<std::string> approved, declined;           // the user's answer for files that differed on joining
+        std::set<std::string> renamed;                      // Radiant's copy is not what the file says (it renames an entity whose GUID another prefab uses)
+        bool asking = false; size_t fetched = 0;
+    } g_pc;
+
+    void NotePrefabChange(const std::string& key, bool peer)
+    {
+        if (!IsPrefabKey(key)) return;
+        Unsaved& u = g_unsaved[key]; ++u.rev; u.peer |= peer;
+        g_pc.changed[key] = GetTickCount64();
+    }
+    Model* UnsavedModel(const std::string& key)
+    {
+        if (!g_unsaved.count(key)) return nullptr;
+        if (key == g_scopeKey) return &g_model;
+        auto s = g_scopes.find(key); return s == g_scopes.end() ? nullptr : &s->second.model;
+    }
+
+    // Objects of a prefab are remembered under the prefab's name, a copied prefab file repeats its GUIDs
+    std::string SentKey(const std::string& scope, const std::string& key) { return scope == g_rootKey ? key : scope + "|" + key; }
+    // View only: nothing goes out, the check with the host brings its version back
+    void NoteViewerEdit(const std::string& scope, const std::string& key)
+    {
+        const uint64_t now = GetTickCount64();
+        g_tries.Forget(SentKey(scope, key));
+        if (scope == g_rootKey) g_viewerTick = now; else { g_tries.Forget("file|" + scope); g_pc.todo = true; }
+        viewonly::Tell();
+    }
+    void NoteSent(const std::string& scope, const std::string& key, uint64_t hash)
+    {
+        if (scope == g_rootKey) ++g_rev; else NotePrefabChange(scope, false);
+        if (net::ViewOnly()) { NoteViewerEdit(scope, key); return; }
+        if (!net::IsHost()) g_sent.Local(SentKey(scope, key), hash, GetTickCount64());
+    }
 
     Entity* WorldOf(Model& m)
     {
@@ -272,18 +352,21 @@ namespace
     void SendEntityUpsert(const Entity& e, size_t order)
     {
         if (g_silent) return;
+        if (e.classname != "worldspawn") NoteSent(g_scopeKey, "e" + e.guid, syncrepair::EntityHash(e, prefabs::Delocalize));
         net::Writer w; w.str(g_scopeKey); w.str(e.guid); w.u32(uint32_t(order)); w.blob(prefabs::Delocalize(e.header));
         net::Send(net::MSG_ENTITY_UPSERT, w.buf); ++g_sentUpserts;
     }
     void SendBrushUpsert(const std::string& entGuid, const Brush& b)
     {
         if (g_silent) return;
+        { Entity owner; owner.guid = entGuid; if (IsWorldGuid(entGuid)) owner.classname = "worldspawn"; NoteSent(g_scopeKey, "b" + b.guid, syncrepair::BrushHash(owner, b)); }
         net::Writer w; w.str(g_scopeKey); w.str(entGuid); w.str(b.guid); w.blob(b.text);
         net::Send(net::MSG_BRUSH_UPSERT, w.buf); ++g_sentUpserts;
     }
     void SendDelete(bool entity, const std::string& guid)
     {
         if (g_silent) return;
+        NoteSent(g_scopeKey, (entity ? "e" : "b") + guid, 0);
         net::Writer w; w.str(g_scopeKey); w.u8(entity ? 0 : 1); w.str(guid);
         net::Send(net::MSG_DELETE, w.buf); ++g_sentDeletes;
     }
@@ -292,6 +375,15 @@ namespace
     {
         for (const auto& s : sel) { if (!s.brushGuid.empty()) g_everSelected.insert(s.brushGuid); if (!s.entityGuid.empty()) g_everSelected.insert(s.entityGuid); }
     }
+
+    // Other plugins move or replace objects without the selection ever changing between two passes
+    EditWatch                       g_watch;
+    std::set<std::string>           g_watchSkip;            // just applied from a peer: the new state is the shared one
+    std::map<std::string, uint64_t> g_watchHeld;            // GUID a peer holds -> until when its live copy is ahead of the model
+    bool                            g_watchNow = false;     // the scope is about to change: do not wait for a second pass
+    std::set<std::string>           g_captureSkip;          // world brushes whose live copy is not the user's
+    unsigned                        g_watchSent = 0;
+    bool NeedsReloadClass(const std::string& classname);
 
     // ---- capture ------------------------------------------------------------------------
     // Re-serialize one live entity through Radiant's writer, merge into the model, broadcast diffs.
@@ -340,7 +432,7 @@ namespace
             if (b.guid.empty()) continue;
             Entity* owner = nullptr;
             Brush* mb = g_model.FindBrush(b.guid, &owner);
-            if (mb && held.count(b.guid)) continue;                                   // a peer is dragging it
+            if (mb && (held.count(b.guid) || g_captureSkip.count(b.guid))) continue;                                   // a peer is dragging it
             if (mb && owner != m) { g_model.RemoveBrush(b.guid); mb = nullptr; }   // moved between entities
             if (!mb) { m->brushes.push_back(b); SendBrushUpsert(m->guid, b); if (!g_silent) LOG("sync: new brush %s in %s", b.guid.c_str(), m->classname.c_str()); }
             else if (mb->text != b.text) { mb->text = b.text; SendBrushUpsert(m->guid, b); if (!g_silent) LOG("sync: brush changed %s", b.guid.c_str()); }
@@ -350,7 +442,7 @@ namespace
         (void)selected;
     }
 
-    struct CaptureStats { double walk = 0, sel = 0, captured = 0, dead = 0, slowest = 0; size_t nCaptured = 0; std::string slowestClass; } g_cs;
+    struct CaptureStats { double watch = 0, walk = 0, sel = 0, captured = 0, dead = 0, slowest = 0; size_t nCaptured = 0; std::string slowestClass; } g_cs;
 
     void AnnounceSelectedNewImpl()
     {
@@ -447,6 +539,61 @@ namespace
         g_liveKeys.swap(seen);
     }
 
+    // ---- edits made by tools ----
+    EditWatch::Mark MarkOf(hooks::RadPtr o, bool entity)
+    {
+        EditWatch::Mark m; m.object = o; int t[3] = {};
+        if (hooks::GetUndoTags(o, entity, t)) { m.undo = t[0]; m.redo = t[1]; }
+        if (!entity) hooks::BrushBounds(o, m.box, m.box + 3);
+        return m;
+    }
+
+    // `captured` = entities this pass has already re-read
+    void WatchEdits(uint64_t now, const std::map<std::string, hooks::RadPtr>& entPtr, const std::set<std::string>& captured, const std::vector<hooks::SelectedBrush>& sel)
+    {
+        if (!Cfg().syncWatchTools) { g_watch.Clear(); g_watchSkip.clear(); return; }
+        for (const auto& g : presence::HeldByPeers()) g_watchHeld[g] = now + 3000;
+        for (auto it = g_watchHeld.begin(); it != g_watchHeld.end();) if (it->second < now) it = g_watchHeld.erase(it); else ++it;
+        std::set<std::string> waiting;                      // the model is ahead of Radiant for these
+        for (const auto& op : g_retry) waiting.insert(GuidOfOp(op));
+        for (const auto& h : g_awaitFile) waiting.insert(GuidOfOp(h.op));
+        std::set<std::string> inHand; for (const auto& s : sel) inHand.insert(s.entityGuid);
+
+        const hooks::RadPtr world = hooks::WorldEntity();
+        const double t0 = NowMs();
+        std::vector<std::pair<std::string, EditWatch::Mark>> marks;
+        g_watch.Begin();
+        for (const auto& kv : entPtr)
+        {
+            const std::string& eg = kv.first;
+            const bool isWorld = kv.second == world, known = g_silent || captured.count(eg) || g_watchSkip.count(eg);
+            bool changed = false, blocked = !isWorld && (g_watchHeld.count(eg) || waiting.count(eg) || inHand.count(eg));
+            marks.clear(); g_captureSkip.clear();
+            auto look = [&](const std::string& g, const EditWatch::Mark& m)
+            {
+                const bool c = g_watch.Changed(g, m, g_watchNow);
+                if (known || g_watchSkip.count(g)) { g_watch.Accept(g, m); return; }
+                if (g_watchHeld.count(g) || waiting.count(g)) { if (isWorld) g_captureSkip.insert(g); else blocked = true; return; }
+                changed |= c; marks.push_back({ g, m });
+            };
+            if (!isWorld) look(eg, MarkOf(kv.second, true));
+            hooks::ForEachEntityBrush(kv.second, [&](hooks::RadPtr b)
+            {
+                const std::string bg = hooks::BrushGuid(b); if (!bg.empty()) look(bg, MarkOf(b, false));
+            });
+            if (!changed) continue;
+            const Entity* e = g_model.FindEntity(eg);
+            if (isWorld ? g_worldKeysPending : (!e || (g_reloadClassPending && NeedsReloadClass(e->classname)))) blocked = true;
+            if (blocked || NowMs() - t0 > 40) continue;    // looked at again on the next pass
+            const unsigned before = g_sentUpserts;
+            CaptureEntity(kv.second, {});
+            if (g_sentUpserts != before) { ++g_watchSent; LOG("sync: %s was changed by a tool, sent", eg.c_str()); }
+            for (const auto& m : marks) g_watch.Accept(m.first, m.second);
+        }
+        g_watch.End(); g_captureSkip.clear();
+        g_watchSkip.clear();
+    }
+
     void Capture(uint64_t now)
     {
         g_cs = CaptureStats();
@@ -513,6 +660,9 @@ namespace
             if (dt > g_cs.slowest) { g_cs.slowest = dt; const Entity* me = g_model.FindEntity(eg); g_cs.slowestClass = me ? me->classname : "?"; }
         }
         CaptureSelectedKeys(sel, entPtr, touchedOwners);
+        const double tW = NowMs();
+        WatchEdits(now, entPtr, touchedOwners, sel);
+        g_cs.watch = NowMs() - tW;
         g_cs.captured = NowMs() - tC;
         double tD = NowMs();
 
@@ -575,64 +725,26 @@ namespace
     // `current` enables the worldspawn cases that only apply to the scope Radiant is editing.
     bool MergeInto(Model& m, const RemoteOp& op, std::set<std::string>& touched, bool current)
     {
-        net::Reader r(op.payload);
-        switch (op.type)
+        std::set<std::string> now;
+        syncrepair::MergeContext cx; cx.worldGuids = &g_remoteWorldGuids; cx.localize = prefabs::Localize;
+        if (!syncrepair::Merge(m, op.type, op.payload, now, cx)) return false;
+        if (cx.worldKeysChanged && current) { g_worldKeysPending = true; LOG("sync: worldspawn keys updated from peer (applied on the next idle reload; Radiant's import ignores keys-only worldspawn blocks)"); }
+        const bool root = &m == RootModel();
+        if (root) ++g_rev; else if (current) NotePrefabChange(g_scopeKey, true);
+        if ((root || current) && !net::IsHost())
         {
-        case net::MSG_ENTITY_UPSERT:
-        {
-            std::string scope = r.str(); std::string guid = r.str(); uint32_t order = r.u32(); std::string header = prefabs::Localize(r.blob());
-            if (!r.ok || guid.empty()) return false;
-            if (ClassnameOfHeader(header) == "worldspawn")
+            const std::string pre = SentKey(root ? g_rootKey : g_scopeKey, "");
+            for (const auto& g : now)
             {
-                g_remoteWorldGuids.insert(guid);
-                Entity* w = WorldOf(m);
-                if (!w) return false;
-                std::string h = ReplaceGuid(header, w->guid);
-                if (h == w->header) return false;
-                w->header = h;
-                touched.insert(w->guid);                                 // SyntheticOps turns this into g_worldKeysPending
-                if (current) { g_worldKeysPending = true; LOG("sync: worldspawn keys updated from peer (applied on the next idle reload; Radiant's import ignores keys-only worldspawn blocks)"); }
-                return true;                                             // never a second worldspawn
+                const Entity* e = m.FindEntity(g);
+                if (e) { g_sent.Remote(pre + "e" + g, syncrepair::EntityHash(*e, prefabs::Delocalize)); continue; }
+                Entity* owner = nullptr; const Brush* b = m.FindBrush(g, &owner);
+                g_sent.Remote(pre + "b" + g, b ? syncrepair::BrushHash(*owner, *b) : 0);
+                if (!b) g_sent.Remote(pre + "e" + g, 0);
             }
-            Entity* e = m.FindEntity(guid);
-            if (e) { e->header = header; e->classname = ClassnameOfHeader(header); }
-            else
-            {
-                Entity ne; ne.guid = guid; ne.header = header; ne.classname = ClassnameOfHeader(header);
-                size_t at = order < m.entities.size() ? order : m.entities.size();
-                m.entities.insert(m.entities.begin() + at, ne);
-            }
-            touched.insert(guid);
-            return true;
         }
-        case net::MSG_BRUSH_UPSERT:
-        {
-            std::string scope = r.str(); std::string entGuid = r.str(); std::string guid = r.str(); std::string text = r.blob();
-            if (!r.ok || guid.empty()) return false;
-            Entity* w = WorldOf(m);
-            if (w && (entGuid == w->guid || g_remoteWorldGuids.count(entGuid))) entGuid = w->guid;
-            Entity* owner = nullptr;
-            Brush* b = m.FindBrush(guid, &owner);
-            if (b && owner && owner->guid == entGuid) { b->text = text; touched.insert(guid); return true; }
-            if (b) m.RemoveBrush(guid);
-            Entity* e = m.FindEntity(entGuid);
-            if (!e) { LOG("sync: brush %s for unknown entity %s ignored", guid.c_str(), entGuid.c_str()); return false; }
-            e->brushes.push_back(Brush{ guid, text });
-            touched.insert(guid);
-            return true;
-        }
-        case net::MSG_DELETE:
-        {
-            std::string scope = r.str(); uint8_t kind = r.u8(); std::string guid = r.str();
-            if (!r.ok) return false;
-            Entity* w = WorldOf(m);
-            if (kind == 0 && ((w && w->guid == guid) || g_remoteWorldGuids.count(guid))) { LOG("sync: ignoring delete of a worldspawn guid"); return false; }
-            if (kind == 0) m.RemoveEntity(guid); else m.RemoveBrush(guid);
-            touched.insert(guid);
-            return true;
-        }
-        default: return false;
-        }
+        touched.insert(now.begin(), now.end());
+        return true;
     }
 
     // GUIDs whose block differs between two models (entities by header, brushes by text/owner, plus removals)
@@ -1006,14 +1118,19 @@ namespace
         hooks::DeselectAll();
         if (!keep.empty()) hooks::SelectBrushes(keep);             // targets under the selection were deferred, so these survived
         g_applying = false;
+        g_watchSkip.insert(entities.begin(), entities.end());
+        g_watchSkip.insert(worldBrushes.begin(), worldBrushes.end());
         if (done)
         {
             g_applies += unsigned(done);
+            hooks::TellPlayTest();
             LOG("sync: %zu remote change(s) applied in place%s: %zu brush(es) removed, %zu world brush(es) and %zu entit%s (%zu alone) imported, %.0f ms (delete %.0f ms)",
                 done, deferred ? " (some deferred: target selected)" : "", del.size(), worldIn, entIn, entIn == 1 ? "y" : "ies", singles, NowMs() - t0, t1 - t0);
         }
         ops.clear();
     }
+
+    void WriteScopeFile(const std::string& key, Scope& s, bool reloadNeeded = true);   // below
 
     // Reload path: write the model to the file and let Radiant re-read it (also re-reads prefabs)
     void ApplyToRadiant(const char* why)
@@ -1026,6 +1143,13 @@ namespace
             if (now - lastNote > 5000) { lastNote = now; LOG("sync: reload path (%s) waits for the mouse button to be released", why); }
             return;
         }
+        // the reload reads the prefab files again: edits that are only in Radiant go into them first
+        for (const auto& u : std::map<std::string, Unsaved>(g_unsaved))
+        {
+            auto s = g_scopes.find(u.first);
+            if (s != g_scopes.end() && !g_scopeUnwritten.count(u.first)) WriteScopeFile(u.first, s->second, false);
+        }
+        if (!g_scopeUnwritten.empty()) { SetStatus("WAITING: NO BACKUP"); return; }
         // the user's file is replaced by the merged model: back it up first, a failed copy asks the user (posted)
         backup::Gate gate = backup::BeforeWriteLater(g_scopePath);
         if (gate == backup::Gate::Wait) { SetStatus("WAITING: NO BACKUP"); return; }
@@ -1070,7 +1194,7 @@ namespace
         return s;
     }
 
-    void WriteScopeFile(const std::string& key, Scope& s, bool reloadNeeded = true)
+    void WriteScopeFile(const std::string& key, Scope& s, bool reloadNeeded)
     {
         if (key == g_rootKey || s.path.empty()) return;          // the root file is written by the reload path only
         // only prefab files are rewritten while not being edited, any other map stays in memory
@@ -1081,13 +1205,15 @@ namespace
         fw::NoteSelfWriteBegin();
         bool ok = WriteFileAtomic(s.path, Serialize(s.model));
         fw::NoteSelfWriteEnd();
-        LOG("sync: scope '%s' %s %S%s", key.c_str(), ok ? "written to" : "COULD NOT write", s.path.c_str(), reloadNeeded ? "" : " (a wanted file: no reload, its entities are applied in place)");
+        LOG("sync: scope '%s' %s %S%s", key.c_str(), ok ? "written to" : "COULD NOT write", s.path.c_str(), reloadNeeded ? "" : " (no reload needed)");
         if (ok)
         {
             backup::NoteWritten(s.path);
+            auto un = g_unsaved.find(key); const bool own = un != g_unsaved.end() && !un->second.peer;
+            if (un != g_unsaved.end()) g_unsaved.erase(un);
             // one chat line per file per minute while a peer edits inside a prefab
             static std::map<std::string, uint64_t> told; uint64_t now = GetTickCount64();
-            if (now - told[key] >= 60000) { told[key] = now; presence::Notice("Team Create updated prefab " + key.substr(key.find_last_of('/') == std::string::npos ? 0 : key.find_last_of('/') + 1) + " on disk with another mapper's changes. Earlier versions: radiant\\teamcreate_backup."); }
+            if (now - told[key] >= 60000) { told[key] = now; presence::Notice("Team Create updated prefab " + key.substr(key.find_last_of('/') == std::string::npos ? 0 : key.find_last_of('/') + 1) + " on disk with " + (own ? "your" : "another mapper's") + " changes. Earlier versions: radiant\\teamcreate_backup."); }
         }
         if (ok && reloadNeeded) g_rootReloadPending = true;
     }
@@ -1098,7 +1224,9 @@ namespace
         // store under our own key so the same map in another folder lands in our root scope
         const std::string sk = (!IsPrefabKey(key) && SameScope(key, g_rootKey)) ? g_rootKey : key;
         Scope& s = ScopeFor(sk);
-        if (MergeInto(s.model, op, s.touched, false)) { ++g_recvOps; g_lastRemoteTick = GetTickCount64(); WriteScopeFile(sk, s); }
+        if (!MergeInto(s.model, op, s.touched, false)) return;
+        ++g_recvOps; g_lastRemoteTick = GetTickCount64();
+        if (IsPrefabKey(sk)) { NotePrefabChange(sk, true); g_scopeUnwritten[sk] = true; }   // written once per tick, not per object
     }
 
     std::string ScopeOfOp(const RemoteOp& op)
@@ -1116,6 +1244,79 @@ namespace
         return "";
     }
 
+    // One object of a scope as it is in `m` (gone = a delete), to the host
+    void SendKey(const std::string& scope, const Model& m, const std::string& key)
+    {
+        const std::string g = key.substr(1);
+        net::Writer w; w.str(scope);
+        if (key == "w")
+        {
+            for (const auto& e : m.entities) if (e.classname == "worldspawn") { w.str(e.guid); w.u32(0); w.blob(prefabs::Delocalize(e.header)); net::Send(net::MSG_ENTITY_UPSERT, w.buf); break; }
+            return;
+        }
+        if (key[0] == 'e')
+        {
+            const Entity* e = m.FindEntity(g);
+            NoteSent(scope, key, e ? syncrepair::EntityHash(*e, prefabs::Delocalize) : 0);
+            if (e) { w.str(g); w.u32(uint32_t(e - &m.entities[0])); w.blob(prefabs::Delocalize(e->header)); net::Send(net::MSG_ENTITY_UPSERT, w.buf); ++g_sentUpserts; return; }
+        }
+        else
+        {
+            for (const auto& e : m.entities) for (const auto& b : e.brushes)
+                if (b.guid == g)
+                {
+                    NoteSent(scope, key, syncrepair::BrushHash(e, b));
+                    w.str(e.guid); w.str(g); w.blob(b.text); net::Send(net::MSG_BRUSH_UPSERT, w.buf); ++g_sentUpserts;
+                    return;
+                }
+            NoteSent(scope, key, 0);
+        }
+        w.u8(key[0] == 'e' ? 0 : 1); w.str(g); net::Send(net::MSG_DELETE, w.buf); ++g_sentDeletes;
+    }
+
+    void Align();   // below
+
+    // The host's map arrives while this PC may hold edits nobody has seen (made before joining, or while the link was down).
+    // Edits of objects the host still has as they were are kept and sent, for anything both sides changed the host wins.
+    void JoinHostMap(const Model& host)
+    {
+        const Model base = g_model;
+        Align();                                                    // g_model = what Radiant has now
+        const uint64_t since = g_lastLinkTick > 60000 ? g_lastLinkTick - 60000 : 0;
+        syncrepair::JoinResult j = syncrepair::Join(base, g_model, host, g_sent.Unconfirmed(since), prefabs::Delocalize);
+        const syncrepair::Index theirs = syncrepair::BuildIndex(host, prefabs::Delocalize, true);
+        size_t changed = 0; for (const auto& k : j.send) if (theirs.count(k)) ++changed;
+        if (changed > 200 && changed * 4 > theirs.size())
+        {
+            // most of the map "edited" means the two files are written differently, not real work
+            LOG("sync: %zu of the host's %zu objects look edited here; taking the host's map as it is", changed, theirs.size());
+            j = syncrepair::Join(g_model, g_model, host, {}, prefabs::Delocalize);
+            j.lost.assign(changed, std::string());
+        }
+        const size_t unshared = net::ViewOnly() ? j.send.size() : 0;
+        if (unshared)
+        {
+            j = syncrepair::Join(g_model, g_model, host, {}, prefabs::Delocalize);
+            const bool saved = backup::SaveText(g_scopePath, Serialize(g_model));
+            presence::Notice("The host set you to view only: " + std::to_string(unshared) + " edit(s) you made before joining are not shared." + (saved ? " Your version of the map: radiant\\teamcreate_backup." : ""));
+        }
+        const Model mine = std::move(g_model);
+        g_model = std::move(j.merged);
+        g_sent.Reset(syncrepair::BuildIndex(host, prefabs::Delocalize)); ++g_rev;
+        if (!j.lost.empty())
+        {
+            const bool saved = backup::SaveText(g_scopePath, Serialize(mine));
+            LOG("sync: %zu object(s) changed here and on the host; the host's version is used, ours is %s", j.lost.size(), saved ? "in the backup folder" : "NOT backed up");
+            presence::Notice(std::to_string(j.lost.size()) + " object(s) you changed were also changed by the others. The host's version is used." + (saved ? " Your version of the map: radiant\\teamcreate_backup." : ""));
+        }
+        const std::set<std::string> touched = DiffGuids(mine, g_model);
+        LOG("sync: joined the host's map (%zu entities): %zu object(s) taken from the host, %zu of our edits sent", host.entities.size(), touched.size(), j.send.size());
+        std::deque<RemoteOp> ops = SyntheticOps(g_model, touched);
+        ApplyOpsInPlace(ops);
+        for (const auto& k : j.send) SendKey(g_rootKey, g_model, k);
+        if (!j.send.empty()) presence::Notice("Shared " + std::to_string(j.send.size()) + " edit(s) you made before the connection was up.");
+    }
+
     void HandleFullSync(const RemoteOp& op)
     {
         net::Reader r(op.payload);
@@ -1123,9 +1324,21 @@ namespace
         if (!r.ok) return;
         Model m; std::string err;
         if (!ParseMap(text, m, &err)) { LOG("sync: full sync parse failed: %s", err.c_str()); return; }
+        std::string lk = key; for (auto& c : lk) c = char(tolower(uint8_t(c)));
+        const bool checked = g_pc.asked.erase(lk) != 0;        // the prefab check asked for this file
+        if (checked && lk == g_scopeKey) return;               // entered meanwhile: compared object by object from now on
         if (SameScope(key, g_scopeKey))
         {
             g_awaitFullSync = false;
+            if (g_joinPending && !net::IsHost() && g_scopeKey == g_rootKey)
+            {
+                g_joinPending = false;
+                if (const Entity* theirs = WorldOf(m)) g_remoteWorldGuids.insert(theirs->guid);
+                JoinHostMap(m);
+                g_dirty = !g_retry.empty() || g_worldKeysPending || g_reloadClassPending;
+                g_lastRemoteTick = GetTickCount64(); ++g_recvOps;
+                return;
+            }
             std::set<std::string> touched = DiffGuids(g_model, m);
             if (touched.empty()) { LOG("sync: full sync for '%s' (%zu entities) identical to ours; nothing to apply", key.c_str(), m.entities.size()); return; }
             // the peer's worldspawn GUID may differ (Radiant regenerates it on paste): keep ours
@@ -1141,13 +1354,23 @@ namespace
             return;
         }
         if (!IsPrefabKey(key) && !SameScope(key, g_rootKey)) { NoteForeignRootScope(key, "full sync"); return; }
-        Scope& s = ScopeFor(key);
+        const bool root = SameScope(key, g_rootKey);          // the root map while this PC edits inside a prefab
+        Scope& s = ScopeFor(root ? g_rootKey : key);
+        if (root)
+        {
+            Entity* mine = WorldOf(s.model); Entity* theirs = WorldOf(m);
+            if (mine && theirs && mine->guid != theirs->guid) { g_remoteWorldGuids.insert(theirs->guid); theirs->header = ReplaceGuid(theirs->header, mine->guid); theirs->guid = mine->guid; }
+            g_joinPending = false; ++g_rev;
+            if (!net::IsHost()) g_sent.Reset(syncrepair::BuildIndex(m, prefabs::Delocalize));
+        }
         std::set<std::string> touched = DiffGuids(s.model, m);
-        if (touched.empty()) { LOG("sync: full sync for '%s' matches our copy", key.c_str()); return; }
+        if (touched.empty() && !checked) { LOG("sync: full sync for '%s' matches our copy", key.c_str()); return; }
+        if (g_unsaved.count(lk) && !root) backup::SaveText(s.path, Serialize(s.model));   // edits here that never were in the file
         s.model = m;
         for (const auto& g : touched) s.touched.insert(g);
         LOG("sync: full sync for '%s' stored (%zu object(s) differ)", key.c_str(), touched.size());
-        std::string lk = key; for (auto& c : lk) c = char(tolower(uint8_t(c)));
+        if (checked) { g_lastRemoteTick = GetTickCount64(); g_pc.todo = true; }
+        { auto u = g_unsaved.find(lk); if (u != g_unsaved.end()) ++u->second.rev; }
         WriteScopeFile(key, s, g_wanted.count(lk) == 0);       // a file we asked for: held entities import it
     }
 
@@ -1157,6 +1380,218 @@ namespace
         net::Writer w; w.str(key); w.blob(text);
         net::SendTo(peerId, net::MSG_FULL_SYNC, w.buf);
         LOG("sync: full '%s' (%zu bytes) sent to peer %u", key.c_str(), text.size(), peerId);
+    }
+
+    // ---- prefab check ----
+    // The file Radiant reads for a prefab, without PathOfKey's side effect
+    std::wstring PrefabFile(const std::string& key) { return prefabs::IsMirrored(key) ? prefabs::MirrorPath(key) : RealPathOfKey(key); }
+
+    prefabscan::State PrefabInfo(const std::string& key, prefabscan::Info& out)
+    {
+        if (const Model* m = UnsavedModel(key))
+        {
+            Unsaved& u = g_unsaved[key];
+            if (u.infoRev != u.rev) { u.info = prefabscan::Of(*m); u.infoRev = u.rev; }
+            out = u.info; return prefabscan::State::Ready;
+        }
+        return prefabscan::Look(PrefabFile(key), out);
+    }
+
+    // Host: every prefab the map places, nested ones included. False = some files are still being read
+    bool BuildPrefabList(std::vector<syncrepair::PrefabRow>& rows)
+    {
+        const Model* root = RootModel(); if (!root) return false;
+        if (g_pc.rootRev != g_rev) { g_pc.rootRefs = prefabscan::RefsOf(*root); g_pc.rootRev = g_rev; }
+        std::vector<std::string> todo = g_pc.rootRefs; std::set<std::string> seen; bool complete = true;
+        while (!todo.empty())
+        {
+            const std::string key = todo.back(); todo.pop_back();
+            if (!seen.insert(key).second) continue;
+            prefabscan::Info i; const prefabscan::State s = PrefabInfo(key, i);
+            if (s == prefabscan::State::Pending) { complete = false; continue; }
+            syncrepair::PrefabRow r; r.key = key; r.objects = i.objects; r.hash = i.hash;
+            r.flags = s == prefabscan::State::Missing ? syncrepair::kPrefabMissing : i.nameless ? syncrepair::kPrefabNameless : 0;
+            rows.push_back(r);
+            todo.insert(todo.end(), i.refs.begin(), i.refs.end());
+        }
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
+        return complete;
+    }
+
+    void SendPrefabList(uint64_t now)
+    {
+        if (!Cfg().syncCheck || !Cfg().syncPrefabs || !net::IsHost() || now - g_pc.tryTick < (g_pc.force ? 1000u : 5000u) || net::PeerAddresses().empty()) return;
+        g_pc.tryTick = now;
+        std::vector<syncrepair::PrefabRow> rows;
+        if (!BuildPrefabList(rows)) return;
+        const bool same = rows.size() == g_pc.sent.size() && std::equal(rows.begin(), rows.end(), g_pc.sent.begin(),
+            [](const auto& a, const auto& b) { return a.key == b.key && a.hash == b.hash && a.flags == b.flags; });
+        if (rows.empty() || (same && !g_pc.force && now - g_pc.sentTick < 30000)) { if (rows.empty()) g_pc.sent.clear(); return; }
+        g_pc.sent = rows; g_pc.sentTick = now; g_pc.force = false;
+        net::Send(net::MSG_SYNC_PREFABS, syncrepair::WritePrefabList(g_rootKey, rows));
+    }
+
+    void HandlePrefabList(const RemoteOp& op, uint64_t now)
+    {
+        if (!Cfg().syncCheck || !Cfg().syncPrefabs || net::IsHost() || op.from != net::kHostPeerId) return;
+        std::string scope; std::vector<syncrepair::PrefabRow> rows;
+        if (!syncrepair::ReadPrefabList(op.payload, scope, rows) || !SameScope(scope, g_rootKey)) return;
+        g_pc.host.swap(rows); g_pc.hostTick = now; g_pc.todo = true;
+    }
+
+    void RequestPrefabs(const std::vector<std::string>& keys, uint64_t now)
+    {
+        for (size_t at = 0; at < keys.size(); at += 500)
+        {
+            const size_t n = std::min<size_t>(500, keys.size() - at);
+            net::Writer w; w.u16(uint16_t(n));
+            for (size_t i = 0; i < n; ++i) { w.str(keys[at + i]); g_pc.asked[keys[at + i]] = now; }
+            net::Send(net::MSG_FILE_REQUEST, w.buf);
+        }
+        g_pc.fetched += keys.size();
+        if (!keys.empty()) LOG("sync: %zu prefab(s) differ from the host's, getting them: %s%s", keys.size(), keys[0].c_str(), keys.size() > 1 ? ", ..." : "");
+    }
+
+    // Prefabs that already differed when this PC joined: the user's own files, so the user decides
+    void AskPrefabs(const std::vector<std::string>& keys)
+    {
+        g_pc.asking = true;
+        LOG("sync: %zu prefab(s) of this PC differ from the host's, asking the user: %s%s", keys.size(), keys[0].c_str(), keys.size() > 1 ? ", ..." : "");
+        mt::Post([keys, root = g_rootKey]
+        {
+            std::wstring text = keys.size() == 1 ? L"A prefab of this map is not the same as the host's:\n\n" : std::to_wstring(keys.size()) + L" prefabs of this map are not the same as the host's:\n\n";
+            for (size_t i = 0; i < keys.size() && i < 12; ++i) text += Widen(keys[i]) + L"\n";
+            if (keys.size() > 12) text += L"and " + std::to_wstring(keys.size() - 12) + L" more\n";
+            text += L"\nUse the host's?\n\nYes: your files are replaced, copies of them go to radiant\\teamcreate_backup.\nNo: your files stay, and you see something else than the others.";
+            const bool yes = MessageBoxW(mt::MainWindow(), text.c_str(), L"Team Create", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES;
+            g_pc.asking = false;
+            if (root != g_rootKey) return;                  // another map was opened meanwhile
+            for (const auto& k : keys) (yes ? g_pc.approved : g_pc.declined).insert(k);
+            g_pc.todo = true;
+            LOG("sync: the user %s", yes ? "takes the host's prefabs" : "keeps their own prefabs");
+        });
+    }
+
+    // Client: compare the host's list with the files here
+    void TickPrefabCheck(uint64_t now)
+    {
+        if (!g_pc.todo || g_pc.asking || g_awaitFullSync || g_joinPending || !g_scopeUnwritten.empty()) return;
+        std::vector<std::string> get, ask; bool pending = false;
+        for (const auto& row : g_pc.host)
+        {
+            const std::string& key = row.key;
+            if (row.flags || g_pc.declined.count(key) || g_wanted.count(key)) continue;
+            auto edited = g_pc.changed.find(key);
+            if (!net::ViewOnly() && edited != g_pc.changed.end() && edited->second >= g_pc.hostTick) continue;    // the host sends a newer list
+            auto asked = g_pc.asked.find(key);
+            if (asked != g_pc.asked.end() && now - asked->second < 30000) continue;
+            prefabscan::Info mine; const prefabscan::State s = PrefabInfo(key, mine);
+            if (s == prefabscan::State::Pending) { pending = true; continue; }
+            if (s == prefabscan::State::Ready && mine.hash == row.hash) { g_pc.shared[key] = mine.hash; continue; }
+            auto shared = g_pc.shared.find(key);
+            // edited together this session, or untouched since it last was the host's: nothing of the user's own is in it
+            const bool ours = s == prefabscan::State::Missing || shared != g_pc.shared.end() || Cfg().syncPrefabs > 1 || prefabs::IsMirrored(key) || g_pc.approved.count(key);
+            if (!ours) { ask.push_back(key); continue; }
+            if (key == g_scopeKey)
+            {
+                if (mine.nameless || g_pc.renamed.count(key) || QueryOpen(key, now)) continue;   // compared as a file after leaving
+                g_queries[key] = now;
+                net::Send(net::MSG_SYNC_QUERY, syncrepair::WriteFullQuery(key, syncrepair::BuildIndex(g_model, prefabs::Delocalize)));
+                continue;
+            }
+            if (!g_tries.Allow("file|" + key, row.hash)) { static std::string told; if (told != key) { told = key; LOG("sync: prefab '%s' still differs from the host's after three rounds and is left alone", key.c_str()); } continue; }
+            if (s == prefabscan::State::Missing) PathOfKey(key);     // on a temporary map a new prefab goes to the mirror
+            get.push_back(key);
+        }
+        g_pc.todo = pending;
+        if (pending) return;                                // one question and one request for all of them
+        RequestPrefabs(get, now);
+        if (!ask.empty()) AskPrefabs(ask);
+    }
+
+    // ---- check with the host ----
+    void SendDigest(uint64_t now)
+    {
+        if (!Cfg().syncCheck || !net::IsHost() || now - g_digestTick < 5000 || (g_rev == g_digestRev && now - g_digestTick < 30000)) return;
+        const Model* root = RootModel();
+        if (!root || net::PeerAddresses().empty()) return;
+        g_digestTick = now; g_digestRev = g_rev;
+        const double t0 = NowMs();
+        const syncrepair::Digest d = syncrepair::MakeDigest(syncrepair::BuildIndex(*root, prefabs::Delocalize));
+        net::Send(net::MSG_SYNC_DIGEST, syncrepair::WriteDigest(g_rootKey, d));
+        if (NowMs() - t0 > 50) LOG("sync: check of %u objects took %.0f ms", d.objects, NowMs() - t0);
+    }
+
+    void HandleDigest(const RemoteOp& op, uint64_t now)
+    {
+        if (net::ViewOnly() && &op != &g_lastDigest) g_lastDigest = op;
+        if (!Cfg().syncCheck || net::IsHost() || op.from != net::kHostPeerId || g_awaitFullSync || g_joinPending) return;
+        if (QueryOpen(g_rootKey, now)) return;
+        std::string scope; syncrepair::Digest d; const Model* root = RootModel();
+        if (!root || !syncrepair::ReadDigest(op.payload, scope, d) || !SameScope(scope, g_rootKey)) return;
+        const std::vector<uint8_t> q = syncrepair::WriteQuery(g_rootKey, syncrepair::BuildIndex(*root, prefabs::Delocalize), d);
+        if (q.empty()) { g_viewerTick = 0; return; }
+        g_queries[g_rootKey] = now;
+        net::Send(net::MSG_SYNC_QUERY, q);
+    }
+
+    void HandleQuery(const RemoteOp& op)
+    {
+        if (!net::IsHost()) return;
+        std::string scope = ScopeOfOp(op); Model file; const Model* m = nullptr;
+        if (IsPrefabKey(scope)) { m = UnsavedModel(scope); if (!m && LoadModelFromDisk(PrefabFile(scope), file)) m = &file; }
+        else if (SameScope(scope, g_rootKey)) { scope = g_rootKey; m = RootModel(); }
+        if (!m) return;
+        const std::vector<uint8_t> a = syncrepair::AnswerQuery(op.payload, scope, *m, prefabs::Delocalize);
+        if (!a.empty()) net::SendTo(op.from, net::MSG_SYNC_REPAIR, a);
+    }
+
+    // `merge` takes an op the way a peer's edit is taken
+    void HandleRepair(const RemoteOp& op, const std::function<void(const RemoteOp&)>& merge)
+    {
+        if (net::IsHost() || op.from != net::kHostPeerId || g_awaitFullSync) return;
+        std::string scope, worldGuid; std::vector<syncrepair::RepairItem> items;
+        if (!syncrepair::ReadRepair(op.payload, scope, worldGuid, items)) return;
+        if (!IsPrefabKey(scope) && SameScope(scope, g_rootKey)) scope = g_rootKey;
+        // a prefab is compared object by object only while it is being edited
+        Model* root = scope == g_rootKey ? RootModel() : scope == g_scopeKey ? &g_model : nullptr;
+        auto open = g_queries.find(scope);
+        if (!root || open == g_queries.end()) return;
+        const uint64_t asked = open->second; g_queries.erase(open);
+        const Entity* w = WorldOf(*root);
+        if (!worldGuid.empty() && !(w && w->guid == worldGuid)) g_remoteWorldGuids.insert(worldGuid);
+        // objects in somebody's hands wait for a later check
+        std::set<std::string> busy = presence::HeldByPeers();
+        std::vector<hooks::SelectedBrush> sel; hooks::GetSelection(sel);
+        for (const auto& b : sel) { busy.insert(b.brushGuid); if (!IsWorldGuid(b.entityGuid)) busy.insert(b.entityGuid); }
+        std::unordered_map<std::string, uint64_t> mine;
+        for (const auto& kv : syncrepair::BuildIndex(*root, prefabs::Delocalize)) mine.emplace(kv.first, kv.second.hash);
+        size_t taken = 0, sent = 0, given = 0;
+        for (const auto& it : items)
+        {
+            if (busy.count(it.key.substr(1)) || g_sent.TouchedSince(SentKey(scope, it.key), asked)) continue;
+            auto have = mine.find(it.key);
+            if (!it.type)
+            {
+                if (have == mine.end()) continue;
+                if (!g_tries.Allow(SentKey(scope, it.key), have->second)) { ++given; continue; }
+                if (net::ViewOnly())
+                {
+                    net::Writer d; d.str(scope); d.u8(it.key[0] == 'e' ? 0 : 1); d.str(it.key.substr(1));
+                    merge(RemoteOp{ net::MSG_DELETE, d.buf, op.from }); ++taken;
+                    continue;
+                }
+                SendKey(scope, *root, it.key); ++sent;
+                continue;
+            }
+            if (have != mine.end() && have->second == it.hash) continue;
+            if (!g_tries.Allow(SentKey(scope, it.key), it.hash)) { ++given; continue; }
+            merge(RemoteOp{ it.type, it.payload, op.from }); ++taken;
+        }
+        g_repaired += taken; g_resent += sent;
+        if (taken || sent) LOG("sync: check of '%s' with the host: %zu object(s) differed and were taken from it, %zu it lacked were sent again", scope.c_str(), taken, sent);
+        static size_t lastGiven = 0;
+        if (given != lastGiven) { lastGiven = given; if (given) LOG("sync: check with the host: %zu object(s) still differ after three rounds and are left alone", given); }
     }
 
     // ---- wanted prefab files ------------------------------------------------------------------
@@ -1212,6 +1647,23 @@ namespace
     }
 }
 
+namespace
+{
+    void Align()
+    {
+        g_alignPending = false;
+        const bool prefab = IsPrefabKey(g_scopeKey), modified = prefab && rp::host->IsMapModified(rp::self);
+        const uint64_t before = prefab ? prefabscan::Of(g_model).hash : 0;
+        g_silent = true;
+        Capture(GetTickCount64());
+        g_silent = false;
+        ++g_rev;
+        if (!prefab || prefabscan::Of(g_model).hash == before) return;
+        g_pc.renamed.insert(g_scopeKey);
+        if (modified) NotePrefabChange(g_scopeKey, false);  // edited here, not saved, nobody knows
+    }
+}
+
 namespace mapsync
 {
     void Init() { LOG("sync: %s", Cfg().syncEnabled ? "enabled" : "disabled"); }
@@ -1219,6 +1671,9 @@ namespace mapsync
     void OnMapLoaded(const std::wstring& fullPath)
     {
         g_ready = false;
+        if (ScopeKey(fullPath) != g_rootKey) { g_sent.Clear(); g_tries.Clear(); const bool asking = g_pc.asking; g_pc = PrefabCheck(); g_pc.asking = asking; }
+        g_queries.clear(); ++g_rev;
+        g_unsaved.clear(); g_pc.renamed.clear(); g_watch.Clear(); g_watchSkip.clear();   // Radiant has read every file again
         g_rootPath = fullPath; g_rootKey = ScopeKey(fullPath);
         g_scopePath = fullPath; g_scopeKey = g_rootKey; g_depth = 0;
         g_scopes.clear(); g_scopeUnwritten.clear(); g_retry.clear(); g_rootReloadPending = false; g_worldKeysPending = false; g_reloadClassPending = false;
@@ -1241,22 +1696,20 @@ namespace mapsync
 
     // Radiant is the truth for the current scope (edits made before the session, or before the scope was shared):
     // every entity is re-read through Radiant's writer without broadcasting.
-    void AlignScope()
-    {
-        g_alignPending = false;
-        g_silent = true;
-        Capture(GetTickCount64());
-        g_silent = false;
-    }
+    void AlignScope() { Align(); }
 
     void BeforeScopeChange()
     {
-        // outside a session nothing reads the model, nothing to commit
-        if (!g_ready || !Cfg().syncEnabled || !net::IsConnected()) return;
+        if (!g_ready || !Cfg().syncEnabled) return;
+        // outside a session only unsaved prefab edits are remembered, a later session shares them
+        const bool live = net::IsConnected();
+        if (!live && !(g_depth > 0 && rp::host->IsMapModified(rp::self))) return;
         // commit the selection (selected brushes are unlinked): deselect, capture, re-select
         std::vector<hooks::RadPtr> keep = hooks::SelectedBrushPtrs();
         if (!keep.empty()) hooks::DeselectAll();
-        Capture(GetTickCount64());
+        g_watchNow = true;
+        if (live) Capture(GetTickCount64()); else Align();
+        g_watchNow = false;
         if (!keep.empty()) hooks::SelectBrushes(keep);
     }
 
@@ -1271,6 +1724,9 @@ namespace mapsync
             old.model = g_model; old.path = g_scopePath; old.fromDisk = false;
             for (const auto& op : g_retry) { std::string g = GuidOfOp(op); if (!g.empty()) old.touched.insert(g); }
             g_retry.clear();
+            // another mapper's edits must not depend on this user saving the prefab
+            auto u = g_unsaved.find(g_scopeKey);
+            if (u != g_unsaved.end() && u->second.peer) g_scopeUnwritten.emplace(g_scopeKey, false);
         }
         // load the new one
         std::set<std::string> touched; bool fromDisk;
@@ -1279,8 +1735,8 @@ namespace mapsync
             g_model = s.model; touched = s.touched; fromDisk = s.fromDisk;
             g_scopes.erase(key);
         }
-        g_scopeKey = key; g_scopePath = fullPath; g_depth = depth;
-        g_prevSelected.clear(); g_writerSkips.clear(); g_liveKeys.clear();
+        g_scopeKey = key; g_scopePath = fullPath; g_depth = depth; g_pc.todo = !net::IsHost();
+        g_prevSelected.clear(); g_writerSkips.clear(); g_liveKeys.clear(); g_watch.Clear(); g_watchSkip.clear();
         LOG("sync: scope now '%s' (depth %d, model %s, %zu entities, %zu object(s) changed remotely meanwhile)", key.c_str(), depth, fromDisk ? "from disk" : "from this session", g_model.entities.size(), touched.size());
         // remote changes that arrived meanwhile: the model is the truth for them
         if (!touched.empty())
@@ -1294,7 +1750,7 @@ namespace mapsync
         if (g_depth == 0 && g_rootReloadPending) LOG("sync: prefab files changed while you were inside a prefab; the map reloads when you are idle");
     }
 
-    void OnScopeSaved() { /* the user saved the prefab file: the model already matches Radiant */ }
+    void OnScopeSaved() { g_unsaved.erase(g_scopeKey); g_pc.changed[g_scopeKey] = GetTickCount64(); }
 
     void Tick()
     {
@@ -1332,7 +1788,7 @@ namespace mapsync
                 auto done = g_tempDone; g_tempKey.clear(); g_tempPath.clear(); g_tempDone = nullptr;
                 if (done) done(ok);
             }
-            SetStatus("SYNC OFF: DIFFERENT MAP");
+            SetStatus(presence::OpeningHostMap().empty() ? "SYNC OFF: DIFFERENT MAP" : "WAITING FOR THE MAP");
             return;
         }
         if (g_alignPending) AlignScope();
@@ -1341,21 +1797,29 @@ namespace mapsync
         std::deque<RemoteOp> ops;
         { std::lock_guard<std::mutex> lock(g_mutex); ops.swap(g_pending); }
         std::deque<RemoteOp> apply;
-        for (const auto& op : ops)
+        auto merge = [&](const RemoteOp& op)
         {
-            if (op.type == net::MSG_FULL_SYNC) { HandleFullSync(op); continue; }
             std::vector<std::string> missing = MissingPrefabsOf(op);
             std::string scope = ScopeOfOp(op);
-            if (SameScope(scope, g_scopeKey))
-            {
-                std::set<std::string> touched;
-                if (MergeInto(g_model, op, touched, true))
-                {
-                    if (missing.empty()) apply.push_back(op); else g_awaitFile.push_back(HeldOp{ op, missing });
-                    g_dirty = true; g_lastRemoteTick = now; ++g_recvOps;
-                }
-            }
-            else MergeOffline(scope, op);
+            if (!SameScope(scope, g_scopeKey)) { MergeOffline(scope, op); return; }
+            std::set<std::string> touched;
+            if (!MergeInto(g_model, op, touched, true)) return;
+            if (missing.empty()) apply.push_back(op); else g_awaitFile.push_back(HeldOp{ op, missing });
+            g_dirty = true; g_lastRemoteTick = now; ++g_recvOps;
+        };
+        for (const auto& op : ops)
+        {
+            if (op.type == net::MSG_FULL_SYNC) HandleFullSync(op);
+            else if (op.type == net::MSG_SYNC_DIGEST) HandleDigest(op, now);
+            else if (op.type == net::MSG_SYNC_QUERY) HandleQuery(op);
+            else if (op.type == net::MSG_SYNC_REPAIR) HandleRepair(op, merge);
+            else if (op.type == net::MSG_SYNC_PREFABS) HandlePrefabList(op, now);
+            else merge(op);
+        }
+        {
+            std::vector<std::function<void()>> jobs;
+            { std::lock_guard<std::mutex> lock(g_mutex); jobs.swap(g_jobs); }
+            for (const auto& job : jobs) job();
         }
         TickWantedFiles(now);
         if (!g_awaitFile.empty()) ReleaseHeldOps(apply);
@@ -1366,14 +1830,22 @@ namespace mapsync
         std::vector<hooks::SelectedBrush> sel; hooks::GetSelection(sel);
         if (g_awaitFullSync)
         {
-            if (now - g_awaitSince < 10000) { SetStatus("WAITING FOR HOST"); return; }
-            g_awaitFullSync = false; LOG("sync: no full sync from the host within 10 s; sharing local state anyway");
+            // older hosts send nothing to a client that joined without a map, so it asks once
+            if (!g_awaitAsked && now - g_awaitSince >= 10000)
+            {
+                g_awaitAsked = true; net::Writer w; w.str(g_rootKey); net::Send(net::MSG_MAP_REQUEST, w.buf);
+                LOG("sync: no full sync from the host within 10 s; asked for it");
+            }
+            if (now - g_awaitSince < 20000) { SetStatus("WAITING FOR HOST"); return; }
+            g_awaitFullSync = false; LOG("sync: no full sync from the host within 20 s; sharing local state anyway");
         }
+        g_lastLinkTick = now;
         if (!g_scopeUnwritten.empty())
         {
             auto waiting = std::move(g_scopeUnwritten); g_scopeUnwritten.clear();
             for (const auto& w : waiting) { auto it = g_scopes.find(w.first); if (it != g_scopes.end()) WriteScopeFile(w.first, it->second, w.second); }
         }
+        TickPrefabCheck(now);
         bool idle = now - g_lastRemoteTick >= Cfg().syncApplyDelayMs && sel.empty();
         bool quiet = now - g_lastRemoteTick >= 3000 && sel.empty();     // a reload is expensive: wait longer after prefab edits
         if (g_depth == 0 && ((idle && g_dirty) || (quiet && g_rootReloadPending))) { ApplyToRadiant(g_rootReloadPending ? "prefab files changed" : g_worldKeysPending ? "worldspawn keys" : g_reloadClassPending ? "an entity needs Radiant's load path" : "deferred changes"); return; }
@@ -1381,6 +1853,9 @@ namespace mapsync
         LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
         Capture(now);
         QueryPerformanceCounter(&t1);
+        SendDigest(now);
+        SendPrefabList(now);
+        if (net::ViewOnly() && g_viewerTick && now - g_viewerTick >= 1500 && !g_lastDigest.payload.empty()) { g_viewerTick = now; HandleDigest(g_lastDigest, now); }
         double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(f.QuadPart);
         if (ms > g_maxCaptureMs) g_maxCaptureMs = ms;
         static uint64_t lastPerfLog = 0;
@@ -1395,8 +1870,8 @@ namespace mapsync
         {
             lastPerfLog = now;
             size_t brushes = 0; for (const auto& e : g_model.entities) brushes += e.brushes.size();
-            LOG("sync: capture pass took %.0f ms (%zu entities, %zu brushes in the model); max %.0f ms; walk %.0f sel %.0f captured %zu in %.0f (slowest %.0f ms, %s) dead %.0f", ms, g_model.entities.size(), brushes, g_maxCaptureMs,
-                g_cs.walk, g_cs.sel, g_cs.nCaptured, g_cs.captured, g_cs.slowest, g_cs.slowestClass.c_str(), g_cs.dead);
+            LOG("sync: capture pass took %.0f ms (%zu entities, %zu brushes in the model); max %.0f ms; walk %.0f watch %.0f sel %.0f captured %zu in %.0f (slowest %.0f ms, %s) dead %.0f", ms, g_model.entities.size(), brushes, g_maxCaptureMs,
+                g_cs.walk, g_cs.watch, g_cs.sel, g_cs.nCaptured, g_cs.captured, g_cs.slowest, g_cs.slowestClass.c_str(), g_cs.dead);
         }
         char buf[160];
         char held[48] = "";
@@ -1423,25 +1898,47 @@ namespace mapsync
     {
         // Radiant's saves during the session overwrite the map with no copy: keep the pre-session version (not for a temporary copy)
         if (!TempSession()) backup::Snapshot(hooks::CurrentMapPath());
-        if (host && g_ready && g_alignPending) AlignScope();     // before any full sync is built
-        g_awaitFullSync = !host;
+        if (host && g_ready && Cfg().syncEnabled) AlignScope();   // unsaved edits go into the full map peers get
+        g_tries.Clear(); g_queries.clear(); g_pc.asked.clear(); g_pc.todo = false; g_pc.force = true; g_digestRev = ~0ull; g_repaired = g_resent = 0;
+        g_joinPending = !host;
+        g_awaitFullSync = !host; g_awaitAsked = false;
+        g_viewerTick = 0; g_lastDigest = RemoteOp{};
         g_awaitSince = GetTickCount64();
     }
 
     void OnMessage(const net::Message& m)
     {
-        if (m.type < net::MSG_ENTITY_UPSERT || m.type > net::MSG_FULL_SYNC) return;
+        if ((m.type < net::MSG_ENTITY_UPSERT || m.type > net::MSG_FULL_SYNC) && (m.type < net::MSG_SYNC_DIGEST || m.type > net::MSG_SYNC_PREFABS)) return;
         if (m.from == net::LocalPeerId()) return;
         std::lock_guard<std::mutex> lock(g_mutex);
         g_pending.push_back(RemoteOp{ m.type, m.payload, m.from });
     }
 
+    void RunOnTick(std::function<void()> job) { std::lock_guard<std::mutex> lock(g_mutex); g_jobs.push_back(std::move(job)); }
+
     void OnPeerJoined(uint32_t peerId)
     {
         if (!net::IsHost() || !Cfg().syncEnabled || !g_ready) return;
-        // a slightly stale full sync is corrected by the deltas
-        if (g_depth > 0) { auto it = g_scopes.find(g_rootKey); if (it != g_scopes.end()) SendFullSync(peerId, g_rootKey, it->second.model); }
-        SendFullSync(peerId, g_scopeKey, g_model);
+        RunOnTick([peerId]
+        {
+            // a slightly stale full sync is corrected by the deltas and the next check
+            if (g_depth > 0) { auto it = g_scopes.find(g_rootKey); if (it != g_scopes.end()) SendFullSync(peerId, g_rootKey, it->second.model); }
+            SendFullSync(peerId, g_scopeKey, g_model);
+            g_digestRev = ~0ull; g_pc.force = true;
+        });
+    }
+
+    // "TeamCreate check": the state of the comparison with the host
+    std::string CheckCommand()
+    {
+        const Model* root = RootModel();
+        if (!g_ready || !root) return "no map";
+        const syncrepair::Digest d = syncrepair::MakeDigest(syncrepair::BuildIndex(*root, prefabs::Delocalize));
+        uint64_t all = 0; for (uint64_t v : d.sum) all = all * 31 + v;
+        const size_t rows = net::IsHost() ? g_pc.sent.size() : g_pc.host.size();
+        char buf[420]; _snprintf_s(buf, _TRUNCATE, "map=%s objects=%u hash=%016llx repaired=%zu resent=%zu waiting=%zu prefabs=%zu equal=%zu fetched=%zu unsaved=%zu kept=%zu tool_edits=%u watch_ms=%.1f walk_ms=%.1f",
+            g_rootKey.c_str(), d.objects, (unsigned long long)all, g_repaired, g_resent, g_queries.size(), rows, g_pc.shared.size(), g_pc.fetched, g_unsaved.size(), g_pc.declined.size(), g_watchSent, g_cs.watch, g_cs.walk);
+        return buf;
     }
 
     std::string Status() { std::lock_guard<std::mutex> lock(g_mutex); return g_status; }
@@ -1481,13 +1978,13 @@ namespace mapsync
         std::string rootText;
         if (g_depth > 0) { auto it = g_scopes.find(g_rootKey); if (it != g_scopes.end()) rootText = Serialize(it->second.model); }
         else rootText = Serialize(g_model);
-        return prefabs::Inventory(rootText);
+        return prefabs::Inventory(rootText, [](const std::string& key) { const Model* m = UnsavedModel(key); return m ? Serialize(*m) : std::string(); });
     }
-    void SendPrefabFile(uint32_t peerId, const std::string& key)
+    void SendPrefabFile(uint32_t peerId, const std::string& key) { RunOnTick([peerId, key] { SendPrefabFileNow(peerId, key); }); }
+    void SendPrefabFileNow(uint32_t peerId, const std::string& key)
     {
         std::string text;
-        if (key == g_scopeKey) text = Serialize(g_model);
-        else { auto it = g_scopes.find(key); if (it != g_scopes.end()) text = Serialize(it->second.model); }
+        if (const Model* m = UnsavedModel(key)) text = Serialize(*m);
         if (text.empty()) { std::wstring p = PathOfKey(key); if (p.empty() || !prefabs::ReadBytes(p, text)) { LOG("sync: peer %u asked for '%s' but there is no such file here", peerId, key.c_str()); return; } }
         text = prefabs::Delocalize(text);
         net::Writer w; w.str(key); w.blob(text);
@@ -1498,6 +1995,7 @@ namespace mapsync
     {
         g_ready = false; g_rootKey.clear(); g_scopeKey.clear(); g_rootPath.clear(); g_scopePath.clear(); g_depth = 0;
         g_scopes.clear(); g_retry.clear(); g_model = Model(); g_wanted.clear(); g_awaitFile.clear();
+        g_unsaved.clear(); g_watch.Clear(); g_watchSkip.clear(); g_queries.clear(); g_pc.host.clear(); g_pc.todo = false;
         { std::lock_guard<std::mutex> lock(g_mutex); g_pending.clear(); }
         SetWarning("");
         LOG("sync: no root map (empty map); waiting for the next load");

@@ -15,6 +15,7 @@
 #include "assets.h"
 #include "net.h"
 #include "zonesync.h"
+#include "saveddownloads.h"
 
 #pragma comment(lib, "comdlg32.lib")
 
@@ -22,13 +23,19 @@ namespace
 {
     void* g_root = nullptr;
     void* g_radioHost = nullptr; void* g_radioJoin = nullptr;
-    void* g_addr = nullptr; void* g_port = nullptr; void* g_name = nullptr;
+    void* g_addr = nullptr; void* g_port = nullptr; void* g_name = nullptr; void* g_password = nullptr;
     void* g_hideIp = nullptr; bool g_lastHideIp = true;
     void* g_syncSaves = nullptr; bool g_lastSyncSaves = false;
     void* g_syncLights = nullptr; bool g_lastSyncLights = false;
     void* g_btnStart = nullptr; void* g_status = nullptr;
     void* g_peers = nullptr; void* g_hint = nullptr; void* g_chatLog = nullptr; void* g_chatEdit = nullptr; void* g_btnSend = nullptr;
     void* g_filter = nullptr;
+    void* g_ask = nullptr; bool g_lastAsk = false;
+    // hosting: joiners at the door (Let in, View only, Refuse) and mappers in the session (View only, Remove)
+    struct Row { void* label = nullptr; void* button[3] = {}; std::string key, html; uint32_t id = 0; bool shown = false, watching = false; };
+    constexpr int kDoorRows = 4, kPeerRows = 12;
+    Row g_door[kDoorRows], g_mapper[kPeerRows];
+    Row g_saved;                         // no session: the size of the saved downloads, Clear
     // player colour: one label (dot + hex code) that opens Radiant's colour picker
     void* g_colorButton = nullptr;
     uint32_t g_colorShown = 0;           // colour the label was last drawn for (0 = never)
@@ -82,7 +89,8 @@ namespace
     // clicks are queued and handled from the idle tick (outside Qt's event delivery)
     bool OnEvent(void* w, int type)
     {
-        if (type == 3 /* MouseButtonRelease */ && (w == g_btnStart || w == g_btnSend) && qt::IsDown(w) && qt::CursorInside(w))
+        const bool button = w != g_chatEdit && w != g_colorButton;
+        if (type == 3 /* MouseButtonRelease */ && button && qt::IsDown(w) && qt::CursorInside(w))
             g_pendingClick = w;
         if (type == 2 /* MouseButtonPress: a QLabel ignores it, but the filter sees it first */ && w == g_colorButton)
             g_pendingClick = w;
@@ -97,6 +105,8 @@ namespace
         c.hostAddr = Widen(Trim(qt::EditText(g_addr)));
         c.port = static_cast<unsigned>(atoi(Trim(qt::EditText(g_port)).c_str()));
         c.userName = Widen(Trim(qt::EditText(g_name)));
+        c.password = Trim(qt::EditText(g_password));
+        c.passwordLost = false;
         c.hideIp = qt::IsChecked(g_hideIp);
         SaveNetConfig();
     }
@@ -156,9 +166,64 @@ namespace
         bool join = qt::IsChecked(g_radioJoin);
         g_lastJoin = join;
         qt::SetEnabled(g_addr, join && !active);
-        for (void* w : { g_radioHost, g_radioJoin, g_port, g_name }) qt::SetEnabled(w, !active);
+        for (void* w : { g_radioHost, g_radioJoin, g_port, g_name, g_password }) qt::SetEnabled(w, !active);
+        qt::SetPlaceholder(g_password, join ? "only if the host set one" : "optional, joiners need it too");
         g_buttonText = active ? "Stop" : (join ? "Join" : "Host");
         qt::SetButtonText(g_btnStart, g_buttonText.c_str());
+    }
+
+    void BuildRow(Row& r, void* layout, const char* a, const char* b, const char* c)
+    {
+        void* box = qt::HBox(); const char* names[3] = { a, b, c };
+        qt::LayoutSpacing(box, 6);
+        r.label = qt::Label("", g_root); qt::SetWordWrap(r.label, true); qt::BoxAddWidget(box, r.label, 1); qt::SetVisible(r.label, false);
+        for (int i = 0; i < 3; ++i)
+        {
+            if (!names[i]) continue;
+            r.button[i] = qt::PushButton(names[i], g_root); qt::BoxAddWidget(box, r.button[i]); qt::SetVisible(r.button[i], false);
+        }
+        qt::BoxAddLayout(layout, box);
+    }
+    void ShowRow(Row& r, bool on, const std::string& html = "")
+    {
+        if (on && r.html != html) { r.html = html; qt::SetLabelText(r.label, html.c_str()); }
+        if (r.shown == on) return;
+        r.shown = on;
+        qt::SetVisible(r.label, on); for (void* b : r.button) if (b) qt::SetVisible(b, on);
+        if (!on) { r.key.clear(); r.id = 0; }
+    }
+    std::string SizeText(int64_t bytes)
+    {
+        char buf[32]; const double mb = bytes / 1048576.0;
+        if (mb >= 1024) snprintf(buf, sizeof buf, "%.1f GB", mb / 1024); else snprintf(buf, sizeof buf, "%.0f MB", mb < 1 ? 1.0 : mb);
+        return buf;
+    }
+    void ShowSaved(bool idle)
+    {
+        static bool was = false;
+        if (idle && !was) saveddownloads::Count();
+        was = idle;
+        const int64_t bytes = saveddownloads::Bytes(); const bool on = idle && bytes > 0;
+        ShowRow(g_saved, on, on ? "<span style=\"color:#909090\">Saved downloads: " + SizeText(bytes) + "</span>" : "");
+        if (on) qt::SetEnabled(g_saved.button[0], !saveddownloads::Busy());
+    }
+    void ClearSaved()
+    {
+        const std::wstring text = L"Delete " + Widen(SizeText(saveddownloads::Bytes())) + L" of saved downloads?\n\nThe next time you join, those files will download again. Your maps and assets are not touched.";
+        if (MessageBoxW(mt::MainWindow(), text.c_str(), L"Team Create", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) != IDYES) return;
+        if (!presence::IsActive() && !assets::Finishing()) saveddownloads::Clear();
+    }
+
+    void OnRowButton(void* w)
+    {
+        if (w == g_saved.button[0]) { ClearSaved(); return; }
+        for (Row& r : g_door) for (int i = 0; i < 3; ++i) if (r.shown && w == r.button[i]) { net::Answer(r.key, i == 0 ? net::Door::LetIn : i == 1 ? net::Door::LetInToWatch : net::Door::Refuse); return; }
+        for (Row& r : g_mapper)
+        {
+            if (!r.shown) continue;
+            if (w == r.button[0]) { presence::SetViewOnly(r.id, !r.watching); return; }
+            if (w == r.button[1]) { presence::RemovePeer(r.id); return; }
+        }
     }
 
     void Refresh()
@@ -180,16 +245,44 @@ namespace
         // one row per player: a dot in their camera colour, then the name
         std::vector<std::string> rows;       // "#RRGGBB name  (you)", also what the `read` command prints
         std::string html;
-        auto addRow = [&](uint32_t color, const std::string& name, const char* tag, const std::string& prefab)
+        auto addRow = [&](uint32_t color, const std::string& name, const std::string& tag, const std::string& prefab, const std::string& map)
         {
-            rows.push_back(presence::ColorHex(color) + " " + name + tag + (prefab.empty() ? "" : "  [in prefab " + prefab + "]"));
-            html += (html.empty() ? "" : "<br>") + Dot(color, 13) + "&nbsp;&nbsp;" + Escape(name) + "<span style=\"color:#909090\">" + tag + "</span>";
+            std::string html;
+            rows.push_back(presence::ColorHex(color) + " " + name + tag + (map.empty() ? "" : "  [" + map + "]") + (prefab.empty() ? "" : "  [in prefab " + prefab + "]"));
+            html = Dot(color, 13) + "&nbsp;&nbsp;" + Escape(name) + "<span style=\"color:#909090\">" + tag + "</span>";
+            if (!map.empty()) html += "&nbsp;&nbsp;<span style=\"color:#E0B040\">" + Escape(map) + "</span>";
             if (!prefab.empty()) html += "&nbsp;&nbsp;<span style=\"color:#E0B040\">in prefab " + Escape(prefab) + "</span>";
+            return html;
         };
+        auto addLine = [&](const std::string& line) { html += (html.empty() ? "" : "<br>") + line; };
+        const bool hosting = active && net::IsHost(); int used = 0;
         if (active)
         {
-            addRow(presence::LocalColor(), presence::LocalName(), net::IsHost() ? "  (you, host)" : "  (you)", presence::PrefabChainText(presence::LocalPrefabChain(), false));
-            for (const auto& p : presence::Snapshot()) addRow(p.color, p.name, p.id == net::kHostPeerId ? "  (host)" : "", presence::PrefabChainText(p.prefabChain, false));
+            addLine(addRow(presence::LocalColor(), presence::LocalName(), hosting ? "  (you, host)" : net::ViewOnly() ? "  (you, view only)" : "  (you)", presence::PrefabChainText(presence::LocalPrefabChain(), false),
+                presence::OpeningHostMap().empty() ? "" : "loading the map"));
+            for (const auto& p : presence::Snapshot())
+            {
+                const bool watching = net::IsViewOnly(p.id);
+                const std::string line = addRow(p.color, p.name, p.id == net::kHostPeerId ? "  (host)" : watching ? "  (view only)" : "", presence::PrefabChainText(p.prefabChain, false), presence::PeerMapText(p));
+                if (!hosting || used == kPeerRows) { addLine(line); continue; }
+                Row& r = g_mapper[used++];
+                if (r.id != p.id || r.watching != watching) { r.id = p.id; r.watching = watching; qt::SetButtonText(r.button[0], watching ? "Let edit" : "View only"); }
+                ShowRow(r, true, line);
+            }
+        }
+        for (int i = used; i < kPeerRows; ++i) ShowRow(g_mapper[i], false);
+        ShowSaved(!active && !assets::Finishing());
+        auto addNote = [&](const std::string& text, const char* color) { if (text.empty()) return; rows.push_back(text); addLine("<span style=\"color:" + std::string(color) + "\">" + Escape(text) + "</span>"); };
+        addNote(warn, "#E0B040");
+        const std::string transfer = active ? assets::HudLine() : "";
+        addNote(transfer.empty() ? "" : "Assets: " + transfer, "#909090");
+        addNote(active ? assets::MissingNote() : "", "#909090");
+        const std::vector<net::Waiting> door = net::WaitingToJoin();
+        for (int i = 0; i < kDoorRows; ++i)
+        {
+            if (size_t(i) >= door.size()) { ShowRow(g_door[i], false); continue; }
+            g_door[i].key = door[i].key;
+            ShowRow(g_door[i], true, "<span style=\"color:#e6c878\">" + Escape(door[i].name) + (door[i].removed ? " wants to come back" : " wants to join") + "</span>");
         }
         if (rows != g_rows || rows.empty() != g_peersEmptyShown)
         {
@@ -234,6 +327,12 @@ namespace
         Refresh();
     }
 
+    void SetAsk(bool on)
+    {
+        g_lastAsk = on;
+        Cfg().askToJoin = on; SaveNetConfig(); net::SetAskFirst(on);
+    }
+
     void SendChat()
     {
         std::string t = Trim(qt::EditText(g_chatEdit));
@@ -241,6 +340,13 @@ namespace
         if (!presence::IsActive()) { SetStatus("Start or join a session first.", Tone::Warn); return; }
         presence::SendChat(t);
         qt::SetEditText(g_chatEdit, "");
+    }
+
+    template <class F> void ForRowButtons(F f)
+    {
+        for (Row& r : g_door) for (void* b : r.button) if (b) f(b);
+        for (Row& r : g_mapper) for (void* b : r.button) if (b) f(b);
+        if (g_saved.button[0]) f(g_saved.button[0]);
     }
 
     void Build()
@@ -270,6 +376,10 @@ namespace
         qt::GridAddWidget(grid, qt::Label("Host IP address", g_root), 0, 0); qt::GridAddWidget(grid, g_addr, 0, 1); qt::GridAddWidget(grid, g_hideIp, 0, 2);
         qt::GridAddWidget(grid, qt::Label("Port", g_root), 1, 0);            qt::GridAddWidget(grid, g_port, 1, 1);
         qt::GridAddWidget(grid, qt::Label("Your name", g_root), 2, 0);       qt::GridAddWidget(grid, g_name, 2, 1);
+        g_password = qt::LineEdit(c.password.c_str(), g_root);
+        qt::SetEchoMode(g_password, 2 /* Password */);
+        qt::SetToolTip(g_password, "Host: only mappers who enter the same password can join, empty lets in anyone who has your address. Join: the password the host gave you.");
+        qt::GridAddWidget(grid, qt::Label("Password", g_root), 3, 0);        qt::GridAddWidget(grid, g_password, 3, 1);
         qt::GridColumnStretch(grid, 1, 1);
         qt::BoxAddLayout(main, grid);
 
@@ -280,6 +390,10 @@ namespace
         g_syncLights = qt::CheckBox("Sync light builds", g_root);
         qt::SetToolTip(g_syncLights, "Your lightning bolt (or Rebuild Sun / Probes / All) on the shared map also starts the same light build for the other mappers who have this ticked, and their builds start yours. Each PC bakes on its own CPU. Pausing and cancelling are not shared; a PC with real lighting off, another map open or inside a prefab skips it.");
         qt::BoxAddWidget(main, g_syncLights);
+
+        g_ask = qt::CheckBox("Ask me before someone joins", g_root);
+        qt::SetToolTip(g_ask, "When you host: a joiner waits until you press Let in, View only or Refuse here. The answer counts until the session ends.");
+        qt::BoxAddWidget(main, g_ask);
 
         void* buttons = qt::HBox();
         g_btnStart = qt::PushButton("Host", g_root);
@@ -300,10 +414,17 @@ namespace
         qt::BoxAddStretch(colorRow);
         qt::BoxAddLayout(main, colorRow);
 
+        for (Row& r : g_door) BuildRow(r, main, "Let in", "View only", "Refuse");
         qt::BoxAddWidget(main, qt::Label("Connected", g_root));
         g_peers = qt::Label("", g_root);
         qt::SetWordWrap(g_peers, true);
         qt::BoxAddWidget(main, g_peers);
+        for (Row& r : g_mapper)
+        {
+            BuildRow(r, main, "View only", "Remove", nullptr);
+            qt::SetToolTip(r.button[0], "View only: this mapper sees everything but cannot change the map.");
+            qt::SetToolTip(r.button[1], "Ends this mapper's connection. To come back they have to ask you.");
+        }
 
         // no standing hint line, the label only carries the firewall note after a host start on all interfaces
         g_hint = qt::Label("", g_root);
@@ -324,17 +445,23 @@ namespace
         qt::BoxAddWidget(chatRow, g_chatEdit, 1); qt::BoxAddWidget(chatRow, g_btnSend);
         qt::BoxAddLayout(main, chatRow);
 
+        BuildRow(g_saved, main, "Clear", nullptr, nullptr);
+        qt::SetToolTip(g_saved.button[0], "Team Create keeps a copy of the assets it received, so joining the same map again is faster. Copies not used for 14 days go away on their own.");
+
         qt::SetChecked(c.role == L"client" ? g_radioJoin : g_radioHost, true);
         g_lastHideIp = c.hideIp;
         qt::SetChecked(g_hideIp, g_lastHideIp);
         qt::SetEchoMode(g_addr, g_lastHideIp ? 2 /* Password */ : 0 /* Normal */);
         g_lastSyncSaves = savesync::Enabled();
         qt::SetChecked(g_syncSaves, g_lastSyncSaves);
+        g_lastAsk = c.askToJoin;
+        qt::SetChecked(g_ask, g_lastAsk);
         g_lastSyncLights = lightsync::Enabled();
         qt::SetChecked(g_syncLights, g_lastSyncLights);
 
         g_filter = qt::MakeEventFilter(&OnEvent);
         for (void* w : { g_btnStart, g_btnSend, g_chatEdit, g_colorButton }) qt::InstallFilter(w, g_filter);
+        ForRowButtons([](void* b) { qt::InstallFilter(b, g_filter); });
     }
 }
 
@@ -345,7 +472,7 @@ namespace pane
         if (g_root) return true;
         if (!qt::Bind() || !dock::Ready()) return false;
         Build();
-        if (!dock::Host(g_root, "Team Create", 420, 590)) { LOG("pane: dock host failed, widgets left unparented"); return false; }
+        if (!dock::Host(g_root, "Team Create", 420, 620)) { LOG("pane: dock host failed, widgets left unparented"); return false; }
         Refresh();
         LOG("pane: Team Create pane built from Qt widgets (root 0x%p)", g_root);
         return true;
@@ -362,6 +489,7 @@ namespace pane
             if (w == g_btnStart) OnStartStop();
             else if (w == g_btnSend) SendChat();
             else if (w == g_colorButton) { OnColorClicked(); Refresh(); }
+            else { OnRowButton(w); Refresh(); }
         }
         if (g_pendingSend) { g_pendingSend = false; SendChat(); }
         if (qt::IsChecked(g_radioJoin) != g_lastJoin) UpdateModeControls();
@@ -374,6 +502,8 @@ namespace pane
         }
         if (qt::IsChecked(g_syncSaves) != g_lastSyncSaves) { g_lastSyncSaves = !g_lastSyncSaves; savesync::SetEnabled(g_lastSyncSaves); }
         if (qt::IsChecked(g_syncLights) != g_lastSyncLights) { g_lastSyncLights = !g_lastSyncLights; lightsync::SetEnabled(g_lastSyncLights); }
+        if (qt::IsChecked(g_ask) != g_lastAsk) SetAsk(!g_lastAsk);
+        if (presence::WantsAnswer()) { if (!dock::Visible()) dock::Show(true); g_lastRefresh = 0; }
         uint64_t now = GetTickCount64();
         if (now - g_lastRefresh >= 1000) { g_lastRefresh = now; Refresh(); }
     }
@@ -387,22 +517,18 @@ namespace pane
         rp::ConfigSet("window", "experimental_notice", "1");
         const wchar_t* const content =
             L"Some things may not work as expected.\n\n"
-            L"It shares the host's map, prefabs and custom assets with everyone in the session, live, and rewrites them on disk. "
-            L"Replaced files are backed up (maps in radiant\\teamcreate_backup, GDTs in %LOCALAPPDATA%\\RadiantPlugins\\TeamCreate). "
-            L"Your model and texture files are never written.\n\n"
-            L"Before you start:\n"
-            L"  - Make a map with the host's map name in the Mod Tools Launcher (New Map), so it can load, build and play here.\n"
-            L"  - Use the host's MTPlugins version.\n"
-            L"  - Enter your mapper name and the host's address (Radmin, Hamachi, LAN, or public IP if they forwarded the port).\n\n"
-            L"Hosting (the others can reach you either way):\n"
-            L"  - Port forwarding (recommended): forward port 27017 (TCP and UDP) on your router and give out your public IP.\n"
-            L"  - Radmin or Hamachi: no router setup, and editing together works just as smoothly. Only file transfers are slower: "
-            L"custom assets take far longer to stream, and joining the host's game through Play Test may not be workable "
-            L"because of how long it takes to join.\n"
-            L"  - Never share your IP with anyone else. Keep the Hide box ticked so it stays off streams and screenshots.\n"
-            L"  - When Windows asks whether Radiant may accept connections, choose Allow.\n\n"
-            L"Playing together: with Play Test on every PC, the host presses Play and the others' Play button becomes "
-            L"Join Host, which takes them into the host's game. Radiant edits show up in the game for everyone.\n\n"
+            L"Everyone in the session edits the host's map together. Maps and prefabs are backed up before they are changed. "
+            L"If you and the host changed the same object before you joined, the host's version is used.\n\n"
+            L"To join\n"
+            L"  - Use the same MTPlugins version as the host.\n"
+            L"  - Make a map with the host's map name in the Launcher if you want to build or play it.\n"
+            L"  - Enter your mapper name, the host's address and the password if there is one.\n\n"
+            L"To host\n"
+            L"  - Forward port 27017 (TCP and UDP) and give out your public IP, or use Radmin or Hamachi. File transfers can be slower with those.\n"
+            L"  - Set a password, and tick Ask me before someone joins to decide who gets in.\n"
+            L"  - Only give your address to people you trust, and keep Hide ticked.\n"
+            L"  - Choose Allow if Windows asks about Radiant.\n\n"
+            L"To play together: everyone needs Play Test. The host presses Play, then the others press Join Host.\n\n"
             L"You can read this again from the Team Create menu.";
         HWND owner = mt::MainWindow(); bool shown = false; HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&ShowNotice), &self);
@@ -448,6 +574,40 @@ namespace pane
             return net::IsHost() ? (net::IsRunning() ? "host" : "") : (net::IsConnected() ? net::HostAddress() : "");
         if (cmd == "peeraddrs") return net::PeerAddresses();   // Play Test's LAN filter: the only addresses BO3's LAN socket accepts
         if (cmd == "deletes") return mapsync::DeletesCommand(arg);
+        if (cmd == "check") return mapsync::CheckCommand();
+        // ask [0|1], door [letin|watch|refuse <name>], viewonly <name> 0|1, remove <name>
+        if (cmd == "ask") { if (arg == "1" || arg == "0") { qt::SetChecked(g_ask, arg == "1"); SetAsk(arg == "1"); } return g_lastAsk ? "ask=1" : "ask=0"; }
+        if (cmd == "door")
+        {
+            std::string out; const size_t sp2 = arg.find(' '); const std::string verb = arg.substr(0, sp2), name = sp2 == std::string::npos ? "" : Trim(arg.substr(sp2 + 1));
+            for (const auto& w : net::WaitingToJoin())
+            {
+                if (arg.empty()) { out += "waiting: " + w.name + (w.removed ? " (removed before)" : "") + "\n"; continue; }
+                if (w.name != name) continue;
+                net::Answer(w.key, verb == "letin" ? net::Door::LetIn : verb == "watch" ? net::Door::LetInToWatch : net::Door::Refuse);
+                return "answered " + name;
+            }
+            return arg.empty() ? (out.empty() ? "nobody is waiting" : out) : "nobody called '" + name + "' is waiting";
+        }
+        if (cmd == "rowclick")   // rowclick door|mapper|saved <row> <button>: a click on that button (test loops)
+        {
+            char which[16] = {}; int row = 0, b = 0;
+            if (sscanf_s(arg.c_str(), "%15s %d %d", which, unsigned(sizeof which), &row, &b) != 3 || row < 0 || b < 0 || b > 2 || row >= (which[0] == 'd' ? kDoorRows : kPeerRows)) return "usage: rowclick door|mapper|saved <row> <button>";
+            const Row& r = which[0] == 's' ? g_saved : which[0] == 'd' ? g_door[row] : g_mapper[row];
+            if (!r.shown || !r.button[b]) return "not shown";
+            g_pendingClick = r.button[b]; return "clicked";
+        }
+        if (cmd == "viewonly" || cmd == "remove")
+        {
+            const bool role = cmd == "viewonly"; const size_t cut = role ? arg.rfind(' ') : std::string::npos; const std::string name = Trim(arg.substr(0, cut));
+            for (const auto& p : presence::Snapshot())
+            {
+                if (p.name != name || !net::IsHost()) continue;
+                if (role) presence::SetViewOnly(p.id, arg.back() == '1'); else presence::RemovePeer(p.id);
+                return "ok";
+            }
+            return "no mapper called '" + name + "' (host only)";
+        }
         if (cmd == "syncsaves")
         {
             if (arg == "1" || arg == "0") { savesync::SetEnabled(arg == "1"); g_lastSyncSaves = arg == "1"; qt::SetChecked(g_syncSaves, g_lastSyncSaves); }
@@ -465,6 +625,7 @@ namespace pane
         if (cmd == "hideip")    // hideip [0|1]: the Hide box (Tick applies it), prints the box and the status line
         {
             if (arg == "1" || arg == "0") qt::SetChecked(g_hideIp, arg == "1");
+            Refresh();
             return std::string("hideip=") + (qt::IsChecked(g_hideIp) ? "1" : "0") + " status: " + g_statusText;
         }
         if (cmd == "join") { qt::SetChecked(g_radioJoin, true); qt::SetEditText(g_addr, arg.c_str()); UpdateModeControls(); return "ok"; }
@@ -516,7 +677,7 @@ namespace pane
         if (cmd == "read")
         {
             Refresh();
-            std::string out = "button: " + g_buttonText + "\nstatus: " + g_statusText + "\n";
+            std::string out = "button: " + g_buttonText + "\nstatus: " + g_statusText + "\n" + (g_saved.shown ? "saved downloads: " + SizeText(saveddownloads::Bytes()) + "\n" : "");
             for (const auto& r : g_rows) out += "peer: " + r + "\n";
             return out;
         }
@@ -527,6 +688,7 @@ namespace pane
     {
         if (!g_root) return;
         for (void* w : { g_btnStart, g_btnSend, g_chatEdit, g_colorButton }) if (w && g_filter) qt::RemoveFilter(w, g_filter);
+        if (g_filter) ForRowButtons([](void* b) { qt::RemoveFilter(b, g_filter); });
         g_root = nullptr;   // the widgets belong to Radiant's dock now
     }
 }

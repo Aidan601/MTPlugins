@@ -8,6 +8,7 @@
 #include "smartents.h"
 #include "compileskip.h"
 #include "decals.h"
+#include "navhelper.h"
 #include "../../common/physprim.h"
 
 namespace
@@ -120,6 +121,9 @@ namespace
         bool timing = false;
         bool smartOnlyEnts = true;
         int skipUnchanged = 0;   // 0 off, 1 on, 2 verify (decide and report, compile anyway)
+        int navBeside = 0;       // 0 off, 1 on, 2 verify (both build the nav mesh, compared)
+        unsigned navMinFreeMb = 6144;
+        int navMinPlanes = 2000;   // smaller maps finish before a second process pays off
     };
 
     // One cod2map run: returns its exit code, or a negative value after a wrapper-side failure that Fail() reported.
@@ -166,6 +170,8 @@ namespace
             }
             return 0;
         };
+        navhelper::Job nav;
+        if (opt.patches && !opt.verify) nav.Prepare(args, opt.navBeside, opt.navMinFreeMb, opt.navMinPlanes);
         if (const DWORD error = start())
         {
             CloseHandle(job);
@@ -198,7 +204,32 @@ namespace
         }
         if (ResumeThread(child.hThread) == DWORD(-1)) return abort("Could not resume cod2map64", GetLastError());
         CloseHandle(child.hThread);
+        nav.Wait(child.hProcess, [&](const std::vector<std::wstring>& helperArgs, HANDLE log) -> HANDLE {
+            std::wstring text = Quote(real);
+            for (const std::wstring& arg : helperArgs) text += L" " + Quote(arg);
+            std::vector<wchar_t> buffer(text.begin(), text.end());
+            buffer.push_back(0);
+            STARTUPINFOW si = {};
+            si.cb = sizeof si;
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdOutput = si.hStdError = log;
+            PROCESS_INFORMATION helper = {};
+            wchar_t journal[1024] = {};   // the read journal belongs to the first compiler
+            const bool hasJournal = GetEnvironmentVariableW(L"BB_COMPILE_JOURNAL", journal, 1024) != 0;
+            if (hasJournal) SetEnvironmentVariableW(L"BB_COMPILE_JOURNAL", nullptr);
+            const BOOL made = CreateProcessW(real.c_str(), buffer.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &helper);
+            if (hasJournal) SetEnvironmentVariableW(L"BB_COMPILE_JOURNAL", journal);
+            if (!made) return nullptr;
+            const bool ok = AssignProcessToJobObject(job, helper.hProcess) && inject::Install(helper, pluginDir + L"\\BuildPlusCompiler.dll", "BuildPlusCompilerStart", 1) == 1 &&
+                            ResumeThread(helper.hThread) != DWORD(-1);
+            CloseHandle(helper.hThread);
+            if (ok) return helper.hProcess;
+            TerminateProcess(helper.hProcess, 1);
+            CloseHandle(helper.hProcess);
+            return nullptr;
+        });
         WaitForSingleObject(child.hProcess, INFINITE);
+        nav.Close();
         DWORD exitCode = 1;
         GetExitCodeProcess(child.hProcess, &exitCode);
         CloseHandle(child.hProcess);
@@ -366,6 +397,13 @@ int wmain(int argc, wchar_t** argv)
         wchar_t value[32] = {};
         GetPrivateProfileStringW(L"compile", L"skip_unchanged", L"1", value, 32, ini.c_str());
         opt.skipUnchanged = noSkip ? 0 : !_wcsicmp(value, L"verify") ? 2 : _wtoi(value) ? 1 : 0;
+    }
+    {
+        wchar_t value[32] = {};
+        GetPrivateProfileStringW(L"compile", L"nav_beside", L"1", value, 32, ini.c_str());
+        opt.navBeside = !_wcsicmp(value, L"verify") ? 2 : _wtoi(value) ? 1 : 0;
+        opt.navMinFreeMb = GetPrivateProfileIntW(L"compile", L"nav_beside_min_free_mb", 6144, ini.c_str());
+        opt.navMinPlanes = GetPrivateProfileIntW(L"compile", L"nav_beside_min_planes", 2000, ini.c_str());
     }
     return Run(real, std::move(args), opt, pluginDir);
 }

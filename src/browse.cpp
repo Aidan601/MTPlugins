@@ -9,6 +9,8 @@
 //   Main thread       StatusOf, Updates, Install, InstallAll (queue), Tick -> FinishInstall (unload, move into place, rescan, load)
 //   Uninstall         Uninstall, Tick -> FinishUninstall (unload, files deleted or moved to .mtplugins-removed, Forget)
 //   Bundled plugins   LoadBundled (bundled.ini beside the kept Setup), StartSetup (/ADDPLUGIN), Tick -> FinishSetup
+//   Icons             FetchIcons (listed plugins, memory only), IconFile, browse::Icon
+//   Screenshots       ParseShots, browse::Screenshots (downloaded and shown by screenshots.cpp)
 //   Official feed     UpdatesSource, FetchIndex (updates.json, only for installed bundled plugins), OfficialFor
 //   Shared            browse::Fetch, Sha256, StartWorker, ParseVersion, Newer (update.cpp)
 #include <windows.h>
@@ -19,6 +21,7 @@
 #include <map>
 #include <mutex>
 #include "browse.h"
+#include "update.h"
 #include "plugins.h"
 #include "config.h"
 #include "log.h"
@@ -33,13 +36,19 @@ namespace
     const wchar_t* kDefaultIndex = L"https://raw.githubusercontent.com/Aidan601/MTPlugins-Index/main/index.json";
     const wchar_t* kDefaultUpdates = L"https://raw.githubusercontent.com/Aidan601/MTPlugins/main/updates.json";   // tools/publish/release_plugin.py
     const size_t kMaxIndexBytes = 4u << 20;
+    const size_t kMaxIconBytes = 256u << 10;
+    const char* kIconFile = "icon.png";                     // optional, beside the plugin's DLL and in its files[]
     const size_t kMaxFileBytes = 256u << 20;
+    const size_t kMaxShots = 8;
+    const char* kShotHost = "https://raw.githubusercontent.com/Aidan601/";
     const wchar_t* kStaging = L".mtplugins-download";      // under the plugins folder (no DLL of that name: never a plugin)
     const wchar_t* kOldSuffix = L".mtp-old";                 // a file another editor still had mapped, deleted when free
     const wchar_t* kRemoved = L".mtplugins-removed";        // under the plugins folder: uninstalled files another editor still held
 
     std::mutex g_mu;                      // guards everything below that a worker touches
     std::vector<browse::Entry> g_entries;
+    using ShotLists = std::map<std::string, std::vector<browse::Shot>>;
+    ShotLists g_ownShots;                 // lower case name -> screenshots of MTPlugins' own plugins, which have no entry
     bool g_loaded = false;
     std::string g_message;
     std::atomic<bool> g_loading{ false };
@@ -241,7 +250,30 @@ namespace
         return u;
     }
 
-    bool ParseIndex(const std::string& text, const std::string& indexSrc, bool local, std::vector<browse::Entry>& out, std::string& err)
+    // [{file, sha256, url?}]: without "url" the image is <folder of index.json>/plugins/<name>/screenshots/<file>.
+    // Another url must be in one of our repos: looking at a plugin contacts no author's server.
+    std::vector<browse::Shot> ParseShots(const Json* list, const std::string& indexSrc, bool local, const std::string& name)
+    {
+        std::vector<browse::Shot> out;
+        const size_t cut = indexSrc.find_last_of("/\\");
+        if (!list || !list->isArray() || cut == std::string::npos) return out;
+        for (const Json& j : list->a)
+        {
+            if (out.size() == kMaxShots) break;
+            browse::Shot s;
+            const std::string file = j.str("file");
+            s.url = j.str("url"); s.sha256 = Lower(j.str("sha256"));
+            const bool elsewhere = !s.url.empty();
+            if (!elsewhere) { s.url = indexSrc.substr(0, cut + 1) + "plugins/" + name + "/screenshots/" + file; s.local = local; }
+            const bool ok = elsewhere ? ValidUrl(s.url) && s.url.compare(0, strlen(kShotHost), kShotHost) == 0
+                                      : ValidPath(file) && file.find_first_of("/ ") == std::string::npos;
+            if (ok && ValidHash(s.sha256)) out.push_back(s);
+            else LOG("browse: skipped a screenshot of %s (bad file, url or sha256)", name.c_str());
+        }
+        return out;
+    }
+
+    bool ParseIndex(const std::string& text, const std::string& indexSrc, bool local, std::vector<browse::Entry>& out, std::string& err, ShotLists* own = nullptr)
     {
         Json root;
         if (!Json::parse(text, root, err)) { err = "the plugin list is not valid JSON (" + err + ")"; return false; }
@@ -249,6 +281,9 @@ namespace
         if (format != 1) { err = format > 1 ? "the plugin list needs a newer MTPlugins" : "the plugin list has no format 1"; return false; }
         const Json* list = root.get("plugins");
         if (!list || !list->isArray()) { err = "the plugin list has no \"plugins\" array"; return false; }
+        if (const Json* lists = own ? root.get("ownScreenshots") : nullptr)
+            for (const auto& l : lists->o)
+                if (ValidName(l.first)) (*own)[Lower(l.first)] = ParseShots(&l.second, indexSrc, local, l.first);
         for (const Json& j : list->a)
         {
             browse::Entry e;
@@ -284,6 +319,7 @@ namespace
                     e.files.push_back(bf);
                 }
             if (!ok || !hasDll) { LOG("browse: skipped %s (bad or missing files; it must list %s.dll with sha256, and a url or a numeric version)", e.name.c_str(), e.name.c_str()); continue; }
+            e.screenshots = ParseShots(j.get("screenshots"), indexSrc, local, e.name);
             out.push_back(e);
         }
         return true;
@@ -444,6 +480,8 @@ namespace
     // the official feed, same format as the index: entries for plugins Setup does not hold are dropped
     void FetchUpdates(const std::wstring& src)
     {
+        // the feed's plugins belong to the stable release and could be older code under a newer number
+        if (update::ExperimentalBuild()) { LOG("browse: experimental build, official plugin updates skipped"); return; }
         std::vector<browse::Entry> bundled;
         { std::lock_guard<std::mutex> lk(g_mu); bundled = g_bundled; }
         std::vector<browse::Entry> list, keep;
@@ -464,6 +502,48 @@ namespace
         g_localUpdates = local;
     }
 
+    using IconBytes = std::shared_ptr<const std::string>;
+    std::map<std::string, IconBytes> g_icons;      // by SHA-256, under g_mu
+
+    // Icons of listed plugins, kept in memory. Only files stored beside the index: looking at the list contacts no author's server.
+    void FetchIcons(const std::string& indexSrc, bool local, const std::vector<browse::Entry>& list)
+    {
+        const std::string folder = indexSrc.substr(0, indexSrc.find_last_of("/\\") + 1) + "plugins/";
+        bool any = false;
+        for (const browse::Entry& e : list)
+            for (const browse::File& f : e.files)
+            {
+                if (_stricmp(f.path.c_str(), kIconFile) != 0 || _strnicmp(f.url.c_str(), folder.c_str(), folder.size()) != 0) continue;
+                { std::lock_guard<std::mutex> lk(g_mu); if (g_icons.count(f.sha256)) continue; }
+                std::string body, err;
+                if (!Fetch(f.url, local, kMaxIconBytes, body, err) || Sha256Hex(body.data(), body.size()) != f.sha256)
+                {
+                    LOG("browse: no icon for %s: %s", e.name.c_str(), err.empty() ? "it does not match its SHA-256" : err.c_str());
+                    continue;
+                }
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_icons[f.sha256] = std::make_shared<const std::string>(std::move(body));
+                any = true;
+            }
+        if (any) ++g_version;
+    }
+
+    // An icon on disk, read again when the file changed. Main thread.
+    IconBytes IconFile(const std::wstring& path)
+    {
+        struct Cached { uint64_t stamp = 0, size = 0; IconBytes bytes; };
+        static std::map<std::wstring, Cached> cache;
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) || a.nFileSizeHigh || a.nFileSizeLow > kMaxIconBytes) return nullptr;
+        const uint64_t stamp = uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32 | a.ftLastWriteTime.dwLowDateTime;
+        Cached& c = cache[path];
+        if (c.bytes && c.stamp == stamp && c.size == a.nFileSizeLow) return c.bytes;
+        std::string body, err;
+        if (!ReadLocal(path, kMaxIconBytes, body, err)) return nullptr;
+        c.stamp = stamp; c.size = a.nFileSizeLow;
+        return c.bytes = std::make_shared<const std::string>(std::move(body));
+    }
+
     struct Sources { std::wstring index, updates; };
 
     void FetchIndex(void* arg)
@@ -473,17 +553,20 @@ namespace
         bool local = !StartsWithI(*src, L"https://");
         std::string body, err;
         std::vector<browse::Entry> list;
-        bool ok = Fetch(Narrow(*src), true, kMaxIndexBytes, body, err) && ParseIndex(body, Narrow(*src), local, list, err);
+        ShotLists own;
+        bool ok = Fetch(Narrow(*src), true, kMaxIndexBytes, body, err) && ParseIndex(body, Narrow(*src), local, list, err, &own);
         FetchUpdates(srcs->updates);
+        const std::string indexSrc = Narrow(*src);
         delete srcs;
         if (ok)
         {
-            { std::lock_guard<std::mutex> lk(g_mu); g_entries = list; g_loaded = true; g_localIndex = local; }
+            { std::lock_guard<std::mutex> lk(g_mu); g_entries = list; g_ownShots = own; g_loaded = true; g_localIndex = local; }
             SetMessage(std::to_string(list.size()) + " plugin(s) in the list");
         }
         else SetMessage("Could not load the plugin list: " + err);
         g_loading = false;
         ++g_version;
+        if (ok) FetchIcons(indexSrc, local, list);
     }
 
     void RemoveTree(const std::wstring& dir)
@@ -724,6 +807,33 @@ namespace browse
         }
         return out;
     }
+    bool Known(const std::string& name, Entry& out)
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const std::vector<Entry>* list : { &g_bundled, &g_entries })
+            for (const Entry& e : *list) if (_stricmp(e.name.c_str(), name.c_str()) == 0) { out = e; return true; }
+        return false;
+    }
+    std::shared_ptr<const std::string> Icon(const std::string& name)
+    {
+        if (!ValidName(name)) return nullptr;
+        if (IconBytes own = IconFile(plugins::Root() + L"\\" + Widen(name) + L"\\" + Widen(kIconFile))) return own;
+        if (IconBytes kept = IconFile(plugins::Root() + L"\\" + kSetupDir + L"\\icons\\" + Widen(name) + L".png")) return kept;
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const Entry& e : g_entries)
+            if (_stricmp(e.name.c_str(), name.c_str()) == 0)
+                for (const File& f : e.files)
+                    if (_stricmp(f.path.c_str(), kIconFile) == 0) { auto it = g_icons.find(f.sha256); return it == g_icons.end() ? nullptr : it->second; }
+        return nullptr;
+    }
+    std::vector<Shot> Screenshots(const std::string& name)
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto own = g_ownShots.find(Lower(name));
+        if (own != g_ownShots.end()) return own->second;
+        for (const Entry& e : g_entries) if (_stricmp(e.name.c_str(), name.c_str()) == 0) return e.screenshots;
+        return {};
+    }
     std::string Message() { std::lock_guard<std::mutex> lk(g_mu); return g_message; }
     unsigned Version() { return g_version; }
     bool Installing() { return g_installing; }
@@ -741,7 +851,7 @@ namespace browse
         if (GetFileAttributesW((dir + L"\\" + Widen(e.name) + L".dll").c_str()) == INVALID_FILE_ATTRIBUTES) return Status::NotInstalled;
         bool same = true;
         for (const File& f : e.files)
-            if (!f.config && InstalledHash(dir + L"\\" + WinPath(f.path)) != f.sha256) { same = false; break; }
+            if (!f.config && _stricmp(f.path.c_str(), kIconFile) != 0 && InstalledHash(dir + L"\\" + WinPath(f.path)) != f.sha256) { same = false; break; }
         if (same) return Status::Installed;
         // files differ: an update only when the list's version is newer (unknown: assume so)
         std::vector<int> listed = ParseVersion(e.version), mine = ParseVersion(plugins::InstalledVersion(e.name));

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <functional>
@@ -11,12 +12,17 @@ namespace net
     enum MsgType : uint16_t
     {
         // The trailing u32 color (ARGB, 0 = automatic) on HELLO, WELCOME and PEER_JOINED reads as 0 when missing.
+        // `version` is the sender's Team Create version, empty from a peer that does not send it.
         // `map` is the scope key of the sender's root map ("zm/zm_escape.map", see mapsync, empty = none loaded).
-        MSG_HELLO        = 1,   // client -> host: u16 protocol, str name, str map, u32 color
-        MSG_WELCOME      = 2,   // host -> client: u32 yourPeerId, str hostName, str map, u32 hostColor
-        MSG_PEER_JOINED  = 3,   // host -> all:    u32 peerId, str name, u32 color, str map
+        MSG_HELLO        = 1,   // client -> host: u16 protocol, str name, str map, u32 color, str version
+        MSG_WELCOME      = 2,   // host -> client: u32 yourPeerId, str hostName, str map, u32 hostColor, str version
+        MSG_PEER_JOINED  = 3,   // host -> all:    u32 peerId, str name, u32 color, str map, str version
         MSG_PEER_LEFT    = 4,   // host -> all:    u32 peerId
         MSG_BYE          = 5,   // host -> all:    (empty) the host ended the session, clients stop instead of reconnecting
+        MSG_AUTH         = 6,   // host -> client: blob salt, blob nonce (the session has a password), sent in place of the welcome
+        MSG_AUTH_REPLY   = 7,   // client -> host: blob proof (HMAC-SHA256 of the nonce, keyed with PBKDF2 of password and salt)
+        MSG_REJECT       = 8,   // host -> client: u8 Refusal, u16 the host's protocol, str the host's version
+        MSG_PACKED       = 9,   // either way: u32 raw size, blob XPRESS-Huffman of whole frames in a row. Only to a peer that sent its version
         MSG_CAMERA       = 10,  // any -> all:     f32 origin[3], f32 angles[3]
         MSG_SELECTION    = 11,  // any -> all:     u16 count, str guid...
         MSG_CHAT         = 12,  // any -> all:     str text
@@ -48,6 +54,7 @@ namespace net
         MSG_ASSET_CAPS     = 45,  // str map, u8 caps (bit 0: sends and accepts compressed chunks)
         MSG_ASSET_CONVERTED = 46, // str map, str id, str revision, u16 n, n x (str ToolsGfx path, str hash, u32 size): Radiant's converted files for the asset
                                   // requested as MSG_ASSET_REQUEST(_Z) with file 0x8000|k and a trailing str path, chunks echo that file index
+        MSG_ASSET_SHADERS  = 47,  // str map, str material type, u16 n, n x (str path, str hash, u32 size): the shader files the type is made of, sent to peers with caps bit 3
         // Zone sync (zonesync.cpp): a client fetches the host's built usermap for Play Test's Join Host, not relayed
         MSG_ZONE_REQUEST   = 50,  // client -> host: str map
         MSG_ZONE_MANIFEST  = 51,  // host -> client: str map, u8 ok, str error, u16 n, n x { str rel, u64 size, u64 writeTime } (u64 = two u32, low first)
@@ -67,10 +74,25 @@ namespace net
         MSG_BLOB_GET       = 61,  // str hash, u32 size, u32 offset, u8 flags (bit 0: status 2 accepted). One 256 KB piece
         MSG_BLOB_DATA      = 62,  // str hash, u32 size, u32 offset, u8 status (0 raw, 1 not here, 2 XPRESS-Huffman: u32 rawSize first), blob
         MSG_BLOB_LINK      = 63,  // client -> host: (empty) the client dials a direct link, answered with MSG_DIRECT_OFFER
+        // Sync check (syncrepair.cpp): the host's root map as hashes, a client asks for what differs. Not relayed.
+        MSG_SYNC_DIGEST    = 64,  // host -> clients: str scope, u32 objects, u16 buckets, u64 sum per bucket
+        MSG_SYNC_QUERY     = 65,  // client -> host: str scope, 32-byte bucket mask, u32 n, n x { str key, u64 hash } (what the client has in those buckets)
+        MSG_SYNC_REPAIR    = 66,  // host -> client: str scope, str worldGuid, u32 n, n x { u16 type (20, 21, 0 = the host lacks it), str key, u64 hash, blob op payload }
+        MSG_SYNC_PREFABS   = 67,  // host -> clients: str root scope, u32 n, n x { str prefab key, u32 objects, u64 hash, u8 flags }
+        // Host controls. A client's own 68 or 69 is dropped by the host.
+        MSG_HOLD           = 68,  // host -> client: (empty) in place of the welcome, the host is being asked to let this client in
+        MSG_ROLE           = 69,  // host -> all: u32 peerId, u8 flags (1 = view only)
+        MSG_MAP_STAGE      = 70,  // any -> all: u8 stage (0 = on the host's map, 1 = on the way to it, 2 = stays on another one)
+        // Join Host: what the host's running level was built from (zonesync.cpp). Not relayed.
+        MSG_LEVEL_REQUEST  = 71,  // client -> host: str map
+        MSG_LEVEL_TEXT     = 72,  // host -> client: str map, u32 raw size (0 = not known), blob XPRESS-Huffman of the .map text
     };
 
     constexpr uint16_t kProtocolVersion = 2;   // 2: scope field on the sync messages
     constexpr uint32_t kHostPeerId = 1;
+
+    // 4 is raised by the client itself
+    enum Refusal : uint8_t { kWrongPassword = 1, kOtherVersion = 2, kTooManyTries = 3, kPasswordNeeded = 4, kRemoved = 5, kNotLetIn = 6, kNoAnswer = 7 };
 
     struct Message
     {
@@ -104,6 +126,26 @@ namespace net
     };
 
     using Handler = std::function<void(const Message&)>;   // called on the network thread
+
+    // Both before StartHost or Connect. Host: joiners have to know the password, empty = none. Client: what it answers with.
+    void SetPassword(const std::string& password);
+    void SetVersion(const std::string& version);
+    bool HasPassword();        // the running session was started with a password
+
+    // ---- host controls ---- (any thread, remembered per address until the session ends)
+    struct Waiting { std::string key, name; bool removed = false; };     // key names the joiner in Answer (holds its address, never show it), removed = came back after Remove
+    enum class Door { LetIn, LetInToWatch, Refuse };
+    void SetAskFirst(bool on);                          // joiners wait until Answer
+    std::vector<Waiting> WaitingToJoin();
+    void Answer(const std::string& key, Door answer);
+    void Remove(uint32_t peerId);                       // ends that client's connection, it has to ask before it is back
+    void SetViewOnly(uint32_t peerId, bool on);         // the host drops that client's edits
+    bool IsViewOnly(uint32_t peerId);                   // host and client
+    bool OldPeer(uint32_t peerId);                      // host: a client without a version, it knows no roles
+    void HostTick();                                    // now and then: closes removed connections that do not close themselves
+    bool NeedsEdit(uint16_t type);                      // message types a view-only client may not send
+    bool ViewOnly();                                    // client: the host set this PC to view only
+    bool Held();                                        // client: waiting for the host's answer
 
     bool StartHost(uint16_t port, const std::string& name, const std::string& mapName, const std::string& bindAddr = "0.0.0.0");
     bool Connect(const std::string& host, uint16_t port, const std::string& name, const std::string& mapName);

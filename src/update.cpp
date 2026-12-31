@@ -1,9 +1,9 @@
 // update.cpp: the "new MTPlugins release" question (the launcher at every start, Radiant and APE when no app checked in the last day) and the "plugin updates" question in every app (see update.h).
 
 // MAP
-//   Settings     Enabled/SetEnabled ([update] check=), PluginsEnabled ([update] plugins=), Source ([update] url=), Skipped, LastCheck/StampCheck ([update] last_check=)
-//   Workers      CheckWorker (GitHub's latest release JSON -> setup asset), DownloadWorker (setup exe into %TEMP%)
-//   Main thread  StartupCheck, CheckNow, Tick -> Ask, Launch (the launcher: Setup now; an editor: LaunchAfterExit), DownloadFailed
+//   Settings     Enabled/SetEnabled ([update] check=), PluginsEnabled ([update] plugins=), Experimental ([update] experimental=), Source ([update] url=), ExperimentalSource ([update] experimental_url=), Skipped, LastCheck/StampCheck ([update] last_check=)
+//   Workers      CheckWorker (GitHub's latest release JSON, the experimental feed in the same form, the newer one -> setup asset), DownloadWorker (setup exe into %TEMP%)
+//   Main thread  StartupCheck, CheckNow, GoBackToStable, Tick -> Ask, Launch (the launcher: Setup now; an editor: LaunchAfterExit), DownloadFailed
 //   Plugins      PendingPlugins, AskPlugins (renamed MessageBox buttons), ReportPlugins
 #include <windows.h>
 #include <shellapi.h>
@@ -15,6 +15,8 @@
 #include "update.h"
 #include "version.h"
 #include "browse.h"
+#include "newplugins.h"
+#include "bgupdate.h"
 #include "config.h"
 #include "mainthread.h"
 #include "app.h"
@@ -29,14 +31,15 @@
 namespace
 {
     const char* kLatest = "https://api.github.com/repos/Aidan601/MTPlugins/releases/latest";
+    const char* kExperimental = "https://raw.githubusercontent.com/Aidan601/MTPlugins/experimental/experimental.json";   // tools/publish/release_experimental.py
     const char* kReleases = "https://github.com/Aidan601/MTPlugins/releases";
     const size_t kMaxJson = 4u << 20;
     const size_t kMaxSetup = 256u << 20;
 
-    enum Phase { Idle, Checking, Found, Asking, Downloading, Downloaded, DownloadError };
+    enum Phase { Idle, Checking, Found, Asking, Downloading, Downloaded, DownloadError, BackError };
     std::atomic<int> g_phase{ Idle };
     std::mutex g_mu;                       // guards everything below that a worker touches
-    struct Release { std::string version, page, setupUrl, sha256; bool local = false; };
+    struct Release { std::string version, page, setupUrl, sha256, notes, from, listUrl, listSha; bool local = false, experimental = false, back = false; };   // back: the stable release over an experimental build, from: the oldest build that needs no Setup for it
     Release g_rel;
     std::string g_status = "not checked";
     std::wstring g_setupPath;
@@ -63,19 +66,22 @@ namespace
         LOG("update: %s", s.c_str());
     }
 
-    std::string Source()
+    std::string UrlKey(const wchar_t* key)
     {
         wchar_t buf[2048] = {};
-        GetPrivateProfileStringW(L"update", L"url", L"", buf, 2048, Cfg().iniPath.c_str());
+        GetPrivateProfileStringW(L"update", key, L"", buf, 2048, Cfg().iniPath.c_str());
         int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
         std::string s(n ? n - 1 : 0, '\0');
         if (n) WideCharToMultiByte(CP_UTF8, 0, buf, -1, &s[0], n, nullptr, nullptr);
         while (!s.empty() && isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
         return s;
     }
+    std::string Source() { return UrlKey(L"url"); }
+    std::string ExperimentalSource() { return UrlKey(L"experimental_url"); }
 
     // [update] last_check: when any app last finished a release check (the editors ask only when it was over a day ago)
-    const long long kEditorQuietSeconds = 24 * 3600;
+    // testers hear about a new build sooner
+    long long EditorQuietSeconds() { return update::Experimental() ? 3600 : 24 * 3600; }
     long long LastCheck()
     {
         wchar_t buf[32] = {};
@@ -100,52 +106,95 @@ namespace
     }
 
     // ---- workers ----------------------------------------------------------------------------------------------
-    void CheckWorker(void* arg)
+    // One release in GitHub's JSON form. False with err set when it cannot be read or names no version.
+    bool ReadRelease(const std::string& src, Release& r, std::string& err)
     {
-        RemoveOldSetups();
-        std::string* src = static_cast<std::string*>(arg);
-        bool local = _strnicmp(src->c_str(), "https://", 8) != 0;
-        std::string body, err;
-        bool ok = browse::Fetch(*src, true, kMaxJson, body, err);
-        delete src;
-        if (!ok)
-        {
-            // 404: no published release yet (drafts do not count, a private repo answers 404 too)
-            SetStatus("could not ask GitHub for the latest release: " + err);
-            { std::lock_guard<std::mutex> lk(g_mu); g_releaseLine = "Could not check for a new MTPlugins release (" + err + ")."; }
-            g_phase = Idle;
-            return;
-        }
+        r.local = _strnicmp(src.c_str(), "https://", 8) != 0;
+        std::string body;
+        if (!browse::Fetch(src, true, kMaxJson, body, err)) return false;
         Json root;
-        if (!Json::parse(body, root, err)) { SetStatus("the release answer is not JSON (" + err + ")"); g_phase = Idle; return; }
-        Release r;
-        r.local = local;
+        if (!Json::parse(body, root, err)) { err = "the answer is not JSON (" + err + ")"; return false; }
         r.version = root.str("tag_name");
         if (!r.version.empty() && (r.version[0] == 'v' || r.version[0] == 'V')) r.version.erase(0, 1);
-        std::vector<int> latest = browse::ParseVersion(r.version), mine = browse::ParseVersion(MTPLUGINS_VERSION);
-        if (latest.empty()) { SetStatus("the latest release has no version tag ('" + root.str("tag_name") + "')"); g_phase = Idle; return; }
-        if (!browse::Newer(latest, mine))
-        {
-            SetStatus("up to date (" MTPLUGINS_VERSION ", latest release " + r.version + ")");
-            { std::lock_guard<std::mutex> lk(g_mu); g_releaseLine = "MTPlugins " MTPLUGINS_VERSION " is up to date."; }
-            StampCheck();
-            g_phase = Idle;
-            return;
-        }
+        if (browse::ParseVersion(r.version).empty()) { err = "the release has no version tag ('" + root.str("tag_name") + "')"; return false; }
         r.page = root.str("html_url");
         if (!ValidHttps(r.page)) r.page = kReleases;
+        r.notes = root.str("body");
+        if (const Json* list = root.get("files")) { r.listUrl = list->str("url"); r.listSha = list->str("sha256"); r.from = list->str("from"); }
         if (const Json* assets = root.get("assets"))
             for (const Json& a : assets->a)
             {
                 std::string name = a.str("name"), url = a.str("browser_download_url"), digest = a.str("digest");
                 if (_strnicmp(name.c_str(), "MTPlugins-Setup", 15) != 0 || name.size() < 5 || _stricmp(name.c_str() + name.size() - 4, ".exe") != 0) continue;
-                if (!ValidHttps(url) && !(local && !url.empty())) continue;
+                if (!ValidHttps(url) && !(r.local && !url.empty())) continue;
                 r.setupUrl = url;
                 if (_strnicmp(digest.c_str(), "sha256:", 7) == 0 && digest.size() == 71) r.sha256 = digest.substr(7);
                 for (auto& c : r.sha256) c = char(tolower(static_cast<unsigned char>(c)));
             }
+        return true;
+    }
+
+    // From one experimental build to the next: no question, no Setup. Joining and changes to what only Setup installs go through Ask.
+    bool InBackground(const Release& r)
+    {
+        const std::vector<int> from = browse::ParseVersion(r.from);
+        return r.experimental && !r.back && update::ExperimentalBuild() && !r.listUrl.empty() && !from.empty()
+            && !browse::Newer(from, browse::ParseVersion(MTPLUGINS_VERSION)) && bgupdate::Possible();
+    }
+
+    struct Check { std::string stable, experimental; bool back = false; };      // experimental empty = not asked
+    void CheckWorker(void* arg)
+    {
+        RemoveOldSetups();
+        const Check c = *static_cast<Check*>(arg);
+        delete static_cast<Check*>(arg);
+        Release r, e;
+        std::string err, eerr;
+        bool ok = ReadRelease(c.stable, r, err);
+        if (!c.experimental.empty())
+        {
+            e.experimental = true;
+            if (!ReadRelease(c.experimental, e, eerr)) LOG("update: no experimental build: %s", eerr.c_str());
+            else if (!ok || browse::Newer(browse::ParseVersion(e.version), browse::ParseVersion(r.version))) { r = e; ok = true; }
+        }
+        if (!ok)
+        {
+            // 404: no published release yet (drafts do not count, a private repo answers 404 too)
+            SetStatus("could not read the latest release: " + err);
+            { std::lock_guard<std::mutex> lk(g_mu); g_releaseLine = "Could not check for a new MTPlugins release (" + err + ")."; }
+            g_phase = c.back ? BackError : Idle;
+            return;
+        }
+        r.back = c.back;
+        if (!c.back && !browse::Newer(browse::ParseVersion(r.version), browse::ParseVersion(MTPLUGINS_VERSION)))
+        {
+            SetStatus("up to date (" MTPLUGINS_VERSION ", latest " + std::string(r.experimental ? "experimental build " : "release ") + r.version + ")");
+            { std::lock_guard<std::mutex> lk(g_mu); g_releaseLine = "MTPlugins " MTPLUGINS_VERSION " is up to date."; }
+            StampCheck();
+            g_phase = Idle;
+            return;
+        }
+        if (r.experimental && !r.back && r.version == bgupdate::Bad())
+        {
+            SetStatus("experimental build " + r.version + " was taken back on this PC, waiting for a newer one");
+            { std::lock_guard<std::mutex> lk(g_mu); g_releaseLine = "The newest experimental build, " + r.version + ", was taken back on this PC. The next one is installed again."; }
+            StampCheck();
+            g_phase = Idle;
+            return;
+        }
+        if (InBackground(r))
+        {
+            SetStatus("downloading experimental build " + r.version + " in the background");
+            const bgupdate::Result got = bgupdate::Stage(r.version, r.listUrl, r.listSha, r.local, err);
+            if (got == bgupdate::Result::Ready) StampCheck();
+            const std::string line = got == bgupdate::Result::Ready || bgupdate::GoingBack() ? update::ExperimentalNote() : "Experimental build " + r.version + " could not be downloaded (" + err + "). MTPlugins tries again later.";
+            SetStatus(got == bgupdate::Result::Ready ? "experimental build " + r.version + " is ready" : "experimental build " + r.version + ": " + err);
+            { std::lock_guard<std::mutex> lk(g_mu); g_releaseLine = line; }
+            g_phase = Idle;
+            return;
+        }
         { std::lock_guard<std::mutex> lk(g_mu); g_rel = r; }
-        SetStatus("MTPlugins " + r.version + " is out (this is " MTPLUGINS_VERSION ")" + (r.setupUrl.empty() ? ", the release has no installer" : ""));
+        SetStatus("MTPlugins " + r.version + (r.back ? " is the release to go back to" : " is out") + " (this is " MTPLUGINS_VERSION ")" + (r.setupUrl.empty() ? ", it has no installer" : ""));
         g_phase = Found;
     }
 
@@ -190,14 +239,24 @@ namespace
         if (!browse::StartWorker(run, c)) { delete c; SetStatus("could not start the update thread"); g_phase = Idle; }
     }
 
-    void StartCheck()
+    uint64_t g_checkedAt = 0;              // main thread
+    void StartCheck(bool back = false)
     {
         int idle = Idle;
         if (!g_phase.compare_exchange_strong(idle, Checking)) return;
-        std::string src = Source();
+        g_checkedAt = GetTickCount64();
+        Check c;
+        c.back = back;
+        c.stable = Source();
+        if (c.stable.empty()) c.stable = kLatest;
+        if (!back && update::Experimental())
+        {
+            c.experimental = ExperimentalSource();
+            if (c.experimental.empty()) c.experimental = kExperimental;
+        }
         { std::lock_guard<std::mutex> lk(g_mu); g_releaseLine.clear(); }
-        SetStatus("checking " + (src.empty() ? std::string(kLatest) : src));
-        Wrap(CheckWorker, new std::string(src.empty() ? kLatest : src));
+        SetStatus("checking " + c.stable + (c.experimental.empty() ? "" : " and " + c.experimental));
+        Wrap(CheckWorker, new Check(c));
     }
 
     // ---- main thread ------------------------------------------------------------------------------------------
@@ -213,18 +272,22 @@ namespace
         { std::lock_guard<std::mutex> lk(g_mu); r = g_rel; }
         g_phase = Asking;
         g_releaseAsked = true;
-        StampCheck();
-        std::string q = "MTPlugins " + r.version + " is out (you have " MTPLUGINS_VERSION ").\n\n";
+        if (!r.back) StampCheck();
+        std::string q = "MTPlugins " + r.version + (r.experimental ? " (experimental build)" : "") + " is out (you have " MTPLUGINS_VERSION ").\n\n";
+        if (r.back) q = "Go back to MTPlugins " + r.version + "? You have the experimental build " MTPLUGINS_VERSION ".\n\n";
+        if (r.experimental && !r.notes.empty()) q += r.notes.substr(0, 1500) + "\n\n";
         if (r.setupUrl.empty())
         {
             if (Box(q + "Open the release page?", MB_YESNO | MB_ICONINFORMATION) == IDYES) OpenPage(r.page);
             g_phase = Idle;
             return;
         }
-        q += "Update now? It installs by itself with the plugins you have and keeps your settings. ";
+        q += r.back ? "It installs by itself with the plugins you have, keeps your settings and turns experimental builds off. "
+                    : "Update now? It installs by itself with the plugins you have and keeps your settings. ";
         if (app::IsLauncher()) q += "The launcher closes and opens again when it is done.";
         else q += std::string(app::Name()) + " closes now (you will be asked to save) and opens again when it is done.";
         if (Box(q, MB_YESNO | MB_ICONINFORMATION) != IDYES) { SetStatus("update to " + r.version + " declined for now"); g_phase = Idle; return; }
+        if (r.back) update::SetExperimental(false);
         g_phase = Downloading;
         Wrap(DownloadWorker, nullptr);
     }
@@ -302,6 +365,14 @@ namespace
         if (e == ERROR_CANCELLED) return;       // the user said no to the administrator prompt
         if (Box("The installer did not start (Windows error " + std::to_string(e) + ").\n\nOpen the release page to download it yourself?", MB_YESNO | MB_ICONWARNING) == IDYES)
             OpenPage(r.page);
+    }
+
+    void BackFailed()
+    {
+        std::string line;
+        { std::lock_guard<std::mutex> lk(g_mu); line = g_releaseLine; }
+        g_phase = Idle;
+        if (Box(line + "\n\nOpen the release page to download it yourself?", MB_YESNO | MB_ICONWARNING) == IDYES) OpenPage(kReleases);
     }
 
     void DownloadFailed()
@@ -424,19 +495,53 @@ namespace update
         LOG("update: plugin update question %s", on ? "on" : "off");
     }
 
+    bool ExperimentalBuild()
+    {
+        const std::vector<int> v = browse::ParseVersion(MTPLUGINS_VERSION);
+        return v.size() == 4 && v[3] > 0;
+    }
+    bool Experimental() { return GetPrivateProfileIntW(L"update", L"experimental", 0, Cfg().iniPath.c_str()) != 0; }
+    void SetExperimental(bool on)
+    {
+        WritePrivateProfileStringW(L"update", L"experimental", on ? L"1" : L"0", Cfg().iniPath.c_str());
+        LOG("update: experimental builds %s", on ? "on" : "off");
+        if (!on) bgupdate::DropPending();
+        if (on && Enabled() && (InstalledCopy() || !Source().empty())) StartCheck();
+    }
+    std::string ExperimentalNote()
+    {
+        const char* how = " when the launcher, Radiant and APE are all closed and you open one of them again.";
+        if (bgupdate::GoingBack()) return "Experimental build " + bgupdate::Previous() + " comes back" + how;
+        const std::string next = bgupdate::Pending();
+        return next.empty() ? "" : "Experimental build " + next + " is downloaded. It is put in place" + how;
+    }
+    void GoBackOneBuild()
+    {
+        const std::string before = bgupdate::Previous();
+        if (before.empty() || bgupdate::GoingBack()) return;
+        if (Box("Go back to MTPlugins " + before + "?\n\nIt comes back when the launcher, Radiant and APE are all closed and you open one of them again. "
+                MTPLUGINS_VERSION " is not installed again, the build after it is.", MB_YESNO | MB_ICONQUESTION, L"Experimental builds") == IDYES)
+            bgupdate::GoBack();
+    }
+    void GoBackToStable() { if (ExperimentalBuild()) StartCheck(true); }
+
     void StartupCheck()
     {
         if (g_startupDone) return;
         g_startupDone = true;
         // plugin updates: every app, dev builds too (only plugins installed from the list can be offered)
-        if (!PluginsEnabled()) SetPluginStatus("switched off ([update] plugins=0)");
+        if (!PluginsEnabled())
+        {
+            SetPluginStatus("switched off ([update] plugins=0)");
+            if (newplugins::Enabled() && !browse::Loaded() && !browse::Loading()) browse::Refresh();
+        }
         else { g_pluginsPending = true; SetPluginStatus("loading the plugin list"); if (!browse::Loaded() && !browse::Loading()) browse::Refresh(); }
         // MTPlugins release: the launcher at every start; an editor when no app finished a check in the last day (a user who
         // starts the editors without the launcher still hears about releases); installed copies only unless [update] url= is set
-        if (!app::IsLauncher())
+        if (!app::IsLauncher() && !(Experimental() && ExperimentalBuild()))      // a background check asks nothing
         {
             long long last = LastCheck(), age = static_cast<long long>(time(nullptr)) - last;
-            if (last > 0 && age >= 0 && age < kEditorQuietSeconds) { SetStatus("checked " + std::to_string(age / 3600) + " h ago (the launcher or an editor), an editor asks again after a day"); return; }
+            if (last > 0 && age >= 0 && age < EditorQuietSeconds()) { SetStatus("checked " + std::to_string(age / 3600) + " h ago (the launcher or an editor), an editor asks again after " + std::to_string(EditorQuietSeconds() / 3600) + " h"); return; }
         }
         if (!Enabled()) { SetStatus("switched off ([update] check=0)"); return; }
         if (!InstalledCopy() && Source().empty()) { SetStatus("dev build (host not in <game>\\bin\\plugins): no check"); return; }
@@ -480,7 +585,19 @@ namespace update
         try
         {
             bool ready = ReadyToAsk();      // an editor asks only with its window up and idle
-            if (ph == Found || ph == Downloaded || ph == DownloadError) { if (ready) { if (ph == Found) Ask(); else if (ph == Downloaded) Launch(); else DownloadFailed(); } }
+            static bool told = bgupdate::Reverted().empty();
+            if (!told && ready)
+            {
+                told = true;
+                Box("The experimental build " + bgupdate::Reverted() + " did not start properly twice, so MTPlugins " MTPLUGINS_VERSION " is back. "
+                    "The next build is installed as usual.\n\nTo report it: Plugins > Report a problem... collects the logs and crash dumps into a zip.", MB_OK | MB_ICONWARNING, L"Experimental builds");
+            }
+            // builds come often: look again every hour while a program stays open
+            if (ph == Idle && g_checkedAt && GetTickCount64() - g_checkedAt > 3600000 && ExperimentalBuild() && Enabled() && Experimental()) { StartCheck(); ph = g_phase; }
+            if (ph == Found || ph == Downloaded || ph == DownloadError || ph == BackError)
+            {
+                if (ready) { if (ph == Found) Ask(); else if (ph == Downloaded) Launch(); else if (ph == BackError) BackFailed(); else DownloadFailed(); }
+            }
             else if (ph == Idle && g_pluginsPending && !browse::Loading() && ReadyToAsk())
             {
                 g_pluginsPending = false;
@@ -511,8 +628,8 @@ namespace update
 
     std::string Status()
     {
-        static const char* names[] = { "idle", "checking", "found", "asking", "downloading", "downloaded", "download failed" };
+        static const char* names[] = { "idle", "checking", "found", "asking", "downloading", "downloaded", "download failed", "no release to go back to" };
         std::lock_guard<std::mutex> lk(g_mu);
-        return std::string("MTPlugins " MTPLUGINS_VERSION ", release question ") + (Enabled() ? "on" : "off") + ", plugin update question " + (PluginsEnabled() ? "on" : "off") + ", " + names[g_phase] + ": " + g_status;
+        return std::string("MTPlugins " MTPLUGINS_VERSION ", release question ") + (Enabled() ? "on" : "off") + ", plugin update question " + (PluginsEnabled() ? "on" : "off") + ", experimental builds " + (Experimental() ? "on" : "off") + ", " + names[g_phase] + ": " + g_status;
     }
 }

@@ -28,6 +28,8 @@
     <ClInclude Include="qhullstart.h" />
     <ClInclude Include="coalescetree.h" />
     <ClInclude Include="fastheap.h" />
+    <ClInclude Include="navside.h" />
+    <ClInclude Include="..\navshare.h" />
     <ClCompile Include="..\..\..\src\third_party\minhook\src\buffer.c" />
     <ClCompile Include="..\..\..\src\third_party\minhook\src\hook.c" />
     <ClCompile Include="..\..\..\src\third_party\minhook\src\trampoline.c" />

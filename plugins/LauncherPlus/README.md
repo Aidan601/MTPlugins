@@ -4,7 +4,8 @@ Faster builds and a few improvements for the Black Ops III Mod Tools Launcher. T
 
 ## Builds
 
-- Compile with BetterBuild: the compile step runs much faster (a large zombies map went from about 158 to about 36 seconds), with the same output as the stock compiler.
+- Compile with BetterBuild: the compile step runs much faster (a large zombies map went from about 158 to about 24 seconds), with output equivalent to the stock compiler's.
+- Nav mesh beside the compile: on larger maps a second compiler process builds the nav mesh and part of the collision while the first one does the rest. It needs about 6 GB of free memory, otherwise the compile runs as before. `nav_beside=0` under `[compile]` turns it off.
 - Smart compile: when only entities changed since the last compile, only the entities are compiled again (seconds instead of minutes).
 - Link with BetterBuild: faster links, and the localized and sound steps are skipped when their inputs did not change.
 - Map entity cache: the linker rebuilds the map's entity list from the map source (the map and every prefab) on every link; the result is kept and reused while none of those files changed. `cache_map_entities=0` under `[linker]` always rebuilds it.

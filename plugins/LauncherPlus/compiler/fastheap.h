@@ -42,6 +42,13 @@ namespace fastheap
     inline Chunk* g_chunks[kMaxChunks] = {};  // append-only, count published after the entry: lock-free readers
     inline volatile long g_chunkCount = 0;
     inline Class g_class[kClasses] = {};
+    // side arena: one chunk of its own, rewound for every pass that must see the same addresses each time
+    inline Class g_parked[kClasses] = {};  // the main lists while the side is in use
+    inline Chunk* g_mainChunk = nullptr;
+    inline Chunk* g_sideChunk = nullptr;
+    inline bool g_onSide = false;
+    inline long long g_sideLive = 0;       // side blocks not freed yet
+    inline unsigned long long g_sidePasses = 0, g_sideKept = 0;
     inline uint8_t g_classOf[kMaxSmall / 16 + 1] = {};
     inline volatile long g_lock = 0;
     inline unsigned long long g_allocs = 0, g_frees = 0, g_foreignFrees = 0, g_large = 0, g_reallocs = 0, g_pages = 0;
@@ -76,12 +83,18 @@ namespace fastheap
     // a fresh page for the class, false when the OS refuses memory
     inline bool NewPage(unsigned cls)
     {
-        Chunk* c = g_chunkCount ? g_chunks[g_chunkCount - 1] : nullptr;
-        if (c && c->nextPage == kPagesPerChunk) c = nullptr;
-        if (!c) c = NewChunk();
+        Chunk*& current = g_onSide ? g_sideChunk : g_mainChunk;
+        if (current && current->nextPage == kPagesPerChunk)
+        {
+            if (g_onSide) return false;   // the CRT serves the rest of this pass
+            current = nullptr;
+        }
+        if (!current) current = NewChunk();
+        Chunk* c = current;
         if (!c) return false;
         Page& pg = c->pages[c->nextPage];
         pg.cls = uint8_t(cls);
+        if (pg.used) delete[] pg.sizes;
         pg.used = true;
         pg.sizes = new uint16_t[kPage / kSizes[cls]]();
         Class& k = g_class[cls];
@@ -117,6 +130,7 @@ namespace fastheap
         Chunk* c = ChunkOf(p);
         Record(c, p, n);
         ++g_allocs;
+        g_sideLive += c == g_sideChunk;
         Unlock();
         return p;
     }
@@ -134,13 +148,40 @@ namespace fastheap
         return true;
     }
 
+    // Between the two calls every small block comes from the side arena. It starts empty each time
+    // (or on fresh pages while a block of an earlier pass still lives).
+    inline void EnterSide()
+    {
+        Lock();
+        memcpy(g_parked, g_class, sizeof g_class);
+        memset(g_class, 0, sizeof g_class);
+        if (g_sideChunk && !g_sideLive) g_sideChunk->nextPage = 0;
+        g_onSide = true;
+        Unlock();
+    }
+    inline void LeaveSide()
+    {
+        Lock();
+        memcpy(g_class, g_parked, sizeof g_class);
+        g_onSide = false;
+        ++g_sidePasses;
+        g_sideKept += g_sideLive != 0;
+        Unlock();
+    }
+
     inline void Release(void* p, Chunk* c)
     {
         const size_t offset = size_t(static_cast<uint8_t*>(p) - c->base);
         Lock();
-        Class& k = g_class[c->pages[offset / kPage].cls];
-        *static_cast<void**>(p) = k.freelist;
-        k.freelist = p;
+        const uint8_t cls = c->pages[offset / kPage].cls;
+        const bool side = c == g_sideChunk;
+        g_sideLive -= side;
+        if (!side || g_onSide)   // a side block freed after its pass waits for the rewind
+        {
+            Class& k = g_onSide && !side ? g_parked[cls] : g_class[cls];
+            *static_cast<void**>(p) = k.freelist;
+            k.freelist = p;
+        }
         ++g_frees;
         Unlock();
     }
@@ -251,7 +292,7 @@ namespace fastheap
 
     inline void Report(FILE* out)
     {
-        fprintf(out, "[BetterBuild] Fast Heap: %llu small allocations, %llu frees, %llu reallocs, %llu _msize, %llu _recalloc, %llu _expand, %llu large (CRT), %llu foreign frees, %llu pages in %zu chunks.\n",
-                g_allocs, g_frees, g_reallocs, g_msizes, g_recallocs, g_expands, g_large, g_foreignFrees, g_pages, size_t(g_chunkCount));
+        fprintf(out, "[BetterBuild] Fast Heap: %llu small allocations, %llu frees, %llu reallocs, %llu _msize, %llu _recalloc, %llu _expand, %llu large (CRT), %llu foreign frees, %llu pages in %zu chunks, %llu side passes (%llu left blocks).\n",
+                g_allocs, g_frees, g_reallocs, g_msizes, g_recallocs, g_expands, g_large, g_foreignFrees, g_pages, size_t(g_chunkCount), g_sidePasses, g_sideKept);
     }
 }

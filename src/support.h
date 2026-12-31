@@ -26,6 +26,7 @@ namespace support
     // what's new (main thread)
     void ShowWhatsNew();               // the window, any time (Plugins menu)
     void ShowAbout();                  // logo, version, author, license, links and the loaded plugins (Plugins menu)
+    int  LinkColor();                  // 0xRRGGBB readable on the theme in effect, -1 = Qt's own
     void MaybeShowWhatsNew();          // after the plugins loaded: once per MTPlugins version and application, and whenever a
                                        // loaded plugin (ours or a community one) is new or has another version since last time
 }

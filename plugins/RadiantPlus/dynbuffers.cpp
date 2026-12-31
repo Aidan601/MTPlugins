@@ -25,12 +25,14 @@ namespace
     const size_t kCursorWindow = 4u << 20;
     const uint64_t kFullLookMs = 2000;
     const uint64_t kCommitMargin = 4ull << 30;  // free commit that must stay after a copy is made
-    const uint64_t kPhysMargin = 2ull << 30;    // free RAM that must stay after a copy is made
-    const uint64_t kPhysDrop = 1ull << 30;      // twins are given back below this much free RAM
-    const double kVramStartShare = 0.6;         // video memory use after a new twin, share of the budget
-    const double kVramTwinShare = 0.25;         // all twins together, share of the budget
-    const double kVramDropShare = 0.9;          // twins are given back above this share of the budget
+    const uint64_t kCommitDrop = 3ull << 30;    // twins are given back below this much free commit
     const uint64_t kWatchMs = 1000;
+    const uint64_t kReturnMargin = 1ull << 30;  // free commit on top of the margin before twins come back
+    const uint64_t kReturnMs = 20000;           // the room has to last this long, four times longer after each give back
+    const uint64_t kReturnMaxMs = 1280000;
+    const DWORD kIdleMs = 3000;                 // no mouse or keyboard input for this long, the way back holds the editor
+    const UINT kSeedBytes = 64u << 20;          // read back in pieces of this size
+    const UINT kTwinStart = 32u << 20;          // a twin covers the written part only, at least this much
 
     // {6B1F3D52-9C0E-4E4B-A1B7-52D4F0C3A9E1}
     const GUID kTagGuid = { 0x6b1f3d52, 0x9c0e, 0x4e4b, { 0xa1, 0xb7, 0x52, 0xd4, 0xf0, 0xc3, 0xa9, 0xe1 } };
@@ -47,10 +49,15 @@ namespace
         ID3D11Buffer* twin;     // what draws read, nullptr until the first map
         uint8_t*      mem;      // what Radiant writes into
         UINT size, bind;
+        UINT twinSize;          // the twin covers [0, twinSize), it grows with the written part
+        bool outgrown;          // the twin could not grow, Radiant's own buffer takes over at Unmap
         UINT high;              // end of the written part
         bool fresh;             // holds nothing yet, so a new copy needs no content
         bool gaveUp;            // no twin could be made, the buffer stays Radiant's own
+        bool wantsBack;         // gave up for lack of memory, a twin is made when there is room again
+        bool ownMapped;         // Radiant's own buffer is mapped
         size_t cursor;          // end of the last written run
+        size_t cold;            // the copy is out of the working set up to here
         uint64_t lastFull;      // tick of the last whole look
         bool mapped;
     };
@@ -63,9 +70,12 @@ namespace
     ID3D11DeviceContext*  g_ctx = nullptr;
     ID3D11Device*         g_dev = nullptr;
     ID3D11Buffer*         g_scratch = nullptr;  // dynamic, carries one chunk to the GPU
-    IDXGIAdapter3*        g_adapter = nullptr;  // video memory budget, nullptr = unknown so no twins
+    IDXGIAdapter3*        g_adapter = nullptr;  // video memory budget for the log, nullptr = unknown
     uint64_t g_twinBytes = 0;
-    uint64_t g_lastWatch = 0;
+    uint64_t g_lastWatch = 0, g_lastLook = 0, g_lastGiveBack = 0;
+    uint64_t g_roomSince = 0;   // tick since when there is room for the twins to come back, 0 = none
+    int g_giveBacks = 0, g_returns = 0, g_grown = 0;
+    uint64_t g_testStart = 0;   // test harness: size a twin starts with, 0 = kTwinStart
     CreateBufferFn g_oCreateBuffer = nullptr;
     MapFn   g_oMap = nullptr;
     UnmapFn g_oUnmap = nullptr;
@@ -83,6 +93,13 @@ namespace
         return double(t.QuadPart) * 1000.0 / double(freq.QuadPart);
     }
 
+    bool Memory(MEMORYSTATUSEX& ms)
+    {
+        ms = {}; ms.dwLength = sizeof ms;
+        if (!GlobalMemoryStatusEx(&ms)) return false;
+        return true;
+    }
+
     Slot* Find(const void* res)
     {
         for (int i = 0; i < g_used; ++i)
@@ -92,7 +109,7 @@ namespace
 
     void FreeSlot(Slot* s)
     {
-        if (s->twin) { s->twin->Release(); --g_twins; g_twinBytes -= s->size; }
+        if (s->twin) { s->twin->Release(); --g_twins; g_twinBytes -= s->twinSize; }
         if (s->mem) VirtualFree(s->mem, 0, MEM_RELEASE);
         *s = Slot{};
         while (g_used > 0 && !g_slots[g_used - 1].dyn) --g_used;
@@ -159,23 +176,38 @@ namespace
         if (ib) ib->Release();
     }
 
-    // Gives the copy and the twin what a buffer from before the hooks holds, read back through a staging buffer
+    // Gives the copy what Radiant's buffer holds, read back in pieces. Empty pages stay untouched, so they take no RAM.
     bool Seed(Slot* s)
     {
         D3D11_BUFFER_DESC sd = {};
-        sd.ByteWidth = s->size; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        sd.ByteWidth = s->size < kSeedBytes ? s->size : kSeedBytes; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         ID3D11Buffer* staging = nullptr;
         if (FAILED(g_oCreateBuffer(g_dev, &sd, nullptr, &staging)) || !staging) return false;
-        g_ctx->CopyResource(staging, s->dyn);
-        D3D11_MAPPED_SUBRESOURCE map = {};
-        const bool ok = SUCCEEDED(g_oMap(g_ctx, staging, 0, D3D11_MAP_READ, 0, &map)) && map.pData;
+        static const uint8_t empty[kPage] = {};
+        bool ok = true;
+        s->high = 0;
+        for (UINT at = 0; ok && at < s->size; at += sd.ByteWidth)
+        {
+            const UINT len = s->size - at < sd.ByteWidth ? s->size - at : sd.ByteWidth;
+            const D3D11_BOX box = { at, 0, 0, at + len, 1, 1 };
+            g_ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, s->dyn, 0, &box);
+            D3D11_MAPPED_SUBRESOURCE map = {};
+            ok = SUCCEEDED(g_oMap(g_ctx, staging, 0, D3D11_MAP_READ, 0, &map)) && map.pData;
+            if (!ok) break;
+            const uint8_t* from = static_cast<const uint8_t*>(map.pData);
+            for (UINT p = 0; p < len; p += UINT(kPage))
+            {
+                const UINT n = len - p < kPage ? len - p : UINT(kPage);
+                if (!memcmp(from + p, empty, n)) continue;
+                memcpy(s->mem + at + p, from + p, n);
+                s->high = at + p + n;
+            }
+            g_oUnmap(g_ctx, staging, 0);
+        }
         if (ok)
         {
-            memcpy(s->mem, map.pData, s->size);
-            g_oUnmap(g_ctx, staging, 0);
             ResetWriteWatch(s->mem, s->size);
-            g_ctx->CopyResource(s->twin, s->dyn);
-            s->high = s->size;
+            s->cursor = s->high;
         }
         staging->Release();
         return ok;
@@ -186,21 +218,54 @@ namespace
         return g_adapter && SUCCEEDED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vi)) && vi.Budget;
     }
 
-    // Empty when a twin and copy of `size` bytes fit, else why not
+    // Room to spare over the written part, so a twin seldom grows
+    UINT TwinSize(const Slot* s, uint64_t written)
+    {
+        const uint64_t least = g_testStart ? g_testStart : kTwinStart;
+        uint64_t n = written < (128u << 20) ? written * 2 : written + written / 4;
+        if (n < least) n = least;
+        n = (n + 0xFFFF) & ~0xFFFFull;
+        return n > s->size ? s->size : UINT(n);
+    }
+
+    // Empty when a copy of `size` bytes fits, else why not. RAM does not count: Windows pages the copy out.
+    // Neither does video memory: a twin is never bigger than the buffer Radiant draws from without it.
     std::string NoRoom(uint64_t size)
     {
         char why[160] = {};
-        MEMORYSTATUSEX ms = {}; ms.dwLength = sizeof ms;
-        DXGI_QUERY_VIDEO_MEMORY_INFO vi = {};
-        if (!GlobalMemoryStatusEx(&ms)) snprintf(why, sizeof why, "memory status unknown");
+        MEMORYSTATUSEX ms;
+        if (!Memory(ms)) snprintf(why, sizeof why, "memory status unknown");
         else if (ms.ullAvailPageFile < size + kCommitMargin) snprintf(why, sizeof why, "free commit %llu MB", ms.ullAvailPageFile >> 20);
-        else if (ms.ullAvailPhys < size + kPhysMargin) snprintf(why, sizeof why, "free RAM %llu MB", ms.ullAvailPhys >> 20);
-        else if (!Vram(vi)) snprintf(why, sizeof why, "video memory budget unknown");
-        else if (double(vi.CurrentUsage + size) > double(vi.Budget) * kVramStartShare)
-            snprintf(why, sizeof why, "video memory %llu of %llu MB in use", vi.CurrentUsage >> 20, vi.Budget >> 20);
-        else if (double(g_twinBytes + size) > double(vi.Budget) * kVramTwinShare)
-            snprintf(why, sizeof why, "twins would pass a quarter of the %llu MB video memory budget", vi.Budget >> 20);
         return why;
+    }
+
+    ID3D11Buffer* NewTwin(const Slot* s, UINT bytes)
+    {
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = bytes; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = s->bind;
+        ID3D11Buffer* twin = nullptr;
+        return SUCCEEDED(g_oCreateBuffer(g_dev, &bd, nullptr, &twin)) ? twin : nullptr;
+    }
+
+    // Makes the twin reach `end`, what it holds moves over on the GPU
+    bool Grow(Slot* s, size_t end)
+    {
+        const UINT bytes = TwinSize(s, end);
+        const std::string why = NoRoom(0);
+        ID3D11Buffer* bigger = why.empty() ? NewTwin(s, bytes) : nullptr;
+        if (!bigger)
+        {
+            rp::Log("dynbuf: the twin of the %u MB buffer cannot grow to %u MB (%s)", s->size >> 20, bytes >> 20, why.empty() ? "allocation failed" : why.c_str());
+            return false;
+        }
+        const D3D11_BOX box = { 0, 0, 0, s->twinSize, 1, 1 };
+        g_ctx->CopySubresourceRegion(bigger, 0, 0, 0, 0, s->twin, 0, &box);
+        Rebind(s->twin, bigger);
+        s->twin->Release(); s->twin = bigger;
+        g_twinBytes += bytes - s->twinSize;
+        s->twinSize = bytes;
+        ++g_grown;
+        return true;
     }
 
     bool StartTwin(Slot* s)
@@ -214,35 +279,38 @@ namespace
         const std::string why = NoRoom(s->size);
         if (!why.empty())
         {
+            s->wantsBack = true;
             ++g_failed;
             rp::Log("dynbuf: no twin for the %u MB buffer %p (%s), it stays Radiant's own", s->size >> 20, static_cast<void*>(s->dyn), why.c_str());
             return false;
         }
         s->mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, s->size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
-        if (s->mem)
-        {
-            D3D11_BUFFER_DESC bd = {};
-            bd.ByteWidth = s->size; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = s->bind;
-            if (FAILED(g_oCreateBuffer(g_dev, &bd, nullptr, &s->twin))) s->twin = nullptr;
-        }
+        if (s->fresh) s->high = 0;
+        const bool filled = s->mem && (s->fresh || Seed(s));
+        s->twinSize = TwinSize(s, s->high);
+        s->twin = filled ? NewTwin(s, s->twinSize) : nullptr;
         if (!s->twin)
         {
             if (s->mem) { VirtualFree(s->mem, 0, MEM_RELEASE); s->mem = nullptr; }
+            s->twinSize = 0;
             ++g_failed;
             rp::Log("dynbuf: no twin for the %u MB buffer %p (allocation failed), it stays Radiant's own", s->size >> 20, static_cast<void*>(s->dyn));
             return false;
         }
-        if (!s->fresh && !Seed(s))
+        if (!s->fresh)
         {
-            s->twin->Release(); s->twin = nullptr;
-            VirtualFree(s->mem, 0, MEM_RELEASE); s->mem = nullptr;
-            ++g_failed;
-            return false;
+            const D3D11_BOX box = { 0, 0, 0, s->twinSize, 1, 1 };
+            g_ctx->CopySubresourceRegion(s->twin, 0, 0, 0, 0, s->dyn, 0, &box);
         }
         ++g_twins;
-        g_twinBytes += s->size;
+        g_twinBytes += s->twinSize;
+        s->cold = 0;
         Rebind(s->dyn, s->twin);
-        rp::Log("dynbuf: %u MB %s buffer %p drawn from a twin", s->size >> 20, s->bind == D3D11_BIND_VERTEX_BUFFER ? "vertex" : "index", static_cast<void*>(s->dyn));
+        MEMORYSTATUSEX after = {}; after.dwLength = sizeof after;
+        GlobalMemoryStatusEx(&after);
+        rp::Log("dynbuf: %u MB %s buffer %p drawn from a twin of %u MB (%llu MB free commit left)", s->size >> 20,
+                s->bind == D3D11_BIND_VERTEX_BUFFER ? "vertex" : "index", static_cast<void*>(s->dyn), s->twinSize >> 20,
+                (unsigned long long)(after.ullAvailPageFile >> 20));
         return true;
     }
 
@@ -281,7 +349,8 @@ namespace
                 if (end)
                 {
                     if (end > s->size) end = s->size;
-                    Send(s, begin, end);
+                    if (end > s->twinSize && !s->outgrown && !Grow(s, end)) s->outgrown = true;
+                    if (!s->outgrown) Send(s, begin, end);
                     if (end > s->high) s->high = UINT(end);
                     s->cursor = end;
                 }
@@ -314,6 +383,9 @@ namespace
         g_workMs += NowMs() - t0;
     }
 
+    void Watch();
+    void DropTwin(Slot* s);
+
     HRESULT STDMETHODCALLTYPE hk_CreateBuffer(ID3D11Device* dev, const D3D11_BUFFER_DESC* desc, const D3D11_SUBRESOURCE_DATA* init, ID3D11Buffer** out)
     {
         const HRESULT hr = g_oCreateBuffer(dev, desc, init, out);
@@ -345,7 +417,9 @@ namespace
             {
                 if (g_enabled) s->gaveUp = true;
                 s->fresh = false;
-                return g_oMap(ctx, res, sub, type, flags, out);
+                const HRESULT hr = g_oMap(ctx, res, sub, type, flags, out);
+                s->ownMapped = SUCCEEDED(hr);
+                return hr;
             }
         }
         s->mapped = true;
@@ -357,10 +431,15 @@ namespace
 
     void STDMETHODCALLTYPE hk_Unmap(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub)
     {
-        if (g_twins && ctx == g_ctx)
+        if (g_used && ctx == g_ctx)
         {
             Slot* s = Find(res);
-            if (s && s->mapped) { s->mapped = false; Upload(s); return; }
+            if (s) s->ownMapped = false;
+            // Watch() also runs here, not only on the tick: one draw can hold the main thread for seconds while
+            // memory runs out, and no twin is mapped at this point.
+            if (s && s->mapped) { s->mapped = false; Upload(s);
+                if (s->outgrown) { DropTwin(s); s->gaveUp = s->wantsBack = true; }
+                Watch(); return; }
         }
         g_oUnmap(ctx, res, sub);
     }
@@ -422,29 +501,75 @@ namespace
     void DropTwin(Slot* s)
     {
         Restore(s);
-        s->twin->Release(); s->twin = nullptr; --g_twins; g_twinBytes -= s->size;
+        s->twin->Release(); s->twin = nullptr; --g_twins; g_twinBytes -= s->twinSize; s->twinSize = 0; s->outgrown = false;
         VirtualFree(s->mem, 0, MEM_RELEASE); s->mem = nullptr;
         s->fresh = false; s->mapped = false;
     }
 
-    // Gives every twin back when video memory or RAM runs short later, textures keep loading after the first twins
+    // Written pages are only read again when a twin is given back: they leave the working set, but for the last ones
+    void Cool(Slot* s)
+    {
+        if (s->size < kSeedBytes || s->mapped) return;
+        const size_t end = s->cursor > kCursorWindow ? (s->cursor - kCursorWindow) & ~(kPage - 1) : 0;
+        if (end < s->cold) s->cold = end;
+        if (end > s->cold) { VirtualUnlock(s->mem + s->cold, end - s->cold); s->cold = end; }
+    }
+
+    // Gives every twin back when commit runs short. Not for video memory or RAM: Radiant's own buffers take more of the first, the copies are paged out.
     void Watch()
     {
         const uint64_t now = GetTickCount64();
         if (now - g_lastWatch < kWatchMs) return;
         g_lastWatch = now;
+        for (int i = 0; i < g_used; ++i) if (g_slots[i].twin) Cool(&g_slots[i]);
         char why[160] = {};
-        MEMORYSTATUSEX ms = {}; ms.dwLength = sizeof ms;
-        DXGI_QUERY_VIDEO_MEMORY_INFO vi = {};
-        if (Vram(vi) && double(vi.CurrentUsage) > double(vi.Budget) * kVramDropShare)
-            snprintf(why, sizeof why, "video memory %llu of %llu MB in use", vi.CurrentUsage >> 20, vi.Budget >> 20);
-        else if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys < kPhysDrop)
-            snprintf(why, sizeof why, "free RAM %llu MB", ms.ullAvailPhys >> 20);
+        MEMORYSTATUSEX ms;
+        const bool mem = Memory(ms);
+        // A machine runs out of commit while free RAM still looks healthy (standby pages count as free, commit does not),
+        // and an allocation Radiant does not check then kills the editor.
+        if (mem && ms.ullAvailPageFile < kCommitDrop)
+            snprintf(why, sizeof why, "free commit %llu MB", ms.ullAvailPageFile >> 20);
         if (!why[0]) return;
         const uint64_t bytes = g_twinBytes;
         for (int i = 0; i < g_used; ++i)
-            if (g_slots[i].dyn && g_slots[i].twin && !g_slots[i].mapped) { DropTwin(&g_slots[i]); g_slots[i].gaveUp = true; }
+            if (g_slots[i].dyn && g_slots[i].twin && !g_slots[i].mapped) { DropTwin(&g_slots[i]); g_slots[i].gaveUp = g_slots[i].wantsBack = true; }
+        if (now - g_lastGiveBack > kReturnMs) ++g_giveBacks;   // a mapped buffer follows a moment later, that is the same one
+        g_lastGiveBack = now;
+        g_roomSince = 0;
         rp::Log("dynbuf: %s, %llu MB of twins given back, Radiant draws its own buffers", why, (unsigned long long)((bytes - g_twinBytes) >> 20));
+    }
+
+    // Makes the twins again that were given up for lack of memory, once there has been room for a while and nobody works
+    void Return()
+    {
+        const uint64_t now = GetTickCount64();
+        if (now - g_lastLook < kWatchMs) return;
+        g_lastLook = now;
+        uint64_t bytes = 0;
+        for (int i = 0; i < g_used; ++i)
+            if (g_slots[i].dyn && !g_slots[i].twin && g_slots[i].wantsBack) bytes += g_slots[i].size;
+        if (!bytes) return;
+        MEMORYSTATUSEX ms;
+        const bool room = Memory(ms) && ms.ullAvailPageFile >= bytes + kCommitMargin + kReturnMargin;
+        if (!room) { g_roomSince = 0; return; }
+        if (!g_roomSince) { g_roomSince = now; return; }
+        uint64_t wait = kReturnMs;
+        for (int i = 1; i < g_giveBacks && wait < kReturnMaxMs; ++i) wait *= 4;
+        LASTINPUTINFO in = { sizeof in };
+        if (now - g_roomSince < wait || !GetLastInputInfo(&in) || GetTickCount() - in.dwTime < kIdleMs) return;
+        const double t0 = NowMs();
+        const uint64_t before = g_twinBytes;
+        for (int i = 0; i < g_used; ++i)
+        {
+            Slot* s = &g_slots[i];
+            if (!s->dyn || s->twin || !s->wantsBack || s->ownMapped) continue;
+            s->fresh = false;
+            s->gaveUp = s->wantsBack = !StartTwin(s);
+        }
+        g_roomSince = 0;
+        if (g_twinBytes == before) { ++g_giveBacks; return; }
+        ++g_returns;
+        rp::Log("dynbuf: room again, %llu MB of twins back in %.0f ms", (unsigned long long)((g_twinBytes - before) >> 20), NowMs() - t0);
     }
 
     std::string Status()
@@ -452,13 +577,13 @@ namespace
         char buf[600];
         DXGI_QUERY_VIDEO_MEMORY_INFO vi = {};
         const bool vram = Vram(vi);
-        int n = snprintf(buf, sizeof buf, "dynamic_buffers=%d hooked=%d twins=%d (%llu MB) vram=%llu/%llu MB maps=%llu uploads=%llu (%.1f MB) failed=%llu strays=%llu work=%.0f ms",
+        int n = snprintf(buf, sizeof buf, "dynamic_buffers=%d hooked=%d twins=%d (%llu MB) vram=%llu/%llu MB maps=%llu uploads=%llu (%.1f MB) failed=%llu strays=%llu work=%.0f ms given_back=%d returned=%d grown=%d",
                          g_enabled ? 1 : 0, g_hooked ? 1 : 0, g_twins, (unsigned long long)(g_twinBytes >> 20),
-                         (unsigned long long)(vram ? vi.CurrentUsage >> 20 : 0), (unsigned long long)(vram ? vi.Budget >> 20 : 0), (unsigned long long)g_maps, (unsigned long long)g_uploads, double(g_uploadBytes) / 1048576.0, (unsigned long long)g_failed, (unsigned long long)g_strays, g_workMs);
+                         (unsigned long long)(vram ? vi.CurrentUsage >> 20 : 0), (unsigned long long)(vram ? vi.Budget >> 20 : 0), (unsigned long long)g_maps, (unsigned long long)g_uploads, double(g_uploadBytes) / 1048576.0, (unsigned long long)g_failed, (unsigned long long)g_strays, g_workMs, g_giveBacks, g_returns, g_grown);
         for (int i = 0; i < g_used && n > 0 && n < int(sizeof buf) - 64; ++i)
             if (g_slots[i].dyn)
-                n += snprintf(buf + n, sizeof buf - n, "; %u MB %s %s, written to %u MB", g_slots[i].size >> 20, g_slots[i].bind == D3D11_BIND_VERTEX_BUFFER ? "vertex" : "index",
-                              g_slots[i].twin ? "twin" : "own", g_slots[i].high >> 20);
+                n += snprintf(buf + n, sizeof buf - n, "; %u MB %s %s of %u MB, written to %u MB", g_slots[i].size >> 20, g_slots[i].bind == D3D11_BIND_VERTEX_BUFFER ? "vertex" : "index",
+                              g_slots[i].twin ? "twin" : g_slots[i].wantsBack ? "own for now" : "own", (g_slots[i].twin ? g_slots[i].twinSize : g_slots[i].size) >> 20, g_slots[i].high >> 20);
         return buf;
     }
 }
@@ -497,7 +622,12 @@ void FindAdapter()
 
 void Tick()
 {
-    if (g_tried) { if (g_twins) Watch(); return; }
+    if (g_tried)
+    {
+        if (g_twins) Watch();
+        if (g_enabled && g_hooked) Return();
+        return;
+    }
     if (!g_enabled || !g_ctxGlobal || !*g_ctxGlobal) return;
     g_tried = true;
     if (!NativeD3D11()) { rp::Log("dynbuf: not Direct3D 11's own runtime, nothing to do"); return; }
@@ -545,12 +675,13 @@ bool Command(const std::string& c, std::string& reply)
         if (g_enabled)
         {
             g_tried = g_hooked;
-            for (int i = 0; i < kSlots; ++i) g_slots[i].gaveUp = false;
+            for (int i = 0; i < kSlots; ++i) g_slots[i].gaveUp = g_slots[i].wantsBack = false;
         }
         else if (g_hooked)
             for (int i = 0; i < kSlots; ++i)
                 if (g_slots[i].dyn && g_slots[i].twin) DropTwin(&g_slots[i]);
     }
+    else if (c.rfind("dynbuf start ", 0) == 0) g_testStart = strtoull(c.c_str() + 13, nullptr, 10) << 20;
     else if (c != "dynbuf" && c != "dynbuf status") { reply = "dynbuf [0|1|status]"; return true; }
     reply = Status();
     return true;

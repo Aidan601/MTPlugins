@@ -6,6 +6,11 @@
 #include "ray_guiding.h"
 #include "bake_guiding.h"
 #include "bake_fill.h"
+#include "bake_export.h"
+#include "bake_sun.h"
+#include "bake_probes.h"
+#include "bake_halfimages.h"
+#include "bake_worldspawn.h"
 #include "bake_gather.h"
 #include "bake_tracecache.h"
 #include "bake_lowrays.h"
@@ -22,11 +27,13 @@
 #include "assettouch.h"
 #include "filesearch.h"
 #include "meshload.h"
+#include "animpreview.h"
 #include "lightbounds.h"
 #include "lightpairs.h"
 #include "facearray.h"
 #include "matpin.h"
 #include "reccull.h"
+#include "smokeatlas.h"
 #include "recordarena.h"
 #include "filtercache.h"
 #include "fxswap.h"
@@ -95,6 +102,10 @@ namespace
     const uintptr_t kInflightJobs          = 0x145581E54;   // int: ray-tracing jobs in flight (capped at 8 by UpdateGI)
     const uintptr_t kToolbarBuild          = 0x14065BA50;   // every Build lighting slot, jumps to CCamWnd build 0x1402F31D0
     const uintptr_t kToolbarReload         = 0x14065BA90;   // Reload lighting from disk (also Cancel and reload)
+    const uintptr_t kCamCancelBake         = 0x1402F35C0;   // (CCamWnd*): clears the probe list, waits for nothing
+    const uintptr_t kReadbacksReady        = 0x141134710;   // bool(six 40-byte futures): polls, never waits
+    const uintptr_t kReadbackPump          = 0x140FF3870;   // bool(bool wait): collects finished GPU readbacks, only a running bake calls it
+    const uintptr_t kReleaseRenderSlot     = 0x140212F90;   // bool(unsigned slot): one of the four cubemap render slots
     // performance instrumentation
     const uintptr_t kMainStatusUpdater     = 0x14064BC40;
     const uintptr_t kMainUpdateWindows     = 0x14064C2B0;
@@ -227,11 +238,24 @@ namespace
     LARGE_INTEGER g_qpf = {};
     // Cancel guard: Radiant's cancel does not wait for running probe jobs, and a rebuild or reload before they finish
     // frees data they still read. A build or reload asked for meanwhile is held and replayed once they are done.
+    // A rebuild also waits for the cancelled probes' GPU readbacks, which nobody collects once the bake is gone:
+    // the tick collects them and the rebuild is held until they are in. Render slots of cancelled probes are handed back then,
+    // because Radiant frees a slot only when its probe finishes and stops baking without one.
     using ToolbarBuildFn  = void(__fastcall*)(void*, char, char);
     using ToolbarReloadFn = void(__fastcall*)(void*);
     bool            g_cancelGuard = true;   // [bake] cancel_guard
     ToolbarBuildFn  g_oToolbarBuild = nullptr;
     ToolbarReloadFn g_oToolbarReload = nullptr;
+    using CancelBakeFn     = __int64(__fastcall*)(uint8_t*);
+    using ReadbacksReadyFn = bool(__fastcall*)(void*);
+    using ReadbackPumpFn   = bool(__fastcall*)(bool);
+    using ReleaseSlotFn    = bool(__fastcall*)(unsigned);
+    CancelBakeFn     g_oCancelBake = nullptr;
+    ReadbacksReadyFn g_readbacksReady = nullptr;
+    ReadbackPumpFn   g_readbackPump = nullptr;
+    ReleaseSlotFn    g_releaseSlot = nullptr;
+    struct ProbeRef { uint8_t* data; volatile long* control; };   // a counted copy of Radiant's shared_ptr
+    std::vector<ProbeRef> g_cancelled;      // main thread only: probes of a cancelled bake with readbacks on the way or a render slot
     struct HeldAction { bool reload; void* mainWin; char sun, probes; };
     std::vector<HeldAction> g_held;         // main thread only
     uint64_t        g_heldSince = 0;
@@ -5237,16 +5261,38 @@ namespace
 
     std::atomic<long> g_v6DecompOomSkips{0};
 
-    int V6NullWriteFilter(unsigned code, EXCEPTION_POINTERS* ep)
+    // An MSVC throw carries the thrown class's descriptors as RVAs from the throwing module (the parameters are
+    // magic, object, ThrowInfo*, image base), so the class can be named without a catch that would have to match
+    // Radiant's own CRT.
+    bool V6ThrownBadAlloc(const EXCEPTION_RECORD* r)
     {
-        if (code != EXCEPTION_ACCESS_VIOLATION || !ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+        if (r->NumberParameters < 4 || (r->ExceptionInformation[0] & 0xFFFFFF00ull) != 0x19930500ull) return false;
+        const char* base = reinterpret_cast<const char*>(r->ExceptionInformation[3]);
+        const int32_t* info = reinterpret_cast<const int32_t*>(r->ExceptionInformation[2]);
+        if (!base || !info || !info[3]) return false;
+        const int32_t* types = reinterpret_cast<const int32_t*>(base + info[3]);
+        const int32_t n = types[0] < 8 ? types[0] : 8;
+        for (int32_t i = 0; i < n; ++i)
+        {
+            const int32_t* ct = reinterpret_cast<const int32_t*>(base + types[1 + i]);
+            if (strstr(base + ct[1] + 2 * sizeof(void*), "bad_alloc")) return true;   // TypeDescriptor::name
+        }
+        return false;
+    }
+
+    int V6DecompFaultFilter(unsigned code, EXCEPTION_POINTERS* ep)
+    {
+        if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
         const EXCEPTION_RECORD* r = ep->ExceptionRecord;
+        if (code == 0xE06D7363u) return V6ThrownBadAlloc(r) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+        if (code != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
         if (r->NumberParameters < 2 || r->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;   // writes only
         return r->ExceptionInformation[1] < 0x10000 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
     }
 
-    // Radiant hands malloc's result to its LZ4 block decompressor unchecked, so a refused allocation writes the
-    // block to address 0.
+    // Two ways this call dies when memory runs out: Radiant hands malloc's result to its LZ4 block decompressor
+    // unchecked, so a refused allocation writes the block to address 0, and the sizing step before it throws
+    // std::bad_alloc, which nothing above catches.
     // No C++ objects in this frame: __try needs a frame without unwinding.
     __int64 V6CallAssetDecomp(__int64 a1, void* file, bool* faulted)
     {
@@ -5254,7 +5300,7 @@ namespace
         {
             return g_oDeepAssetDecomp(a1, file);
         }
-        __except (V6NullWriteFilter(GetExceptionCode(), GetExceptionInformation()))
+        __except (V6DecompFaultFilter(GetExceptionCode(), GetExceptionInformation()))
         {
             *faulted = true;
             return a1;
@@ -5305,7 +5351,7 @@ namespace
                 ms.dwLength = sizeof(ms);
                 const unsigned long long freeMB = GlobalMemoryStatusEx(&ms) ? (ms.ullAvailPageFile >> 20) : 0;
                 rp::Log("crashguard: RADIANT IS OUT OF MEMORY (%llu MB free commit), asset cache entry '%s' dropped and "
-                        "converted again (#%ld; Radiant writes the block to address 0 and crashes here). "
+                        "converted again (#%ld; Radiant dies here on a refused allocation). "
                         "Close other programs or raise the page file: the next refused allocation may be one nothing guards.",
                         freeMB, g_v6AssetKey.c_str(), n);
             }
@@ -7627,6 +7673,59 @@ namespace
     }
     int InflightJobs() { return g_inflight ? *g_inflight : 0; }
 
+    // ---- Readbacks of cancelled probes ----
+    const size_t kProbeEntrySize = 112, off_Entry_Data = 40, off_Entry_Control = 48, off_Probe_Readbacks = 9936, off_Probe_Slot = 1056;
+
+    unsigned g_slotsFreed = 0;
+
+    void ReleaseProbe(const ProbeRef& p)
+    {
+        using ControlFn = void(__fastcall*)(volatile long*);
+        ControlFn* vt = *reinterpret_cast<ControlFn**>(const_cast<long*>(p.control));
+        if (InterlockedDecrement(p.control + 2) != 0) return;
+        vt[0](p.control);
+        if (InterlockedDecrement(p.control + 3) == 0) vt[1](p.control);
+    }
+    void ReleaseCancelledProbes()
+    {
+        std::vector<ProbeRef> all; all.swap(g_cancelled);
+        for (const ProbeRef& p : all) ReleaseProbe(p);
+    }
+    // Drops the probes whose readbacks have arrived, frees their render slots and returns how many are left.
+    int PendingReadbacks()
+    {
+        const size_t before = g_cancelled.size();
+        for (size_t i = 0; i < g_cancelled.size();)
+        {
+            const ProbeRef done = g_cancelled[i];
+            int& slot = *reinterpret_cast<int*>(done.data + off_Probe_Slot);
+            if (!g_readbacksReady(done.data + off_Probe_Readbacks) || (slot != -1 && InflightJobs() > 0)) { ++i; continue; }
+            if (slot >= 0 && slot < 4) { g_releaseSlot(unsigned(slot)); slot = -1; ++g_slotsFreed; }
+            g_cancelled.erase(g_cancelled.begin() + i);
+            ReleaseProbe(done);
+        }
+        if (before && g_cancelled.empty()) rp::Log("bake: the cancelled bake is cleared, %u render slot(s) freed so far", g_slotsFreed);
+        return int(g_cancelled.size());
+    }
+    __int64 __fastcall hk_CancelBake(uint8_t* cam)
+    {
+        uint8_t* b = *reinterpret_cast<uint8_t**>(cam + off_Cam_ProbesBegin);
+        uint8_t* e = *reinterpret_cast<uint8_t**>(cam + off_Cam_ProbesEnd);
+        if (g_cancelGuard && b && e > b && size_t(e - b) <= kProbeEntrySize * 65536)
+            for (; b < e; b += kProbeEntrySize)
+            {
+                const ProbeRef p{*reinterpret_cast<uint8_t**>(b + off_Entry_Data), *reinterpret_cast<volatile long**>(b + off_Entry_Control)};
+                if (!p.data || !p.control) continue;
+                if (*reinterpret_cast<int*>(p.data + off_Probe_Slot) == -1 && g_readbacksReady(p.data + off_Probe_Readbacks)) continue;
+                if (std::any_of(g_cancelled.begin(), g_cancelled.end(), [&](const ProbeRef& o) { return o.data == p.data; })) continue;
+                InterlockedIncrement(p.control + 2);
+                g_cancelled.push_back(p);
+            }
+        const __int64 r = g_oCancelBake(cam);
+        rp::Log("bake: cancelled, %d probe job(s) and %zu probe(s) with readbacks or a render slot left", InflightJobs(), g_cancelled.size());
+        return r;
+    }
+
     void Hold(const HeldAction& a)
     {
         if (g_held.empty()) g_heldSince = GetTickCount64();
@@ -7634,7 +7733,8 @@ namespace
         auto same = std::find_if(g_held.begin(), g_held.end(), [&](const HeldAction& h) { return h.reload == a.reload; });
         if (same != g_held.end()) *same = a; else g_held.push_back(a);
         ++g_heldTotal;
-        rp::Log("bake: cancel guard holds %s until %d cancelled probe job(s) finish", a.reload ? "the lighting reload" : "the build", InflightJobs());
+        rp::Log("bake: cancel guard holds %s until %d cancelled probe job(s) finish and %zu cancelled probe(s) are cleared",
+                a.reload ? "the lighting reload" : "the build", InflightJobs(), g_cancelled.size());
     }
 
     void __fastcall hk_ToolbarBuild(void* mainWin, char sun, char probes)
@@ -7643,22 +7743,31 @@ namespace
         const int inflight = InflightJobs();
         const bool active = BakeStateActive(CamWnd());
         rp::Log("bake: build requested (sun %d, probes %d): %d probe job(s) in flight, bake %s", sun ? 1 : 0, probes ? 1 : 0, inflight, active ? "active" : "idle");
-        if (g_cancelGuard && (inflight > 0 || !g_held.empty()) && !active)
+        if (g_cancelGuard && (inflight > 0 || PendingReadbacks() > 0 || !g_held.empty()) && !active)
         { Hold({false, mainWin, sun, probes}); return; }
         g_oToolbarBuild(mainWin, sun, probes);
     }
     void __fastcall hk_ToolbarReload(void* mainWin)
     {
-        if (g_cancelGuard && (InflightJobs() > 0 || !g_held.empty())) { Hold({true, mainWin, 0, 0}); return; }
+        if (g_cancelGuard && (InflightJobs() > 0 || PendingReadbacks() > 0 || !g_held.empty())) { Hold({true, mainWin, 0, 0}); return; }
         g_oToolbarReload(mainWin);
     }
 
-    // From the tick: replay held actions once no job is left (or after 60 s if the counter never drops).
+    // From the tick: replay held actions once no job or readback is left. After 60 s a stuck job counter is ignored,
+    // while missing readbacks drop the action, because Radiant would wait for them for an hour.
     void ReleaseHeld()
     {
+        if (!g_cancelled.empty()) g_readbackPump(false);
+        const int readbacks = PendingReadbacks();
         if (g_held.empty()) return;
         const bool timeout = GetTickCount64() - g_heldSince > 60000;
-        if (InflightJobs() > 0 && !timeout) return;
+        if ((InflightJobs() > 0 || readbacks > 0) && !timeout) return;
+        if (readbacks > 0)
+        {
+            rp::Log("bake: cancel guard drops %zu held action(s), the readbacks of %d cancelled probe(s) never arrived", g_held.size(), readbacks);
+            g_held.clear();
+            return;
+        }
         std::vector<HeldAction> run; run.swap(g_held);
         rp::Log("bake: cancel guard releases %zu held action(s) after %.1f s%s", run.size(), double(GetTickCount64() - g_heldSince) / 1000.0,
                 timeout ? " (timeout, jobs still counted)" : "");
@@ -8057,10 +8166,15 @@ namespace
         g_bakeAvail = true;
         void* build = rp::host->RadiantAddress(rp::self, kToolbarBuild);
         void* reload = rp::host->RadiantAddress(rp::self, kToolbarReload);
-        const bool guard = build && reload &&
+        void* cancel = rp::host->RadiantAddress(rp::self, kCamCancelBake);
+        g_readbacksReady = reinterpret_cast<ReadbacksReadyFn>(rp::host->RadiantAddress(rp::self, kReadbacksReady));
+        g_readbackPump = reinterpret_cast<ReadbackPumpFn>(rp::host->RadiantAddress(rp::self, kReadbackPump));
+        g_releaseSlot = reinterpret_cast<ReleaseSlotFn>(rp::host->RadiantAddress(rp::self, kReleaseRenderSlot));
+        const bool guard = build && reload && cancel && g_readbacksReady && g_readbackPump && g_releaseSlot &&
+            rp::host->Detour(rp::self, cancel, reinterpret_cast<void*>(&hk_CancelBake), reinterpret_cast<void**>(&g_oCancelBake)) &&
             rp::host->Detour(rp::self, build, reinterpret_cast<void*>(&hk_ToolbarBuild), reinterpret_cast<void**>(&g_oToolbarBuild)) &&
             rp::host->Detour(rp::self, reload, reinterpret_cast<void*>(&hk_ToolbarReload), reinterpret_cast<void**>(&g_oToolbarReload));
-        if (!guard) { g_cancelGuard = false; rp::Log("bake: toolbar build/reload detours failed, cancel guard unavailable"); }
+        if (!guard) { g_cancelGuard = false; rp::Log("bake: cancel/build/reload detours failed, cancel guard unavailable"); }
         rp::Log("bake: boost=%d budget_ms=%d redraw_ms=%d cancel_guard=%d", g_boost ? 1 : 0, g_boostBudgetMs, g_boostRedrawMs, g_cancelGuard ? 1 : 0);
     }
 
@@ -8076,8 +8190,13 @@ namespace
         else if (!running && g_bakeActive)
         {
             g_bakeActive = false;
+            rp::Log("bake: %s", br::bakeworld::Status().c_str());
+            rp::Log("bake: %s", br::bakeexport::Status().c_str());
+            rp::Log("bake: %s", br::bakesun::Status().c_str());
+            rp::Log("bake: %s", br::bakeprobes::Status().c_str());
             rp::Log("bake: %s", br::bakefill::Status().c_str());
             rp::Log("bake: %s", br::bakegather::Status().c_str());
+            rp::Log("bake: %s", br::halfimages::Status().c_str());
             br::bakegather::ClearStats();
             rp::Log("bake: %s", br::baketrace::Status().c_str());
             br::baketrace::ClearStats();
@@ -8906,8 +9025,13 @@ namespace
             br::bakell::SetupEditor(env, &DraftWanted, &DraftBusy);
             SetupDraftRadio();
             br::bakeguide::Setup(env);
+            br::bakeworld::Setup(env);
+            br::bakeexport::Setup(env);
+            br::bakesun::Setup(env, true);
+            br::bakeprobes::Setup(env, false);
             br::bakefill::Setup(env);
             br::bakegather::Setup(env);
+            br::halfimages::Setup(env);
             br::baketrace::Setup(env, DxvkPluginDir() + L"\\trace_cache");
         }
         SetupPerfV2();
@@ -8939,6 +9063,7 @@ namespace
         br::reccull::Setup();
         br::filtercache::Setup();
         br::fxswap::Setup();
+        br::smokeatlas::Setup();
         br::fxpreview::Setup();
         br::prefabexplore::Setup();
         br::gdtreload::Setup();
@@ -8952,6 +9077,7 @@ namespace
         br::prefswin::Setup();
         br::rotgizmo::Setup();
         br::gamefov::Setup();
+        br::animpreview::Setup();
         br::campresets::Setup();
         br::actionlog::Setup();
         discordrpc::Setup("radiant", "Radiant");
@@ -8967,6 +9093,7 @@ namespace
 
     void OnUnload(void)
     {
+        ReleaseCancelledProbes();
         StopProfile();
         DeepStop();
         CensusStop();
@@ -9001,6 +9128,14 @@ namespace
         br::dynbuffers::Shutdown();
         br::actionlog::Shutdown();
         RemoveDraftRadio();
+        // Probe jobs run the bake hooks on Radiant's worker threads: none may be left when the hooks go.
+        const ULONGLONG jobsFrom = GetTickCount64();
+        const int jobs = InflightJobs();
+        while (InflightJobs() > 0 && GetTickCount64() - jobsFrom < 30000) Sleep(20);
+        if (jobs > 0) rp::Log("bake: waited %llu ms for %d probe job(s) before the unload, %d left", GetTickCount64() - jobsFrom, jobs, InflightJobs());
+        br::bakeprobes::Shutdown();
+        br::halfimages::Shutdown();
+        br::bakesun::Shutdown();
         br::bakeguide::Shutdown();
         br::crashguard::Shutdown();
         br::theme::Shutdown();
@@ -9020,6 +9155,7 @@ namespace
     // The asset-cache touch skip (map_skip_asset_timestamp) is on all session. From here to 3 s after the load the skipped touches wait, then br::assettouch sets them.
     void OnMapLoading(const wchar_t* path)
     {
+        ReleaseCancelledProbes();
         g_v6TouchTailUntil = 0;
         if (g_v6SkipLoadTimestamps) V6SetTimestampBypass(true);
         br::filesearch::LoadBegin();
@@ -9147,11 +9283,13 @@ namespace
         if (br::loadpf::Command(c, reply)) return reply.c_str();
         if (br::filesearch::Command(c, reply)) return reply.c_str();
         if (br::meshload::Command(c, reply)) return reply.c_str();
+        if (br::animpreview::Command(c, reply)) return reply.c_str();
         if (br::lightbounds::Command(c, reply)) return reply.c_str();
         if (br::lightpairs::Command(c, reply)) return reply.c_str();
         if (br::facearray::Command(c, reply)) return reply.c_str();
         if (br::matpin::Command(c, reply)) return reply.c_str();
         if (br::reccull::Command(c, reply)) return reply.c_str();
+        if (br::smokeatlas::Command(c, reply)) return reply.c_str();
         if (br::recordarena::Command(c, reply)) return reply.c_str();
         if (br::filtercache::Command(c, reply)) return reply.c_str();
         if (br::fxswap::Command(c, reply)) return reply.c_str();
@@ -9833,7 +9971,7 @@ namespace
             if (reply.empty()) reply = "(none)";
             return reply.c_str();
         }
-        if (c == "bake" || c == "bake status") { reply = BakeStatus() + "\n" + br::bakeguide::Summary() + "\n" + br::bakefill::Status() + "\n" + br::bakegather::Status() + "\n" + br::baketrace::Status() + "\n" + br::bakell::Status(); return reply.c_str(); }
+        if (c == "bake" || c == "bake status") { reply = BakeStatus() + "\n" + br::bakeguide::Summary() + "\n" + br::bakeworld::Status() + "\n" + br::bakeexport::Status() + "\n" + br::bakesun::Status() + "\n" + br::bakeprobes::Status() + "\n" + br::halfimages::Status() + "\n" + br::bakefill::Status() + "\n" + br::bakegather::Status() + "\n" + br::baketrace::Status() + "\n" + br::bakell::Status(); return reply.c_str(); }
         if (c == "bake guard 0" || c == "bake guard 1")
         {
             if (!g_oToolbarBuild) { reply = "cancel guard unavailable (detours failed)"; return reply.c_str(); }
@@ -10076,7 +10214,7 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.apiVersion = MODTOOLS_PLUGIN_API_VERSION;
     api.name = "RadiantPlus";
     api.displayName = "Radiant+";
-    api.version = "1.2.0";
+    api.version = "1.2.1";
     api.author = "Figglebottom";
     api.description = "QOL fixes and improvements to Radiant.";
     api.url = "https://github.com/Aidan601/MTPlugins/tree/main/plugins/RadiantPlus";

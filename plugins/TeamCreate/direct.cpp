@@ -27,7 +27,7 @@ namespace
     constexpr int kMaxLinks = 8;
     constexpr int kLeaseSeconds = 3600;
     constexpr ULONGLONG kRenewMs = 20 * 60 * 1000;
-    constexpr size_t kMaxRequest = 4096;
+    constexpr size_t kMaxRequest = 256 * 1024 + 4096;   // a client also sends the file pieces the host asked for
     constexpr int kPunchMs = 10000;                 // both sides dial each other this long
     const char* kStunServers = "stun.nextcloud.com:443,stun.voipgate.com:3478,stun.freeswitch.org:3478";   // STUN over TCP
 
@@ -414,16 +414,18 @@ namespace
             if (ok) { net::Writer w; w.u8(1); ok = direct::SendFrame(s, net::MSG_DIRECT_HELLO, w.buf); }
             if (ok) LOG("direct: a peer opened its link");
             SetTimeouts(s, 120000, 60000);
-            uint64_t served = 0;
+            uint64_t served = 0, taken = 0;
             while (ok && !g_stop)
             {
                 uint16_t replyType = 0; std::vector<uint8_t> reply; direct::Serve serve;
                 if (!direct::ReadFrame(s, type, payload, kMaxRequest)) break;
                 { std::lock_guard<std::mutex> lock(g_m); auto it = g_serves.find(type); if (it != g_serves.end()) serve = it->second; }
-                if (!serve || !serve(type, payload, replyType, reply) || !direct::SendFrame(s, replyType, reply)) break;
+                if (!serve || !serve(type, payload, replyType, reply)) break;
+                if (!replyType) { taken += payload.size(); continue; }
+                if (!direct::SendFrame(s, replyType, reply)) break;
                 served += reply.size();
             }
-            if (ok) LOG("direct: a peer's link closed (%.1f MB sent)", served / 1048576.0);
+            if (ok) LOG("direct: a peer's link closed (%.1f MB sent, %.1f MB received)", served / 1048576.0, taken / 1048576.0);
         }
         catch (...) {}
         { std::lock_guard<std::mutex> lock(g_m); g_linkSocks.erase(s); }
@@ -585,6 +587,13 @@ namespace direct
         if (!IsRoutable(ip) && rp::ConfigGet("direct", "test_offer", "").empty()) return;
         g_punches.push_back({ ip, port });
     }
+    void HostRevoke()
+    {
+        std::lock_guard<std::mutex> lock(g_m);
+        if (!g_thread.joinable() || g_done) return;
+        g_offer.token = Token(); g_punches.clear();
+        for (SOCKET s : g_linkSocks) shutdown(s, SD_BOTH);      // its own thread closes it
+    }
     void HostStop(bool wait)
     {
         std::unique_lock<std::mutex> lock(g_m);
@@ -635,6 +644,7 @@ namespace direct
         if (k == kNoSock) why = "the host refused the link";
         return k;
     }
+    void Shut(Sock s) { if (s != kNoSock) shutdown(SOCKET(s), SD_BOTH); }
     void Close(Sock s) { if (s != kNoSock) { shutdown(SOCKET(s), SD_BOTH); closesocket(SOCKET(s)); } }
     bool SendFrame(Sock s, uint16_t type, const std::vector<uint8_t>& payload)
     {

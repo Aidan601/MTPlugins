@@ -10,9 +10,16 @@
 #include "../../../src/third_party/minhook/include/MinHook.h"
 #include "../../RadiantPlus/bake_guiding.h"
 #include "../../RadiantPlus/bake_fill.h"
+#include "../../RadiantPlus/bake_export.h"
+#include "../../RadiantPlus/bake_sun.h"
+#include "../../RadiantPlus/bake_probes.h"
+#include "../../RadiantPlus/bake_halfimages.h"
+#include "../../RadiantPlus/bake_worldspawn.h"
 #include "../../RadiantPlus/bake_gather.h"
 #include "../../RadiantPlus/bake_tracecache.h"
 #include "../../RadiantPlus/bake_lowrays.h"
+#include "ahead.h"
+#include "light_load.h"
 #include "light_prefetch.h"
 
 namespace
@@ -36,6 +43,7 @@ namespace
     SRWLOCK g_logLock = SRWLOCK_INIT;
     bool g_started = false;
     volatile bool g_exiting = false;
+    FILETIME g_startTime = {};
 
     std::wstring Parent(const std::wstring& p) { return p.substr(0, p.find_last_of(L"\\/")); }
 
@@ -126,10 +134,11 @@ namespace
     void Set(const char* key, const char* value) { WritePrivateProfileStringW(L"light", Wide(key).c_str(), Wide(value).c_str(), g_ini.c_str()); }
 
     void* Address(uintptr_t ida) { return reinterpret_cast<void*>(ida); }
+    bool g_queueHooks = false;   // every MH_EnableHook lists the system's threads (0.1 to 0.3 s), so hooks made together are enabled together
     bool Detour(void* target, void* detour, void** original)
     {
         if (MH_CreateHook(target, detour, original) != MH_OK) return false;
-        if (MH_EnableHook(target) != MH_OK) { MH_RemoveHook(target); return false; }
+        if ((g_queueHooks ? MH_QueueEnableHook(target) : MH_EnableHook(target)) != MH_OK) { MH_RemoveHook(target); return false; }
         return true;
     }
 
@@ -189,6 +198,7 @@ namespace
     char __fastcall hk_LedHandler(void* app, void* args)
     {
         br::bakeguide::ApplyRenderOptions();   // after Radiant resets the render options, before the export
+        lightload::BeforeMaps();
         const char keepRunning = g_oLedHandler(app, args);
         const int code = *reinterpret_cast<volatile int*>(kExitCode);
         char line[128];
@@ -204,6 +214,27 @@ namespace
         return keepRunning;
     }
 
+    // Loaded beside the compile: nothing is baked or written before the launcher's Light step claims this run.
+    void WaitForClaim()
+    {
+        wchar_t name[200] = {};
+        if (!GetEnvironmentVariableW(ahead::kGateVariable, name, 200)) return;
+        HANDLE gate = OpenEventW(SYNCHRONIZE, FALSE, name);
+        if (!gate) TerminateProcess(GetCurrentProcess(), ahead::kStaleExit);
+        const ULONGLONG t0 = GetTickCount64();
+        WaitForSingleObject(gate, INFINITE);
+        CloseHandle(gate);
+        const std::wstring changed = lightpf::ChangedSince(g_startTime);
+        if (!changed.empty())
+        {
+            Log(("claim refused, changed since the load: " + Ansi(changed)).c_str());
+            TerminateProcess(GetCurrentProcess(), ahead::kStaleExit);
+        }
+        char line[96];
+        snprintf(line, sizeof line, "claimed after waiting %.1f s with the map loaded", double(GetTickCount64() - t0) / 1000.0);
+        Log(line);
+    }
+
     int64_t __fastcall hk_UpdateGI(uint8_t* cam, char tickMode)
     {
         if (!g_cam)
@@ -211,9 +242,14 @@ namespace
             // the map is loaded: the load's opens are what the next Light step prefetches
             const std::string prefetch = lightpf::Save();
             if (!prefetch.empty()) { Log(prefetch.c_str()); Say(prefetch + "."); }
+            WaitForClaim();
+            lightload::BakeBegins();   // after the claim: its file touches open exclusively and could fail the compile's reads
+            lightload::StopAfterLoad();
         }
         g_cam = cam;
         const int64_t r = g_oUpdateGI(cam, tickMode);
+        br::bakesun::AfterUpdate();
+        br::bakeprobes::AfterUpdate();
         if (g_timeline && cam) { try { Timeline(cam); } catch (...) {} }
         return r;
     }
@@ -238,8 +274,14 @@ extern "C" __declspec(dllexport) DWORD WINAPI BuildPlusLightStart(void*)
         g_log = CreateFileW(g_logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 
         if (MH_Initialize() != MH_OK) return 0;
+        g_queueHooks = true;
+        GetSystemTimeAsFileTime(&g_startTime);
         if (Get("prefetch_files", "1") == "1") lightpf::Start(dir, &Log);   // first: the map load starts when we return
+        // a first Light step converts assets, which must not run beside the compile's own conversions
+        if (GetEnvironmentVariableW(ahead::kGateVariable, nullptr, 0) && !lightpf::HasList()) return 0;
         if (!Detour(Address(kUpdateGI), reinterpret_cast<void*>(&hk_UpdateGI), reinterpret_cast<void**>(&g_oUpdateGI))) return 0;
+        lightload::Start(Norm(Get("load_fast", "1")), [](unsigned long long a) { return Address(uintptr_t(a)); }, &Detour,
+                         [](bool on) { g_queueHooks = on; if (!on) MH_ApplyQueued(); }, &Log, &Get);
         br::bakeguide::Env env{};
         env.address = &Address;
         env.detour = &Detour;
@@ -251,13 +293,21 @@ extern "C" __declspec(dllexport) DWORD WINAPI BuildPlusLightStart(void*)
         // the draft tier changes the ray tables of every quality, so only Low bakes get it
         if (wcsstr(GetCommandLineW(), L"+low")) br::bakell::Setup(env);
         br::bakeguide::Setup(env);
+        br::bakeworld::Setup(env);
+        br::bakeexport::Setup(env);
+        br::bakesun::Setup(env, false);
+        br::bakeprobes::Setup(env, true);
         br::bakefill::Setup(env);
         br::bakegather::Setup(env);
+        br::halfimages::Setup(env);
         br::baketrace::Setup(env, dir + L"\\trace_cache");
         g_timeline = Get("timeline", "0") == "1";
         g_fastExit = Get("fast_exit", "1") == "1";
         if (!Detour(Address(kLedHandler), reinterpret_cast<void*>(&hk_LedHandler), reinterpret_cast<void**>(&g_oLedHandler)))
         { g_fastExit = false; Log("fast exit unavailable (hook failed)"); }
+        g_queueHooks = false;
+        if (MH_ApplyQueued() != MH_OK) { MH_DisableHook(MH_ALL_HOOKS); return 0; }
+        Log("hooks enabled");
         g_started = true;
         const std::string adaptive = Get("adaptive", "map"), cone = Get("cone", "1");
         Say("Lighting through BetterBuild: adaptive sampling " + (adaptive == "map" ? std::string("as set on each probe") : "at least " + adaptive) +
@@ -277,10 +327,16 @@ namespace
         if (!g_started || InterlockedExchange(&done, 1)) return;
         const std::string summary = br::bakeguide::Summary();
         Log(summary.c_str());
+        Log(br::bakeworld::Status().c_str());
+        Log(br::bakeexport::Status().c_str());
+        Log(br::bakesun::Status().c_str());
+        Log(br::bakeprobes::Status().c_str());
         Log(br::bakefill::Status().c_str());
         Log(br::bakegather::Status().c_str());
+        Log(br::halfimages::Status().c_str());
         Log(br::baketrace::Status().c_str());
         Log(br::bakell::Status().c_str());
+        if (!g_exiting) lightload::Finish();   // waits for a worker, never under the loader lock
         const size_t cut = summary.find("; gather jobs");
         Say("Light bake: " + (cut == std::string::npos ? summary : summary.substr(0, cut)) + ".");
         if (g_log != INVALID_HANDLE_VALUE) FlushFileBuffers(g_log);

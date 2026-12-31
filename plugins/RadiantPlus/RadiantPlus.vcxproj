@@ -86,6 +86,11 @@ xcopy /y /i /d /e "$(SolutionDir)themes" "$(SolutionDir)build\$(Configuration)\p
     <ClCompile Include="bake_guiding.cpp" />
     <ClCompile Include="cone_correct.cpp" />
     <ClCompile Include="bake_fill.cpp" />
+    <ClCompile Include="bake_worldspawn.cpp" />
+    <ClCompile Include="bake_export.cpp" />
+    <ClCompile Include="bake_sun.cpp" />
+    <ClCompile Include="bake_probes.cpp" />
+    <ClCompile Include="bake_halfimages.cpp" />
     <ClCompile Include="bake_gather.cpp" />
     <ClCompile Include="bake_tracecache.cpp" />
     <ClCompile Include="bake_lowrays.cpp" />
@@ -105,8 +110,10 @@ xcopy /y /i /d /e "$(SolutionDir)themes" "$(SolutionDir)build\$(Configuration)\p
     <ClCompile Include="facearray.cpp" />
     <ClCompile Include="matpin.cpp" />
     <ClCompile Include="reccull.cpp" />
+    <ClCompile Include="smokeatlas.cpp" />
     <ClCompile Include="recordarena.cpp" />
     <ClCompile Include="meshload.cpp" />
+    <ClCompile Include="animpreview.cpp" />
     <ClCompile Include="lightbounds.cpp" />
     <ClCompile Include="lightpairs.cpp" />
     <ClCompile Include="filtercache.cpp" />
@@ -141,7 +148,13 @@ xcopy /y /i /d /e "$(SolutionDir)themes" "$(SolutionDir)build\$(Configuration)\p
     <ClInclude Include="bake_guiding.h" />
     <ClInclude Include="cone_correct.h" />
     <ClInclude Include="bake_fill.h" />
+    <ClInclude Include="bake_worldspawn.h" />
+    <ClInclude Include="bake_export.h" />
+    <ClInclude Include="bake_sun.h" />
+    <ClInclude Include="bake_probes.h" />
+    <ClInclude Include="bake_halfimages.h" />
     <ClInclude Include="bake_gather.h" />
+    <ClInclude Include="bake_reach.h" />
     <ClInclude Include="bake_tracecache.h" />
     <ClInclude Include="bake_lowrays.h" />
     <ClInclude Include="crashguard.h" />
@@ -159,8 +172,10 @@ xcopy /y /i /d /e "$(SolutionDir)themes" "$(SolutionDir)build\$(Configuration)\p
     <ClInclude Include="facearray.h" />
     <ClInclude Include="matpin.h" />
     <ClInclude Include="reccull.h" />
+    <ClInclude Include="smokeatlas.h" />
     <ClInclude Include="recordarena.h" />
     <ClInclude Include="meshload.h" />
+    <ClInclude Include="animpreview.h" />
     <ClInclude Include="lightbounds.h" />
     <ClInclude Include="lightpairs.h" />
     <ClInclude Include="filtercache.h" />

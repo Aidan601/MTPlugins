@@ -31,6 +31,8 @@
 #include "log.h"
 #include "version.h"
 #include "browse.h"
+#include "update.h"
+#include "bgupdate.h"
 #include "festive.h"
 
 #pragma comment(lib, "shell32.lib")
@@ -40,6 +42,8 @@
 
 namespace
 {
+    std::string VersionLabel() { return update::ExperimentalBuild() ? MTPLUGINS_VERSION " (experimental)" : MTPLUGINS_VERSION; }
+
     std::string Narrow(const std::wstring& w)
     {
         int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -523,7 +527,7 @@ namespace
         std::wstring host = Cfg().dllDir + L"\\RadiantPlugins.dll";
         std::string s = "MTPlugins problem report\n";
         s += std::string("Created: ") + when + "\n";
-        s += "MTPlugins: " MTPLUGINS_VERSION + std::string(InstalledCopy() ? "" : " (dev build)") + "\n";
+        s += "MTPlugins: " + VersionLabel() + (InstalledCopy() ? "" : " (dev build)") + "\n";
         s += "Host: " + Narrow(host) + " (" + FileStamp(host) + ")\n";
         s += std::string("Made in: ") + app::Name() + ", " + Narrow(exe) + " (" + FileStamp(exe) + ")\n";
         s += "Windows: " + WindowsVersion() + "\n";
@@ -546,6 +550,66 @@ namespace
     struct Note { const char* release; const char* plugin; uint32_t apps; const char* html; };
     const uint32_t kAllApps = MODTOOLS_APP_RADIANT | MODTOOLS_APP_APE | MODTOOLS_APP_LAUNCHER;
     const Note kNotes[] = {
+        // ---- 1.2.1 ----
+        { "1.2.1", nullptr, kAllApps,
+          "<b>Experimental builds</b><br>Tick Get experimental builds in the Plugins window (Ctrl+Shift+P) to try new features early." },
+        { "1.2.1", nullptr, kAllApps,
+          "<b>Plugins window</b><br>A new layout with installs, updates and settings in one place. Plugins can show screenshots before you install them. The Plugins menu shows when new ones are listed." },
+        { "1.2.1", "RadiantPlus", MODTOOLS_APP_RADIANT,
+          "<b>Radiant+</b><ul>"
+          "<li>FX Browser previews are no longer experimental. Tick Previews to see every effect as a playing thumbnail. Click one to play it larger.</li>"
+          "<li>Effects in the map no longer flicker while thumbnails or materials load.</li>"
+          "<li>Fixed the camera freezing every few seconds.</li>"
+          "<li>Higher frame rates in the 3D view around shadows.</li>"
+          "<li>Baking lights again after an edit is faster.</li>"
+          "<li>Light bakes on big maps start much sooner, without the long freeze.</li>"
+          "<li>Light bakes need less memory.</li>"
+          "<li>Fixed Radiant hanging when you cancel a light bake and start it again.</li>"
+          "<li>A struct's animation preview now plays at the struct, not on the floor below.</li></ul>" },
+        { "1.2.1", "APEPlus", MODTOOLS_APP_APE,
+          "<b>APE+</b><ul>"
+          "<li><b>Weapon preview</b><ul>"
+          "<li>Try camos and attachments, and see both guns of dual wield weapons.</li>"
+          "<li>First person has recoil, camera motion, Field of View and the game's screen edges.</li>"
+          "<li>Hold Fire to keep firing. Reload, sprint, slide, melee and Inspect play like in game.</li>"
+          "<li>Third person reloads drop the old magazine and bring in a new one.</li>"
+          "<li>Sounds have the same volume, fades and limits as in game.</li>"
+          "<li>The first shot no longer freezes the preview.</li>"
+          "<li>Fixed parts floating beside the gun, and guns that did not show up.</li></ul></li>"
+          "<li>A speed box in the Preview bar plays animations from 0.1x to 2x.</li>"
+          "<li>LOD > Show Model Info shows bone, material, triangle and vertex counts.</li>"
+          "<li>Clearer skeletons, with bone names that no longer overlap.</li>"
+          "<li>New models and weapons show at once while their textures load.</li>"
+          "<li>Fixed Custom Sky so each sky uses its own baked lighting.</li>"
+          "<li>Fixed deleted and cut assets looking normal in the asset tree.</li></ul>" },
+        { "1.2.1", "LauncherPlus", MODTOOLS_APP_LAUNCHER,
+          "<b>Launcher+</b><ul>"
+          "<li>BetterBuild compiles big maps faster if at least 6 GB of memory is free.</li>"
+          "<li>The Light step starts sooner when Compile and Light are both ticked.</li>"
+          "<li>Baking lights again after an edit is faster.</li>"
+          "<li>The Light step is faster on big maps and needs less memory.</li>"
+          "<li>Fixed a rare freeze at the start of the Light step.</li></ul>" },
+        { "1.2.1", "TeamCreate", MODTOOLS_APP_RADIANT,
+          "<b>Team Create</b> (Ctrl+Shift+T)<ul>"
+          "<li>Set a password for your session. Joiners need the same one.</li>"
+          "<li>Tick Ask me before someone joins to approve each mapper. The host can also set mappers to View only or remove them.</li>"
+          "<li>Maps and prefabs stay the same for everyone, and only the differences are sent.</li>"
+          "<li>Edits you made before joining are kept and shared. If the host changed the same object, yours goes to the backup folder.</li>"
+          "<li>Edits by tools and other plugins are shared too.</li>"
+          "<li>Improved ability to transfer assets, including skyboxes and custom shaders.</li>"
+          "<li>Custom assets reach everyone much faster.</li>"
+          "<li>A window shows when the host's map is opening, and the list shows who is still loading.</li>"
+          "<li>Radiant closes much faster after a session.</li>"
+          "<li>Your own build of a map is kept when you use Join Host.</li>"
+          "<li>Fixed asset files failing right away with \"nothing arrived for too long\".</li></ul>" },
+        { "1.2.1", "PlayTest", MODTOOLS_APP_RADIANT,
+          "<b>Play Test</b><ul>"
+          "<li>Tick Start BO3 in the background to play in a few seconds. Build the map once first. Needs about 9 GB of free memory.</li>"
+          "<li>Levels start 5 to 10 seconds sooner. Textures finish loading while you play.</li>"
+          "<li>Faster nav mesh compiles on big maps.</li>"
+          "<li>Edits from other mappers show up in your running game.</li>"
+          "<li>Fixed crashes and freezes after deleting or moving a brush.</li>"
+          "<li>Fixed God and Fly turning on late or not at all.</li></ul>" },
         // ---- 1.2.0 ----
         { "1.2.0", nullptr, kAllApps,
           "<b>Plugins</b> (Ctrl+Shift+P)<br>Change a plugin's settings right in the Plugins window instead of editing its ini file." },
@@ -708,7 +772,7 @@ namespace
     std::string BuildWhatsNewHtml()
     {
         const std::string logo = LogoHtml();
-        std::string h = logo.empty() ? "<h3>MTPlugins " MTPLUGINS_VERSION "</h3>" : logo + "<h3 align=\"center\">Version " MTPLUGINS_VERSION "</h3>";
+        std::string h = logo.empty() ? "<h3>MTPlugins " + VersionLabel() + "</h3>" : logo + "<h3 align=\"center\">Version " + VersionLabel() + "</h3>";
         if (festive::Season()) h += "<p align=\"center\">Happy Holidays!</p>";
         const char* where = app::IsLauncher() ? "the Mod Tools Launcher" : app::IsApe() ? "APE" : "Radiant";
         if (!g_changes.empty())
@@ -725,9 +789,11 @@ namespace
             return false;
         };
         auto listed = [](const char* release) {
-            return strcmp(release, MTPLUGINS_VERSION) == 0 || (!g_since.empty() && VersionLess(g_since, release) && VersionLess(release, MTPLUGINS_VERSION));
+            if (update::ExperimentalBuild() && VersionLess(MTPLUGINS_VERSION, release)) return true;      // notes already written for the next release
+            return strcmp(release, MTPLUGINS_VERSION) == 0 || (!g_since.empty() && VersionLess(g_since, release) && !VersionLess(MTPLUGINS_VERSION, release));
         };
         int shown = 0;
+        if (*MTPLUGINS_BUILD_NOTES) { h += "<h4>New in this experimental build</h4>" MTPLUGINS_BUILD_NOTES; ++shown; }
         const char* release = nullptr;
         for (const Note& n : kNotes)              // ours first, newest release first, in kNotes order
         {
@@ -738,7 +804,7 @@ namespace
             if (!loaded) continue;
             if (!release || strcmp(release, n.release) != 0)
             {
-                if (release || strcmp(n.release, MTPLUGINS_VERSION) != 0) h += std::string("<h4>New in ") + n.release + "</h4>";
+                if (release || strcmp(n.release, MTPLUGINS_VERSION) != 0) h += std::string(VersionLess(MTPLUGINS_VERSION, n.release) ? "<h4>Coming in " : "<h4>New in ") + n.release + "</h4>";
                 release = n.release;
             }
             h += std::string("<p>") + n.html + "</p>";
@@ -804,7 +870,7 @@ namespace
     std::string BuildAboutHtml()
     {
         std::string h = LogoHtml();
-        h += "<p align=\"center\"><b>MTPlugins " MTPLUGINS_VERSION "</b><br>Plugins for the Black Ops III mod tools: Radiant, APE and the Mod Tools Launcher.</p>";
+        h += "<p align=\"center\"><b>MTPlugins " + VersionLabel() + "</b><br>Plugins for the Black Ops III mod tools: Radiant, APE and the Mod Tools Launcher.</p>";
         h += "<p align=\"center\">By Figglebottom. Free software under the GNU General Public License v3.</p>";
         const int link = ThemeLinkColor();
         h += "<p align=\"center\">" + Link("https://github.com/Aidan601/MTPlugins", "GitHub", link) + " &nbsp;|&nbsp; "
@@ -894,6 +960,7 @@ namespace support
         if (!g_guarded) { g_decided = true; return; }
         int failures; DWORD pid;
         ReadGuard(failures, pid);
+        if (!bgupdate::Reverted().empty()) { failures = 0; pid = 0; }        // those starts were the build the loader took back
         if (pid && Alive(pid)) LOG("startguard: the start of pid %lu is still running; not counted", pid);
         else if (pid) ++failures;
         g_failures = failures;
@@ -924,13 +991,17 @@ namespace support
         if (!plugins::Initialized()) return;
         ULONGLONG now = GetTickCount64();
         if (!g_initAt) g_initAt = now;
-        if (g_guarded && !g_settled)
+        if (!g_settled && !Headless())
         {
             ULONGLONG up = now - g_initAt;
             bool settled = app::IsLauncher() ? up > 15000 : app::IsApe() ? up > 45000 : (g_mapAt && now - g_mapAt > 10000) || up > 120000;
             if (settled)
             {
                 g_settled = true;
+                bgupdate::Settled();
+            }
+            if (settled && g_guarded)
+            {
                 int f; DWORD pid;
                 ReadGuard(f, pid);
                 WriteGuard(0, pid == GetCurrentProcessId() ? 0 : pid);   // another start since ours keeps its pid
@@ -1200,6 +1271,8 @@ namespace support
     }
 
     // ---- about -------------------------------------------------------------------------------------------------
+    int LinkColor() { return ThemeLinkColor(); }
+
     void ShowAbout()
     {
         if (!qt::Bind()) return;
@@ -1253,6 +1326,9 @@ namespace support
         bool firstRun = !seen[0];                  // the overview lists every plugin, nothing is "new" yet
         bool release = Narrow(seen) != MTPLUGINS_VERSION;
         if (release) g_since = Narrow(seen);
+        // several builds a day: between two of the same release it opens only from the menu
+        const std::vector<int> was4 = browse::ParseVersion(Narrow(seen)), now4 = browse::ParseVersion(MTPLUGINS_VERSION);
+        if (update::ExperimentalBuild() && was4.size() == 4 && was4[3] > 0 && std::equal(was4.begin(), was4.begin() + 3, now4.begin())) return;
         for (ModToolsPlugin* p : plugins::All())
         {
             if (p->state != ModToolsPlugin::Loaded || p->version.empty()) continue;

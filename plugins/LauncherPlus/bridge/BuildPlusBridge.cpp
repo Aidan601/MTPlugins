@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "MinHook.h"
+#include "../light/ahead.h"
 
 namespace
 {
@@ -78,6 +79,43 @@ namespace
         return enabled;
     }
 
+    // The Light step's command line as the launcher builds it, for the map this compile reads.
+    DWORD StartHeld(const std::wstring& map, LONG quality, DWORD compilePid)
+    {
+        const std::wstring wrapper = g_pluginDir + L"\\BuildPlusLight.exe", self = std::to_wstring(GetCurrentProcessId());
+        std::wstring line = Quote(wrapper) + L" --ahead " + self + L" " + std::to_wstring(compilePid);
+        if (quality == 0) line += L" --low-rays 64";
+        line += L" --real " + Quote(g_binDir + L"\\Radiant_modtools.exe") + L" -- -ledSilent ";
+        line += quality < 2 ? L"+low" : quality == 2 ? L"+medium" : L"+high";
+        line += L" +localprobes +forceclean +recompute " + Quote(map);
+        std::vector<wchar_t> command(line.begin(), line.end());
+        command.push_back(0);
+        STARTUPINFOW startup = { sizeof startup };
+        PROCESS_INFORMATION process = {};
+        if (!g_create(wrapper.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, g_binDir.c_str(), &startup, &process)) return 0;
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return process.dwProcessId;
+    }
+
+    // Light is ticked too: load its map while the compile runs.
+    void StartLightAhead(LPWSTR* argv, int argc, DWORD compilePid)
+    {
+        if (!GetPrivateProfileIntW(L"light", L"ahead", 1, g_ini.c_str()) || !GetPrivateProfileIntW(L"light", L"enabled", 1, g_ini.c_str()) ||
+            !GetPrivateProfileIntW(L"light", L"patches", 1, g_ini.c_str())) return;
+        std::wstring map;
+        for (int i = 1; i + 1 < argc; ++i) if (!_wcsicmp(argv[i], L"-loadFrom")) map = FullPath(argv[i + 1]);
+        if (map.empty()) return;
+        HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, ahead::StateName(GetCurrentProcessId()).c_str());
+        auto* state = mapping ? static_cast<ahead::LauncherState*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ahead::LauncherState))) : nullptr;
+        if (mapping) CloseHandle(mapping);   // the view keeps it
+        if (!state) return;
+        InterlockedExchange(&state->aheadPid, 0);
+        const LONG quality = state->lightChecked ? state->quality : -1;
+        if (quality >= 0 && quality <= 3) InterlockedExchange(&state->aheadPid, LONG(StartHeld(map, quality, compilePid)));
+        UnmapViewOfFile(state);
+    }
+
     const Redirect* Match(const std::wstring& target)
     {
         if (_wcsicmp(Parent(target).c_str(), g_binDir.c_str())) return nullptr;
@@ -108,11 +146,16 @@ namespace
                 {
                     std::wstring line = Quote(wrapper) + L" --real " + Quote(target) + L" --";
                     for (int i = 1; i < argc; ++i) line += L" " + Quote(argv[i]);
-                    if (argv) LocalFree(argv);
                     std::vector<wchar_t> buffer(line.begin(), line.end());
                     buffer.push_back(0);
-                    return g_create(wrapper.c_str(), buffer.data(), processAttrs, threadAttrs, inherit,
-                                    flags, env, cwd, startup, process);
+                    const BOOL ok = g_create(wrapper.c_str(), buffer.data(), processAttrs, threadAttrs, inherit,
+                                             flags, env, cwd, startup, process);
+                    const DWORD error = GetLastError();
+                    // the step runs: nothing here may start it a second time
+                    try { if (ok && process && r == &kRedirects[0]) StartLightAhead(argv, argc, process->dwProcessId); } catch (...) {}
+                    if (argv) LocalFree(argv);
+                    SetLastError(error);
+                    return ok;
                 }
                 if (argv) LocalFree(argv);
             }

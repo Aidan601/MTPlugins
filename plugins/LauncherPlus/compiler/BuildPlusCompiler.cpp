@@ -25,6 +25,7 @@
 #include "coalescetree.h"
 #include "fastheap.h"
 #include "filecount.h"
+#include "navside.h"
 
 namespace
 {
@@ -105,6 +106,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI BuildPlusCompilerStart(void* mode)
         if (!kOptimizations[i].install(base, verify)) { fprintf(stdout, "[BetterBuild] %s: hook failed.\n", kOptimizations[i].name); fflush(stdout); return 0; }
         ++enabled;
     }
+    // needs the fast heap, a compile that keeps stock results never uses it
+    if (!verify && g_enabled[kCount - 1] && navside::Verify(base) && !navside::Install(base)) return 0;
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) return 0;
     g_active = true;
     fprintf(stdout, "[BetterBuild] %u of %zu compiler optimizations active%s:", enabled, kCount, verify ? " (verify mode)" : "");

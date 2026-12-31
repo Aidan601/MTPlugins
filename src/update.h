@@ -10,10 +10,16 @@ namespace update
     void SetEnabled(bool on);
     bool PluginsEnabled();           // [update] plugins (default: the value of check): the plugin update question
     void SetPluginsEnabled(bool on);
+    bool ExperimentalBuild();        // this host is an experimental build (its version has a fourth part)
+    bool Experimental();             // [update] experimental (default 0): offer experimental builds too
+    void SetExperimental(bool on);   // switching on looks for one right away
+    void GoBackToStable();           // asks, then installs the latest release over an experimental build
     void StartupCheck();             // once, from the first tick: every app loads the plugin list and asks about its plugins,
                                      // the launcher, or an editor when no app checked in the last day, also checks the release (installed copies or [update] url=)
     void CheckNow();                 // Check for updates (menu, command channel): release and plugins, asks even when switched off
                                      // and answers "up to date" when nothing is new
+    std::string ExperimentalNote();  // Plugins window: what a downloaded experimental build waits for, or empty
+    void GoBackOneBuild();           // asks, then the loader puts the experimental build before this one back at the next start
     void Tick();                     // main thread: ask, then run the downloaded installer or install the plugin updates
     std::string Status();            // one line for the command channel
     std::string PluginStatus();      // command channel: the plugin updates, one per line

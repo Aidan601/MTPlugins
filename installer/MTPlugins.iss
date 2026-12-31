@@ -4,7 +4,7 @@
 ; The launcher's update runs it as /SILENT /RELAUNCH=1: previous folder, plugins and tasks, then the launcher again.
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.2.1"
 #endif
 ; the month of the festive wizard pictures
 #ifndef FestiveMonth
@@ -16,6 +16,15 @@
 #else
   #define LicenseText "..\tools\publish\LICENSE.public"
 #endif
+
+; Inno leaves entries with a Check out of its disk space texts, so the components carry the sizes (ExtraDiskSpaceRequired)
+#define SizesFile AddBackslash(SourcePath) + "..\build\installer\sizes.isi"
+#if Exec("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File """ + AddBackslash(SourcePath) + "sizes.ps1"" """ + AddBackslash(SourcePath) + ".."" """ + SizesFile + """", SourcePath, 1, SW_HIDE) != 0
+  #error installer\sizes.ps1 failed
+#endif
+#include SizesFile
+; the copy of this Setup kept for Browse plugins, about its own size
+#define SetupCopySize 73000000
 
 [Setup]
 AppId={{6C2D8F4E-3B1A-4E7C-9A52-8D0F1B7E6A31}
@@ -42,6 +51,8 @@ DisableProgramGroupPage=yes
 DisableWelcomePage=no
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=commandline
+; Asset folders may be junctions to another drive, which the guard refuses with error 448
+RedirectionGuard=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallFilesDir={app}\bin\plugins\uninstall
@@ -66,12 +77,18 @@ SignedUninstaller=yes
 
 [Messages]
 SelectDirDesc=Where is Call of Duty: Black Ops III installed?
-SelectDirLabel3=Setup adds the plugins into your Black Ops III root folder. No files will be replaced.
+SelectDirLabel3=Setup adds MTPlugins to your Black Ops III folder. The files of the game and the mod tools are not changed.
+DiskSpaceMBLabel=At least [mb] MB of free disk space is required, more with the plugins you pick on the next page.
+DiskSpaceGBLabel=At least [gb] GB of free disk space is required, more with the plugins you pick on the next page.
+LicenseLabel=Please read the license before you continue.
+LicenseLabel3=MTPlugins is free software under the GNU GPL version 3. The first part says what that license does not cover: files from the game and from other projects.
+WelcomeLabel2=This will install [name/ver] for the Black Ops III mod tools.%n%nClose Radiant, APE and the Mod Tools Launcher before you continue.
 WizardSelectComponents=Select Plugins
 SelectComponentsDesc=Which plugins should be installed?
 SelectComponentsLabel2=Select which plugins you would like to have installed. Click Next when you are ready to continue.
 SelectDirBrowseLabel=Select the Black Ops III folder, then click Next.
-FinishedLabel=MTPlugins is installed. Start Radiant or APE the way you always do (Mod Tools Launcher, Steam or a shortcut); press Ctrl+Shift+P in the editor for the Plugins window.
+FinishedLabel=MTPlugins is installed. Start the Mod Tools Launcher, Radiant or APE the way you always do and press Ctrl+Shift+P there for the Plugins window.
+FinishedLabelNoIcons=MTPlugins is installed. Start the Mod Tools Launcher, Radiant or APE the way you always do and press Ctrl+Shift+P there for the Plugins window.
 
 [Types]
 Name: "recommended"; Description: "Recommended plugins"
@@ -79,12 +96,12 @@ Name: "full"; Description: "All plugins"
 Name: "custom"; Description: "Choose plugins"; Flags: iscustom
 
 [Components]
-Name: "core"; Description: "Plugin host and loader (required)"; Types: recommended full custom; Flags: fixed
-Name: "teamcreate"; Description: "Team Create: Allows for multiple users to edit a map in Radiant at the same time, and to play it together with Play Test"; Types: full
-Name: "radiantplus"; Description: "Radiant+: QOL fixes and improvements to Radiant"; Types: recommended full
-Name: "apeplus"; Description: "APE+: QOL fixes and improvements to APE"; Types: recommended full
-Name: "buildplus"; Description: "Launcher+: QOL fixes and improvements to the Launcher"; Types: recommended full
-Name: "playtest"; Description: "Play Test: Play test your maps within Radiant, see edits live while playing, and join a Team Create host's game"; Types: full
+Name: "core"; Description: "Plugin host and loader (required)"; Types: recommended full custom; ExtraDiskSpaceRequired: {#CoreSize + SetupCopySize}; Flags: fixed
+Name: "teamcreate"; Description: "Team Create: Allows for multiple users to edit a map in Radiant at the same time, and to play it together with Play Test"; Types: full; ExtraDiskSpaceRequired: {#TeamCreateSize}
+Name: "radiantplus"; Description: "Radiant+: QOL fixes and improvements to Radiant"; Types: recommended full; ExtraDiskSpaceRequired: {#RadiantPlusSize}
+Name: "apeplus"; Description: "APE+: QOL fixes and improvements to APE"; Types: recommended full; ExtraDiskSpaceRequired: {#APEPlusSize}
+Name: "buildplus"; Description: "Launcher+: QOL fixes and improvements to the Launcher"; Types: recommended full; ExtraDiskSpaceRequired: {#LauncherPlusSize}
+Name: "playtest"; Description: "Play Test: Play test your maps within Radiant, see edits live while playing, and join a Team Create host's game"; Types: full; ExtraDiskSpaceRequired: {#PlayTestSize}
 
 [Tasks]
 ; Windows Defender, both undone by the uninstaller, administrator installs only.
@@ -106,9 +123,16 @@ Source: "images\wizard-festive-*.bmp"; Flags: dontcopy
 Source: "images\wizard-small-festive-*.bmp"; Flags: dontcopy
 Source: "..\dist_template\RadiantPlugins.ini"; DestDir: "{app}\bin\plugins"; Components: core; Flags: onlyifdoesntexist; Check: FullRun
 Source: "{#LicenseText}"; DestDir: "{app}\bin\plugins"; DestName: "MTPlugins-LICENSE.txt"; Components: core; Flags: ignoreversion; Check: FullRun
+Source: "NOTICES.txt"; DestDir: "{app}\bin\plugins"; DestName: "MTPlugins-NOTICES.txt"; Components: core; Flags: ignoreversion; Check: FullRun
 ; Browse plugins: a copy of this Setup and bundled.ini (not when the copy itself runs)
 Source: "{srcexe}"; DestDir: "{app}\bin\plugins\uninstall"; DestName: "MTPlugins-Setup.exe"; Components: core; Flags: external ignoreversion; Check: KeepSetup
 Source: "bundled.ini"; DestDir: "{app}\bin\plugins\uninstall"; Components: core; Flags: ignoreversion; Check: FullRun
+; The icons of bundled.ini, for plugins left unticked
+Source: "..\plugins\TeamCreate\icon.png"; DestDir: "{app}\bin\plugins\uninstall\icons"; DestName: "TeamCreate.png"; Components: core; Flags: ignoreversion; Check: FullRun
+Source: "..\plugins\RadiantPlus\icon.png"; DestDir: "{app}\bin\plugins\uninstall\icons"; DestName: "RadiantPlus.png"; Components: core; Flags: ignoreversion; Check: FullRun
+Source: "..\plugins\APEPlus\icon.png"; DestDir: "{app}\bin\plugins\uninstall\icons"; DestName: "APEPlus.png"; Components: core; Flags: ignoreversion; Check: FullRun
+Source: "..\plugins\LauncherPlus\icon.png"; DestDir: "{app}\bin\plugins\uninstall\icons"; DestName: "LauncherPlus.png"; Components: core; Flags: ignoreversion; Check: FullRun
+Source: "..\plugins\PlayTest\icon.png"; DestDir: "{app}\bin\plugins\uninstall\icons"; DestName: "PlayTest.png"; Components: core; Flags: ignoreversion; Check: FullRun
 ; plugins
 ; shared themes (each plugin carries a copy it restores them from), add mode copies only the missing ones
 Source: "..\themes\*"; DestDir: "{app}\bin\themes"; Components: radiantplus apeplus buildplus; Flags: ignoreversion recursesubdirs; Check: FullRun
@@ -116,9 +140,11 @@ Source: "..\themes\*"; DestDir: "{app}\bin\themes"; Components: radiantplus apep
 Source: "{#Bin}\plugins\TeamCreate\TeamCreate.dll"; DestDir: "{app}\bin\plugins\TeamCreate"; Components: teamcreate; Flags: ignoreversion; Check: Wanted('TeamCreate')
 Source: "..\plugins\TeamCreate\TeamCreate.ini"; DestDir: "{app}\bin\plugins\TeamCreate"; Components: teamcreate; Flags: onlyifdoesntexist; Check: Wanted('TeamCreate')
 Source: "..\plugins\TeamCreate\README.md"; DestDir: "{app}\bin\plugins\TeamCreate"; Components: teamcreate; Flags: ignoreversion; Check: Wanted('TeamCreate')
+Source: "..\plugins\TeamCreate\icon.png"; DestDir: "{app}\bin\plugins\TeamCreate"; Components: teamcreate; Flags: ignoreversion; Check: Wanted('TeamCreate')
 Source: "{#Bin}\plugins\RadiantPlus\RadiantPlus.dll"; DestDir: "{app}\bin\plugins\RadiantPlus"; Components: radiantplus; Flags: ignoreversion; Check: Wanted('RadiantPlus')
 Source: "..\plugins\RadiantPlus\RadiantPlus.ini"; DestDir: "{app}\bin\plugins\RadiantPlus"; Components: radiantplus; Flags: onlyifdoesntexist; Check: Wanted('RadiantPlus')
 Source: "..\plugins\RadiantPlus\README.md"; DestDir: "{app}\bin\plugins\RadiantPlus"; Components: radiantplus; Flags: ignoreversion; Check: Wanted('RadiantPlus')
+Source: "..\plugins\RadiantPlus\icon.png"; DestDir: "{app}\bin\plugins\RadiantPlus"; Components: radiantplus; Flags: ignoreversion; Check: Wanted('RadiantPlus')
 Source: "{#Bin}\plugins\RadiantPlus\RadiantPlus.radiant.settings"; DestDir: "{app}\bin\plugins\RadiantPlus"; Components: radiantplus; Flags: ignoreversion; Check: Wanted('RadiantPlus')
 Source: "..\themes\*"; DestDir: "{app}\bin\plugins\RadiantPlus\themes"; Components: radiantplus; Flags: ignoreversion recursesubdirs; Check: Wanted('RadiantPlus')
 ; DXVK 3.1.1 (doitsujin/dxvk, zlib) for the renderer switch, off until the user turns it on (fetched by build_installer.bat)
@@ -134,6 +160,7 @@ Source: "..\plugins\RadiantPlus\dxvk\version.txt"; DestDir: "{app}\bin\plugins\A
 Source: "{#Bin}\plugins\APEPlus\APEPlus.dll"; DestDir: "{app}\bin\plugins\APEPlus"; Components: apeplus; Flags: ignoreversion; Check: Wanted('APEPlus')
 Source: "..\plugins\APEPlus\APEPlus.ini"; DestDir: "{app}\bin\plugins\APEPlus"; Components: apeplus; Flags: onlyifdoesntexist; Check: Wanted('APEPlus')
 Source: "..\plugins\APEPlus\README.md"; DestDir: "{app}\bin\plugins\APEPlus"; Components: apeplus; Flags: ignoreversion; Check: Wanted('APEPlus')
+Source: "..\plugins\APEPlus\icon.png"; DestDir: "{app}\bin\plugins\APEPlus"; Components: apeplus; Flags: ignoreversion; Check: Wanted('APEPlus')
 Source: "{#Bin}\plugins\APEPlus\APEPlus.ape.settings"; DestDir: "{app}\bin\plugins\APEPlus"; Components: apeplus; Flags: ignoreversion; Check: Wanted('APEPlus')
 Source: "..\themes\*"; DestDir: "{app}\bin\plugins\APEPlus\themes"; Components: apeplus; Flags: ignoreversion recursesubdirs; Check: Wanted('APEPlus')
 Source: "..\plugins\APEPlus\deffiles\*.awi"; DestDir: "{app}\bin\plugins\APEPlus\deffiles"; Components: apeplus; Flags: ignoreversion; Check: Wanted('APEPlus')
@@ -143,17 +170,22 @@ Source: "..\plugins\APEPlus\player3p\sounds\*"; DestDir: "{app}\bin\plugins\APEP
 Source: "..\plugins\APEPlus\player3p\source_data\_apeplus\*"; DestDir: "{app}\source_data\_apeplus"; Components: apeplus; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('APEPlus')
 Source: "..\plugins\APEPlus\player3p\xanim_export\_apeplus\*"; DestDir: "{app}\xanim_export\_apeplus"; Components: apeplus; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('APEPlus')
 Source: "..\plugins\APEPlus\player3p\model_export\_apeplus\*"; DestDir: "{app}\model_export\_apeplus"; Components: apeplus; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('APEPlus')
+Source: "..\plugins\APEPlus\skylight\*.led"; DestDir: "{app}\bin\plugins\APEPlus\skylight"; Components: apeplus; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('APEPlus')
 Source: "{#Bin}\plugins\LauncherPlus\*.dll"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
 Source: "{#Bin}\plugins\LauncherPlus\*.exe"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
 Source: "..\plugins\LauncherPlus\defender_exclusions.ps1"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
 Source: "..\plugins\LauncherPlus\LauncherPlus.ini"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: onlyifdoesntexist; Check: Wanted('LauncherPlus')
 Source: "..\plugins\LauncherPlus\README.md"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
+Source: "..\plugins\LauncherPlus\icon.png"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
 Source: "{#Bin}\plugins\LauncherPlus\LauncherPlus.launcher.settings"; DestDir: "{app}\bin\plugins\LauncherPlus"; Components: buildplus; Flags: ignoreversion; Check: Wanted('LauncherPlus')
 Source: "{#Bin}\plugins\PlayTest\PlayTest.dll"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion; Check: Wanted('PlayTest')
 Source: "{#Bin}\plugins\PlayTest\BO3LiveBridge.dll"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion skipifsourcedoesntexist; Check: Wanted('PlayTest')
 Source: "..\plugins\PlayTest\PlayTest.ini"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: onlyifdoesntexist; Check: Wanted('PlayTest')
 Source: "..\plugins\PlayTest\README.md"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion; Check: Wanted('PlayTest')
+Source: "..\plugins\PlayTest\icon.png"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion; Check: Wanted('PlayTest')
 Source: "..\plugins\PlayTest\defender_playtest.ps1"; DestDir: "{app}\bin\plugins\PlayTest"; Components: playtest; Flags: ignoreversion; Check: Wanted('PlayTest')
+; run by SkipOwnedAssets
+Source: "skip_owned.ps1"; Flags: dontcopy
 ; ini templates for AddMissingKeys
 Source: "..\dist_template\RadiantPlugins.ini"; DestName: "template-RadiantPlugins.ini"; Flags: dontcopy
 Source: "..\plugins\TeamCreate\TeamCreate.ini"; DestName: "template-TeamCreate.ini"; Flags: dontcopy
@@ -182,6 +214,8 @@ Filename: "{app}\bin\RadiantLoader.ini"; Section: "loader"; Key: "enabled"; Stri
 Filename: "{app}\bin\RadiantLoader.ini"; Section: "loader"; Key: "process"; String: "Radiant_modtools.exe,asseteditor_modtools.exe,modlauncher.exe"; Components: core; Check: FullRun
 
 [InstallDelete]
+; a downloaded experimental build waiting for the next start
+Type: filesandordirs; Name: "{app}\bin\plugins\.update"; Check: FullRun
 ; never in add mode (the editors are open), a plugin unticked on an update stops loading, its settings stay
 Type: files; Name: "{app}\bin\plugins\TeamCreate\TeamCreate.dll"; Components: not teamcreate; Check: FullRun
 Type: files; Name: "{app}\bin\plugins\RadiantPlus\RadiantPlus.dll"; Components: not radiantplus; Check: FullRun
@@ -205,6 +239,7 @@ Type: files; Name: "{app}\bin\plugins\BuildPlus\*.dll"; Check: FullRun
 Type: files; Name: "{app}\bin\plugins\BuildPlus\*.exe"; Check: FullRun
 
 [UninstallDelete]
+Type: filesandordirs; Name: "{app}\bin\plugins\.update"
 Type: files; Name: "{app}\bin\RadiantLoader.ini"
 Type: files; Name: "{app}\bin\RadiantLoader.log"
 Type: files; Name: "{app}\bin\plugins\RadiantPlugins*.log"
@@ -218,6 +253,7 @@ Type: files; Name: "{app}\bin\plugins\PlayTest\*.settings"
 Type: files; Name: "{app}\bin\plugins\TeamCreate\crash-*.dmp"
 Type: files; Name: "{app}\bin\plugins\RadiantPlus\crash-*.dmp"
 Type: files; Name: "{app}\bin\plugins\APEPlus\crash-*.dmp"
+Type: filesandordirs; Name: "{app}\bin\plugins\APEPlus\skylight\cache"
 Type: files; Name: "{app}\bin\plugins\LauncherPlus\crash-*.dmp"
 Type: files; Name: "{app}\bin\plugins\PlayTest\crash-*.dmp"
 Type: files; Name: "{app}\bin\plugins\PlayTest\hang-*.dmp"
@@ -238,6 +274,7 @@ Type: filesandordirs; Name: "{app}\bin\plugins\LauncherPlus\linker_prefetch"
 Type: filesandordirs; Name: "{app}\bin\plugins\LauncherPlus\linker_state"
 Type: filesandordirs; Name: "{app}\radiant\fx_thumbs"
 Type: filesandordirs; Name: "{localappdata}\RadiantPlugins\TeamCreate\asset_cache"
+Type: files; Name: "{localappdata}\RadiantPlugins\TeamCreate\asset_hashes.txt"
 
 [Code]
 function IsGameDir(const Dir: String): Boolean;
@@ -444,6 +481,19 @@ begin
     Result := -1;
 end;
 
+{ APE+'s copies of anims that the user's gdt.db already has go again. A failure leaves the full set }
+procedure SkipOwnedAssets();
+var
+  Code: Integer;
+begin
+  ExtractTemporaryFile('skip_owned.ps1');
+  if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+                          '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\skip_owned.ps1') + '" "' + ExpandConstant('{app}') + '"',
+                          '', SW_HIDE, ewWaitUntilTerminated, Code, nil) then
+    Code := -1;
+  Log(Format('Assets already in gdt.db: %d', [Code]));
+end;
+
 { Verb is Add or Remove: a folder exclusion for Dir }
 function DefenderFolder(const Verb, Dir: String): Integer;
 var
@@ -624,6 +674,7 @@ begin
     AddMissingPluginKeys('TeamCreate');
     AddMissingPluginKeys('RadiantPlus');
     AddMissingPluginKeys('APEPlus');
+    if Wanted('APEPlus') and WizardIsComponentSelected('apeplus') then SkipOwnedAssets;
     { meshopt_lods replaces meshopt_autolod, so every install starts with meshoptimizer LODs off }
     { autolod_fixes replaces raise_autolod_limit and repair_autolod_normals }
     if Wanted('LauncherPlus') then

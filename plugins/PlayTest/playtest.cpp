@@ -25,6 +25,7 @@
 #include <cstring>
 #include <iomanip>
 #include <sstream>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -253,6 +254,7 @@ namespace
     RECT              g_playEmbeddedRect = {};
     std::string       g_playLanguage = "english";
     std::string       g_playExtraArgs;
+    bool              g_playWaitTextures = false;   // wait_for_textures: the player enters only once every preload texture is in memory
     // The Dvars window ([playtest] dvar_* keys). Written on the UI thread, read by the worker: copy under g_playMutex.
     struct PlayDvars
     {
@@ -291,11 +293,9 @@ namespace
     // live zone loads: new materials are linked as usermaps\<map>_lm<stamp> on this thread, the bridge loads the fastfile into the
     // running level (no map reload)
     std::vector<std::string> g_playLiveMatPending;
-    // live zones stay loaded side by side (freeing one cost the main thread 300+ ms) and carry only their new materials. Every
-    // kPlayLiveKeepZones-th is a FULL zone (<map>_lmf<stamp>) with all live materials of this game session, loaded with freeing so
-    // the engine's 64-zone limit is never met
-    constexpr int     kPlayLiveKeepZones = 16;
-    int               g_playLiveKeptZones = 0;
+    // live zones stay loaded side by side and carry only their new materials, a level reload frees them. The engine dies at 64
+    // zones: material zones stop at the bridge's own limit, nav zones earlier so new materials still have room
+    constexpr LONG    kPlayMaterialZoneLimit = 60, kPlayNavZoneLimit = 52;
     DWORD             g_playLiveKeptPid = 0;
     std::vector<std::string> g_playLiveSessionNames;   // materials live-loaded into the current game process
     std::thread       g_playLiveMatThread;
@@ -407,6 +407,7 @@ namespace
     ModToolsWidget     g_playFullCheck = nullptr;
     ModToolsWidget     g_playWarmCheck = nullptr;
     ModToolsWidget     g_playPrewarmCheck = nullptr;
+    ModToolsWidget     g_playWalkButton = nullptr;
     ModToolsWidget     g_playEmbedCheck = nullptr;
     ModToolsWidget     g_playNavCheck = nullptr;
     ModToolsWidget     g_playAutoRestartCheck = nullptr;
@@ -573,6 +574,10 @@ namespace
     const char* const kPlayTipPlay = "Build what changed and play the map. A running game reloads the map instead of starting again.";
     const char* const kPlayTipJoin = "The Team Create host is playing this map: get the host's build, start BO3 at its menu and join the host's game (LAN play; same network or a VPN).";
     bool PlayLiveEditBuild() { return PlayCurrentExeBuild() == PLAY_BUILD_ENHANCED; }
+    extern bool g_playLiveModels, g_playLiveSpots;
+    // The map GSC needs the live receiver: it spawns moved models and moves what scripts placed on a prefab's structs.
+    bool PlayLiveScriptWanted() { return g_playLiveZone || (g_playLivePreview && PlayLiveEditBuild() && (g_playLiveModels || g_playLiveSpots)); }
+    bool g_playLiveScriptInMap = false;   // the map GSC holds the receiver (PlayLoadBakedHulls)
 
     // Live Edit ticked without BO3 Enhanced: say it is required, with the repo as a clickable link (TaskDialogIndirect under our
     // Common Controls 6 context, a Yes/No box when unavailable).
@@ -837,14 +842,16 @@ namespace
     }
 
     // BO3 rewrites its window style after docking (WS_CHILD dropped while it applies its video mode on map load) and becomes a
-    // borderless top-level window. Dock it again, but not while Control BO3 has it top-level on purpose.
+    // borderless top-level window. Dock (and show) it again, but not while Control BO3 has it top-level on purpose.
     int g_playRedocks = 0;
     void PlayRedockIfEscaped()
     {
         HWND game = g_playEmbeddedHwnd;
         HWND host = PlayGamePaneHostHwnd();
         if (!game || !IsWindow(game) || !host) return;
-        if (GetParent(game) == host && (GetWindowLongPtrW(game, GWL_STYLE) & WS_CHILD)) return;
+        const LONG_PTR style = GetWindowLongPtrW(game, GWL_STYLE);
+        const bool inside = GetParent(game) == host && (style & WS_CHILD);
+        if (inside && (style & WS_VISIBLE)) return;   // a hide sent before the dock can arrive after it
         static uint64_t lastPost = 0;  // the bridge docks asynchronously, do not flood it
         const uint64_t now = GetTickCount64();
         if (now - lastPost < 250) return;
@@ -852,7 +859,7 @@ namespace
         PlayApplyEmbeddedChildPresentation(game);
         ++g_playRedocks;
         if (g_playRedocks <= 3 || g_playRedocks % 50 == 0)
-            PlayAppendLog("[EMBED] BO3 left the BO3 Live pane (it rewrote its own window style); docked it again (" +
+            PlayAppendLog(std::string(inside ? "[EMBED] The BO3 window was hidden in its pane; shown again (" : "[EMBED] BO3 left the BO3 Live pane (it rewrote its own window style); docked it again (") +
                           std::to_string(g_playRedocks) + ").");
     }
 
@@ -1554,6 +1561,8 @@ namespace
             if (item.fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             {
                 if (lowerName == L"zone" || lowerName == L".git" || lowerName == L"logs" || lowerName == L"assetinfo") continue;
+                // written by every link: counted as sources they made the next Play link again
+                if (lowerName == L"assetlist" || lowerName == L"scriptgdb" || (lowerName == L"loc" && PlayLower(relative) == L"zone_source")) continue;
                 const PlayTreeHash child = PlayHashSourceTreeRecursive(full, rel, depth + 1);
                 std::string key = PlayWideToUtf8(PlayLower(rel));
                 h.all = PlayHashString(h.all, key);
@@ -1957,7 +1966,9 @@ namespace
         auto usable = [&](const wchar_t* row, const wchar_t* folder, const wchar_t* master, const std::wstring& file, std::wstring& out) {
             const std::wstring dir = pluginsDir + L"\\" + folder;
             const std::wstring ini = dir + L"\\" + folder + L".ini";
-            if (GetPrivateProfileIntW(row, L"enabled", 0, pluginsIni.c_str()) == 0) return false;
+            // no line of its own = the host's rule for plugins without one (autoload_new)
+            const int autoload = GetPrivateProfileIntW(L"plugins", L"autoload_new", 1, (pluginsDir + L"\\RadiantPlugins.ini").c_str());
+            if (GetPrivateProfileIntW(row, L"enabled", autoload, pluginsIni.c_str()) == 0) return false;
             if (GetPrivateProfileIntW(master, L"enabled", 1, ini.c_str()) == 0) return false;
             if (GetPrivateProfileIntW(section, L"enabled", 1, ini.c_str()) == 0) return false;
             out = dir + L"\\" + file;
@@ -1975,6 +1986,22 @@ namespace
         exe = wrapper;
         args.swap(wrapped);
         return true;
+    }
+
+    std::string PlayReadTextFile(const std::wstring& path, size_t maxBytes);
+    // BetterBuild's compiler builds the nav mesh in its own second process (nav_beside). Older wrappers do not know the key.
+    bool PlayBetterBuildNavBeside()
+    {
+        std::wstring exe;
+        std::vector<std::wstring> args;
+        if (!PlayBetterBuildRoute(exe, args, L"compile", L"BetterBuildWorker.exe")) return false;
+        const std::wstring ini = exe.substr(0, exe.find_last_of(L"\\/")) + L"\\LauncherPlus.ini";
+        wchar_t value[16] = {};
+        GetPrivateProfileStringW(L"compile", L"nav_beside", L"1", value, 16, ini.c_str());
+        if (!wcscmp(value, L"0") || GetPrivateProfileIntW(L"compile", L"patches", 1, ini.c_str()) == 0) return false;
+        const std::string file = PlayReadTextFile(exe, 16 * 1024 * 1024);
+        const wchar_t key[] = L"nav_beside_min_planes";
+        return file.find(std::string(reinterpret_cast<const char*>(key), sizeof key)) != std::string::npos;
     }
 
     int PlayRunCaptured(const std::wstring& exe, const std::vector<std::wstring>& args, const std::wstring& cwd, const char* label)
@@ -2401,40 +2428,34 @@ namespace
     std::wstring PlayJoinFile(const wchar_t* name) { std::wstring dir = PlayThisModuleDir(); return dir.empty() ? std::wstring() : PlayJoin(dir, name); }
 
     // BO3 loading the map: from a launch or level reload until the bridge reports the level running (engineWorldActive). A reload must show
-    // the old level going first: engineWorldActive at 0, or its ShutdownGame hook count moving past shutdownBase (read before the reload).
+    // the old level going first: engineWorldActive at 0, or its InitGame hook count moving past initBase (read before the reload).
     // Only BO3 Enhanced with the bridge reports it, elsewhere one note stands in. PlayLoadWaitTick (UI tick) closes the wait.
     std::atomic<bool> g_playLoadWatch{false};
     std::atomic<bool> g_playLoadSawInactive{false};
-    std::atomic<LONG> g_playLoadShutdownBase{-1};
+    std::atomic<LONG> g_playLoadInitBase{-1};
     bool PlayLoadProgressAvailable()
     {
         return PlayCurrentExeBuild() == PLAY_BUILD_ENHANCED && (g_playLivePreview || g_playLiveZone || g_playFromCamera) &&
                PlayFileExists(PlayJoin(PlayThisModuleDir(), L"BO3LiveBridge.dll"));
     }
-    // The bridge's ShutdownGame count, -1 when its lifecycle hooks are not in (no bridge, another build).
-    LONG PlayLoadShutdownCount()
-    {
-        brlive::SharedState* sh = g_playLiveShared;
-        if (!sh || g_playLiveBridgePid != g_playGamePid || !sh->lifecycleTraceInstalled) return -1;
-        return sh->lifecycleShutdownCallCount;
-    }
+    // The bridge's level start count, -1 when its lifecycle hooks are not in (no bridge, another build).
     LONG PlayLoadInitCount()
     {
         brlive::SharedState* sh = g_playLiveShared;
         if (!sh || g_playLiveBridgePid != g_playGamePid || !sh->lifecycleTraceInstalled) return -1;
         return sh->lifecycleInitCallCount;
     }
-    void PlayLoadWaitBegin(const std::string& what, LONG shutdownBase = -2)   // -2: a launch, no old level to see go
+    void PlayLoadWaitBegin(const std::string& what, LONG initBase = -2)   // -2: a launch, no old level to see go
     {
-        if (!PlayLoadProgressAvailable() || shutdownBase == -1)   // a reload the bridge cannot follow
+        if (!PlayLoadProgressAvailable() || initBase == -1)   // a reload the bridge cannot follow
         {
             g_playLoadWatch = false;
             PlayWaitEnd("load");
             PlayNote(what + ". The game shows the map when it is ready.");
             return;
         }
-        g_playLoadSawInactive = shutdownBase == -2;   // a launch has no old level, the first worldActive is the new map
-        g_playLoadShutdownBase = shutdownBase;
+        g_playLoadSawInactive = initBase == -2;   // a launch has no old level, the first worldActive is the new map
+        g_playLoadInitBase = initBase;
         g_playLoadWatch = true;
         PlayWaitBegin("load", "waiting for BO3 to load the map", 6 * 60000);
         PlayNote(what + "...");
@@ -2668,6 +2689,7 @@ namespace
     }
 
     std::vector<std::string> PlayUnparkCommands(DWORD pid, const std::wstring& gameRoot);
+    bool PlayPlayerInLevel();
     bool PlayWarmUpdateGame(const PlayMapInfo& m, bool buildChanged)
     {
         DWORD pid = 0;
@@ -2720,6 +2742,13 @@ namespace
                 for (auto& c : PlayDvarConsoleLines(dvars)) cmds.push_back(c);
                 for (auto& c : PlayHereConsoleSets()) cmds.push_back(c);
                 cmds.push_back("map_restart");
+                // a restart before the player joined breaks the level's scripts and BO3 ends up at its title screen
+                if (PlayLiveEditBuild() && !PlayPlayerInLevel())
+                {
+                    PlayNote("BO3 is still loading the map in the background; it shows as soon as it is ready.");
+                    const uint64_t end = GetTickCount64() + 60000;
+                    while (!PlayPlayerInLevel() && GetTickCount64() < end && !g_playCancel) Sleep(100);
+                }
                 if (PlayLiveZoneSendCommands(cmds))
                 {
                     PlayAppendLog("[PARK] BO3 was parked and nothing changed: the map restarts in the running game.");
@@ -2759,7 +2788,7 @@ namespace
         for (auto& c : PlayDvarConsoleLines(dvars)) reload.push_back(c);
         for (auto& c : PlayHereConsoleSets()) reload.push_back(c);   // the dvars first, in the same mailbox file, then the reload
         reload.push_back("devmap " + PlayWideToUtf8(m.mapName));
-        const LONG shutdownBase = PlayLoadShutdownCount();   // before the reload can run
+        const LONG initBase = PlayLoadInitCount();   // before the reload can run
         if (PlayLiveZoneSendCommandsConfirmed(reload))
             PlayAppendLog("[WARM] BO3 is already running; reload queued through the zone module: devmap " + PlayWideToUtf8(m.mapName) +
                           (g_playCamDvar.empty() ? "" : std::string(" (spawn at the Radiant camera, ") + PlayHereMode() + ")"));
@@ -2774,7 +2803,7 @@ namespace
         g_playPrewarmWindowHidden = false;
         g_playState = PLAY_RUNNING;
         PlayAppendLog("[WARM] Reload command sent. BO3 stays open, so engine/Steam startup is skipped.");
-        PlayLoadWaitBegin("Reloading the map in the running BO3 (no restart needed)", shutdownBase);
+        PlayLoadWaitBegin("Reloading the map in the running BO3 (no restart needed)", initBase);
         return true;
     }
 
@@ -2967,6 +2996,24 @@ namespace
                 if (DeleteFileW(PlayJoin(zoneDir, fd.cFileName).c_str())) ++removed;
             } while (FindNextFileW(h, &fd));
             FindClose(h);
+        }
+        {
+            // leak lines of earlier nav builds: <map>_n<digits>.lin without a map of that name
+            const std::wstring mapDir = m.mapPath.substr(0, m.mapPath.find_last_of(L"\\/") + 1), stemStart = PlayLower(m.mapName + L"_n");
+            h = FindFirstFileW(PlayJoin(mapDir, m.mapName + L"_n*.lin").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                do
+                {
+                    const std::wstring n = PlayLower(fd.cFileName);
+                    if (n.size() <= stemStart.size() + 4 || n.compare(0, stemStart.size(), stemStart) != 0) continue;
+                    const std::wstring digits = n.substr(stemStart.size(), n.size() - stemStart.size() - 4);
+                    if (digits.find_first_not_of(L"0123456789") != std::wstring::npos) continue;
+                    const std::wstring file = PlayJoin(mapDir, fd.cFileName);
+                    if (!PlayFileExists(file.substr(0, file.size() - 4) + L".map")) DeleteFileW(file.c_str());
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
         }
         return removed;
     }
@@ -3172,7 +3219,9 @@ namespace
         }
         const std::wstring base = tempBsp.substr(0, tempBsp.size() - 7);   // without ".d3dbsp"
         for (auto* suffix : { L".d3dbsp", L".d3dprt", L"_navmesh.hkt", L"_navvolume.hkt", L"_metadata.json", L"_navmesh_settings.json", L"_navmesh.hkdmp", L"_navvolume.hkdmp" }) DeleteFileW((base + suffix).c_str());
-        DeleteFileW(tempMap.c_str());
+        // beside the map: the copy, its settings and the leak line cod2map writes
+        const std::wstring mapBase = tempMap.substr(0, tempMap.size() - 4);   // without ".map"
+        for (auto* suffix : { L".map", L".lin", L"_navmesh_settings.json" }) DeleteFileW((mapBase + suffix).c_str());
         r.seconds = (GetTickCount64() - t0) / 1000;
         { std::lock_guard<std::mutex> lock(g_playNavMutex); g_playNavResult = r; }
         g_playNavThreadDone = true;
@@ -3471,6 +3520,24 @@ namespace
         }
     }
 
+    // ---- What the running level was built from ----
+    // The .map text of the last successful Play, or the host's for a joined game: the file on disk may be newer. Any thread.
+    std::mutex g_playBuiltMutex;
+    std::wstring g_playBuiltPath;
+    std::shared_ptr<const std::string> g_playBuiltText;
+    std::atomic<bool> g_playDiffAfterBuild{ false };   // the tick looks for edits made during the build
+    void PlaySetBuiltText(const std::wstring& path, std::string text)
+    {
+        auto shared = text.empty() ? nullptr : std::make_shared<const std::string>(std::move(text));
+        std::lock_guard<std::mutex> lock(g_playBuiltMutex);
+        g_playBuiltPath = path; g_playBuiltText = std::move(shared);
+    }
+    std::shared_ptr<const std::string> PlayBuiltText(const std::wstring& path)
+    {
+        std::lock_guard<std::mutex> lock(g_playBuiltMutex);
+        return !path.empty() && _wcsicmp(path.c_str(), g_playBuiltPath.c_str()) == 0 ? g_playBuiltText : nullptr;
+    }
+
     void PlayWorker(PlayMapInfo m, bool full)
     {
         g_playThreadDone = false;
@@ -3486,8 +3553,8 @@ namespace
         PlayLoadFingerprint(m.statePath, previous);
         current.valid = true;
         PlayPrefabScan prefabs;
+        std::string mapText;
         {
-            std::string mapText;
             if (PlayReadFileForHash(m.mapPath, mapText))
             {
                 current.mapAll = PlayHashBytes(kPlayFnvOffset, mapText.data(), mapText.size());
@@ -3648,11 +3715,25 @@ namespace
 
         if (compileMode != PLAY_COMPILE_NONE)
         {
+            // Team Create may have written the map since the plan was made: cod2map reads the file as it is now
+            std::string latest;
+            if (PlayReadFileForHash(m.mapPath, latest) && latest != mapText)
+            {
+                const uint64_t geometry = PlayHashGeometryText(latest);
+                if (compileMode == PLAY_COMPILE_ONLYENTS && geometry != current.mapGeometry) compileMode = PLAY_COMPILE_FULL;
+                current.mapAll = PlayHashBytes(kPlayFnvOffset, latest.data(), latest.size());
+                current.mapGeometry = geometry;
+                mapText.swap(latest);
+                PlayAppendLog("[SMART] The map file was written again before the compile: the newer one is built.");
+            }
             g_playState = PLAY_COMPILING;
             std::vector<std::wstring> args = { L"-platform", L"pc" };
             // nav beside the compile: Enhanced with the live zone and nav modules (the swap needs them), not a forced full build
-            const bool navBeside = compileMode == PLAY_COMPILE_FULL && !full && g_playRebuildNav && g_playLiveZone && g_playLiveNavMesh &&
-                                   PlayLiveEditBuild() && !g_playJoinMode && PlayNavBuildBesidePlay(m);
+            const bool navWanted = compileMode == PLAY_COMPILE_FULL && !full && g_playRebuildNav && g_playLiveZone && g_playLiveNavMesh &&
+                                   PlayLiveEditBuild() && !g_playJoinMode;
+            const bool navByBetterBuild = navWanted && PlayBetterBuildNavBeside();
+            if (navByBetterBuild) PlayAppendLog("[NAV] BetterBuild builds the nav mesh with the map.");
+            const bool navBeside = navWanted && !navByBetterBuild && PlayNavBuildBesidePlay(m);
             if (compileMode == PLAY_COMPILE_ONLYENTS)
                 args.push_back(L"-onlyents");
             else if ((full || g_playRebuildNav) && !navBeside)
@@ -3756,7 +3837,9 @@ namespace
 
         // Commit the fingerprint only after every requested stage succeeded: a failed link must not make the next Smart Play think the broken output is current.
         PlaySaveFingerprint(m.statePath, current);
+        PlaySetBuiltText(m.mapPath, std::move(mapText));
         if (compileMode!=PLAY_COMPILE_NONE) g_playLiveClearAfterBuild=true;
+        g_playDiffAfterBuild=true;
 
         g_playState = PLAY_LAUNCHING;
         if (early.active && !g_playEarlyAborted && PlayTrackedGameRunning())
@@ -4814,7 +4897,7 @@ namespace
         if (stale("AUTORESTART")  && PlayConfigureAutoRestart(m, g_playAutoRestart, detail))  ++n;
         if (stale("INSTANTSTART") && PlayConfigureInstantStart(m, g_playInstantStart, detail)) ++n;
         if (stale("PLAYHERE")     && PlayConfigurePlayHere(m, true, detail))                  ++n;
-        if (stale("LIVEPREVIEW")  && PlayConfigureLivePreview(m, g_playLiveZone, detail))     ++n;
+        if (stale("LIVEPREVIEW")  && PlayConfigureLivePreview(m, PlayLiveScriptWanted(), detail))     ++n;
         if (stale("DISABLEAI")    && PlayConfigureDisableAi(m, false, detail))   ++n;
         if (n) PlayAppendLog("[SCRIPT] " + std::to_string(n) + " Play Test block(s) in " + PlayWideToUtf8(gscPath) +
                              " ran in every game; rewritten (only a game Play Test started runs them) or removed as the settings say. Build the map once to apply it.");
@@ -5378,6 +5461,7 @@ namespace
     // Defender's ML heuristic takes BO3LiveBridge.dll (false positive), without it the game never docks: Play with the DLL missing offers the repair
     // (defender_playtest.ps1 repair), the first Play with no recorded exclusion offers it once. PlayTest.ini [defender]: exclusion=1, asked=1.
     bool PlayStart(bool full, bool join);
+    bool PlayWalkActive();
     std::atomic<int> g_playDefenderActive{ -1 };   // -1 not known yet, 0 Defender is the active antivirus, else not
     LONG g_playDefenderBusy = 0;
 
@@ -5524,10 +5608,25 @@ namespace
         return true;
     }
 
+    // A temporary copy of a Team Create host's map builds into usermaps\<map> too, where this PC may have a map of its own by that name
+    bool PlayMayBuildHere()
+    {
+        PlayMapInfo m; std::string error; if (!PlayResolveCurrentMap(m, error)) return true;      // Play says why itself
+        const std::string map = PlayWideToUtf8(m.mapName), mine = PlayTeamCreate(("zonesync mine " + map).c_str());
+        if (mine.rfind("BLOCKED", 0) == 0) { PlayNote("Your own build of " + map + " is still set aside for the host's. Close BO3 and press Play again."); PlayAppendLog("[JOIN] " + mine); return false; }
+        if (PlayLower(m.mapPath).find(L"_teamcreate_temp") == std::wstring::npos || mine != "OK own") return true;
+        const std::wstring text = L"This is a temporary copy of the host's map, and you have your own build of " + m.mapName + L".\n\nBuilding this one replaces your build and uses your scripts. "
+            L"To keep yours, choose No and save this map under another name first.\n\nBuild it anyway?";
+        if (MessageBoxW(static_cast<HWND>(rp::host->MainWindow(rp::self)), text.c_str(), L"Play Test", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES) return true;
+        PlayNote("Not built: your own build of " + map + " was left alone.");
+        return false;
+    }
     bool PlayStart(bool full, bool join = false)
     {
         if (!g_playEnabled) { PlayAppendLog("Play Test is disabled in [playtest] enabled=0."); PlayNote("Play Test is turned off (enabled=0 in PlayTest.ini)."); return false; }
         if (!PlayCheckBridgeFile(full, join)) return false;
+        if (PlayWalkActive()) rp::host->Command(rp::self, "WalkMode", "stop");
+        if (!join && !PlayMayBuildHere()) return false;
         if (!join) PlayJoinLeave();   // a plain Play hosts again: the settings the join switched off come back first
         if (rp::host && rp::host->ui && rp::host->ui->IsChecked)
         {
@@ -5640,15 +5739,13 @@ namespace
             PlayAppendLog("[TEST MODE] Removed the retired Disable AI GSC receiver; the bridge applies ai_disableSpawn now.");
         if (g_playDisableAi) PlayAppendLog("[TEST MODE] Disable AI ON: ai_disableSpawn 1 is re-applied every second by the bridge's zone module.");
 
-        // The native bridge replaces the old GSC/dvar debug-line receiver: remove any old marked block once, then live editing no longer
-        // touches or relinks the map GSC.
         std::string liveDetail;
-        // The script receiver (developer line() calls fed by br_live_* dvars) comes back under live mode: the native bridge path is bound
-        // to a 2024 build and inert here, and the DLL mailbox reaches the console without hooks.
-        if (!PlayConfigureLivePreview(m, g_playLiveZone, liveDetail))
-            PlayAppendLog("[LIVE WARN] Could not clean the retired v1.7 GSC live-preview block: " + liveDetail + ". Native bridge can still run.");
+        const bool liveScript = PlayLiveScriptWanted();
+        if (!PlayConfigureLivePreview(m, liveScript, liveDetail))
+            PlayAppendLog("[LIVE WARN] The live receiver could not be " + std::string(liveScript ? "added to" : "removed from") + " the map GSC: " + liveDetail +
+                          (liveScript ? ". Moved models stay at their old place in the game until the next Play." : "."));
         else if (liveDetail.find("removed") != std::string::npos)
-            PlayAppendLog("[LIVE] Removed retired GSC live-preview receiver; v1.8 uses BO3LiveBridge.dll instead.");
+            PlayAppendLog("[LIVE] Live receiver removed from the map GSC (Live Edit is off or this BO3 has none).");
 
         // Entity/zone/spawner inspection must run on Radiant's main thread. Block obviously broken Zombies maps before compiling and linking.
         PlayPreflightReport check = PlayPreflightMap(m);
@@ -6239,6 +6336,34 @@ namespace
         PlayStart(full);
     }
 
+    // Saved at once. A tick also ends the "leave it closed" of an earlier Close BO3.
+    void PlayPrewarmClicked(void*)
+    {
+        if (!g_playPrewarmCheck || !rp::host || !rp::host->ui || !rp::host->ui->IsChecked) return;
+        g_playPrewarmOnMapOpen = rp::host->ui->IsChecked(g_playPrewarmCheck) != 0;
+        rp::ConfigSet("playtest", "prewarm_on_map_open", g_playPrewarmOnMapOpen ? "1" : "0");
+        if (g_playPrewarmOnMapOpen) g_playPrewarmSuppressedMap.clear();
+    }
+
+    bool PlayWalkLoaded() { return rp::host && rp::host->PluginLoaded && rp::host->PluginLoaded(rp::self, "WalkMode") != 0; }
+    bool PlayWalkActive()
+    {
+        const char* status = PlayWalkLoaded() ? rp::host->Command(rp::self, "WalkMode", "status") : nullptr;
+        return status && !strncmp(status, "active=1", 8);
+    }
+
+    // Walk Mode draws in the 3D view, so a BO3 Live pane lying over it is closed first. Play opens it again.
+    void PlayWalkClicked(void*)
+    {
+        if (!PlayWalkLoaded() || PlayBusy() || (g_playGamePid && !g_playParked)) return;
+        HWND camera = static_cast<HWND>(rp::host->CamWindow(rp::self));
+        if (g_playGamePane && camera && !IsWindowVisible(camera) && rp::host->PaneVisible(rp::self, g_playGamePane))
+            rp::host->ShowPane(rp::self, g_playGamePane, 0);
+        const char* reply = rp::host->Command(rp::self, "WalkMode", "start");
+        const std::string text = reply ? reply : "not started: Walk Mode did not answer";
+        PlayNote(text.rfind("not started: ", 0) == 0 ? "Walk " + text + "." : "Walking in the 3D view. Esc stops.");
+    }
+
     // Engine buttons: plain console commands through the zone module's mailbox, which works on every build it knows (Steam and Enhanced).
     void PlayConsoleButton(const std::string& command, const char* what)
     {
@@ -6280,7 +6405,7 @@ namespace
     uint64_t          g_playCheatLogPos = 0;
     uint64_t          g_playCheatNextMs = 0;
     uint64_t          g_playCheatLevelMs = 0;      // a level started, waiting for the player's Connected line
-    uint64_t          g_playCheatReadyMs = 0;      // 0 = the player is not in the level yet
+    std::atomic<uint64_t> g_playCheatReadyMs{0};   // 0 = the player is not in the level yet
     bool              g_playSessionPending = false; // a level started: send br_play_session through the mailbox
 
     void PlayCheatsResync(bool fly, bool god)
@@ -6312,6 +6437,13 @@ namespace
             c->on = line.compare(at + strlen(c->reply), 2, "ON") == 0;
             c->pendingUntil = 0;
         }
+    }
+
+    // Any thread: the running game's player joined its level (the Connected line in console_mp.log).
+    bool PlayPlayerInLevel()
+    {
+        const uint64_t ready = g_playCheatReadyMs;
+        return ready && g_playCheatPid == g_playGamePid && GetTickCount64() >= ready;
     }
 
     void PlayCheatsTick(uint64_t now)
@@ -6373,6 +6505,13 @@ namespace
         if (g_playSessionPending && g_playLiveZoneInjected && PlayLiveZoneSendCommands({})) g_playSessionPending = false;
         if (g_playCheatLevelMs && !g_playCheatReadyMs && now - g_playCheatLevelMs > 90000) g_playCheatReadyMs = now;   // no Connected line on this map
         if (!g_playCheatReadyMs || now < g_playCheatReadyMs || !g_playLiveZoneInjected) return;
+        static DWORD dvarPid = 0;   // the profile BO3 loads at its start overrides saved dvars given at launch: once more per game
+        if (dvarPid != g_playCheatPid)
+        {
+            const PlayDvars d = PlayDvarsCopy();
+            if (!g_playJoinMode && !d.custom.empty() && !PlayLiveZoneSendCommands(PlayDvarConsoleLines(d))) return;   // mailbox busy: next tick
+            dvarPid = g_playCheatPid;
+        }
         for (PlayCheat* c : { &g_playCheatFly, &g_playCheatGod })
         {
             const bool want = c == &g_playCheatFly ? g_playFly : (g_playGod || g_playParked);
@@ -6442,8 +6581,14 @@ namespace
         else
             PlayAppendLog("[PLAY HERE] not sent: the zone module is not running in the game (it starts 20 s after a launch, only on a build it knows). The next Play spawns at the camera.");
     }
-    void PlayEngineReloadClicked(void*) { PlayConsoleButton("map_restart", "Restarting the map"); }
-    void PlayEngineFastRestartClicked(void*) { PlayConsoleButton("fast_restart", "Fast restart: the round restarts, the assets stay loaded"); }
+    bool PlayRestartTooEarly()
+    {
+        if (!g_playGamePid || !PlayLiveEditBuild() || !g_playCheatLevelMs || PlayPlayerInLevel()) return false;   // 0: the log showed no level start
+        PlayNote("The map is still starting. Try the restart again in a few seconds.");
+        return true;
+    }
+    void PlayEngineReloadClicked(void*) { if (!PlayRestartTooEarly()) PlayConsoleButton("map_restart", "Restarting the map"); }
+    void PlayEngineFastRestartClicked(void*) { if (!PlayRestartTooEarly()) PlayConsoleButton("fast_restart", "Fast restart: the round restarts, the assets stay loaded"); }
     // Mutes or unmutes every audio session of the process on every active render device (Core Audio, any thread).
     // Returns the number of sessions changed, 0 while the game has not opened its audio yet.
     int PlaySetProcessMuted(DWORD pid, bool mute)
@@ -6501,7 +6646,7 @@ namespace
     }
 
     // Free physical memory in GB. A parked game holds 4 to 6 GB and big bakes run Radiant out of memory: the background start needs
-    // [playtest] prewarm_min_free_gb (12) free, a parked game closes itself below park_min_free_gb (3).
+    // [playtest] background_min_free_gb (9) free, a parked game closes itself below park_min_free_gb (3).
     double PlayFreeMemoryGb()
     {
         MEMORYSTATUSEX ms = { sizeof(ms) };
@@ -6541,11 +6686,11 @@ namespace
             const double freeGb = PlayFreeMemoryGb();
             if (freeGb < (std::max)(1, rp::ConfigGetInt("playtest", "park_min_free_gb", 3)))
             {
-                char line[200]; snprintf(line, sizeof line, "[PARK] only %.1f GB of memory free: the parked BO3 was closed so Radiant keeps its memory (the next Play starts it again).", freeGb);
+                char line[200]; snprintf(line, sizeof line, "Only %.1f GB of memory free: the waiting BO3 is closed so Radiant keeps its memory (the next Play starts it again).", freeGb);
                 if (g_playParkMuted && PlaySetProcessMuted(g_playGamePid, false) > 0) rp::ConfigSet("playtest", "park_muted", "0");
                 if (!g_playCurrentMap.empty()) g_playPrewarmSuppressedMap = g_playCurrentMap;
                 PlayStop(false);
-                PlayAppendLog(line);
+                PlayNote(line);
                 return;
             }
         }
@@ -6851,6 +6996,14 @@ namespace
             tipJoin = wantTipJoin;
             ui->SetToolTip(g_playPrimaryButton, wantTipJoin ? kPlayTipJoin : kPlayTipPlay);
         }
+        if (g_playWalkButton)
+        {
+            static ModToolsWidget walkSeen = nullptr; static int walkShown = -1;
+            if (walkSeen != g_playWalkButton) { walkSeen = g_playWalkButton; walkShown = -1; }
+            const int loaded = PlayWalkLoaded() ? 1 : 0;
+            if (loaded != walkShown && ui->SetVisible) { walkShown = loaded; ui->SetVisible(g_playWalkButton, loaded); }
+            if (ui->SetEnabled) ui->SetEnabled(g_playWalkButton, loaded && !PlayBusy() && (!g_playGamePid || g_playParked) ? 1 : 0);
+        }
         if (g_playFullCheck && ui->SetEnabled) ui->SetEnabled(g_playFullCheck, PlayBusy() ? 0 : 1);
         if (g_playWarmCheck && ui->SetEnabled) ui->SetEnabled(g_playWarmCheck, PlayBusy() ? 0 : 1);
         if (g_playPrewarmCheck && ui->SetEnabled) ui->SetEnabled(g_playPrewarmCheck, PlayBusy() ? 0 : 1);
@@ -6990,14 +7143,20 @@ namespace
         g_playPrimaryButton = ui->PushButton("Play", g_playRoot);
         if (ui->SetMinimumHeight) ui->SetMinimumHeight(g_playPrimaryButton, 42);
         if (ui->SetToolTip) ui->SetToolTip(g_playPrimaryButton, kPlayTipPlay);
-        ui->BoxAddWidget(layout, g_playPrimaryButton, 0);
+        g_playWalkButton = ui->PushButton("Walk", g_playRoot);
+        if (ui->SetMinimumHeight) ui->SetMinimumHeight(g_playWalkButton, 42);
+        if (ui->SetToolTip) ui->SetToolTip(g_playWalkButton, "Walk through the map in the 3D view, from the camera. No build and no BO3. Esc stops.");
+        ModToolsWidget start = ui->HBox();
+        ui->BoxAddWidget(start, g_playPrimaryButton, 3);
+        ui->BoxAddWidget(start, g_playWalkButton, 1);
+        ui->BoxAddLayout(layout, start, 0);
 
         // Shown only while BlackOps3.exe is not BO3 Enhanced (PlayRefreshUi).
         g_playEnhancedLabel = ui->Label(kPlayGetEnhanced, g_playRoot);
         if (ui->SetWordWrap) ui->SetWordWrap(g_playEnhancedLabel, 1);
         ui->BoxAddWidget(layout, g_playEnhancedLabel, 0);
 
-        // The pane keeps four options, the rest (keep_warm, embed_game, smart_rebuild_nav, instant_start, restart_on_gameover, prewarm_on_map_open) are PlayTest.ini only.
+        // keep_warm, embed_game, smart_rebuild_nav, instant_start and restart_on_gameover are PlayTest.ini only.
         ModToolsWidget options = ui->HBox();
         g_playFullCheck = ui->CheckBox("Full build", g_playRoot);
         if (ui->SetToolTip) ui->SetToolTip(g_playFullCheck, "Rebuild everything instead of only what changed.");
@@ -7022,6 +7181,12 @@ namespace
         ui->BoxAddWidget(options, g_playGodCheck, 0);
         ui->BoxAddStretch(options, 1);
         ui->BoxAddLayout(layout, options, 0);
+
+        g_playPrewarmCheck = ui->CheckBox("Start BO3 in the background", g_playRoot);
+        if (ui->SetToolTip) ui->SetToolTip(g_playPrewarmCheck, "While this pane is open, BO3 waits hidden and muted with the open map loaded, so Play is a few seconds.\n"
+                                                               "Needs a map that was built once and enough free memory. Steam shows you as playing meanwhile.");
+        if (ui->SetChecked) ui->SetChecked(g_playPrewarmCheck, g_playPrewarmOnMapOpen ? 1 : 0);
+        ui->BoxAddWidget(layout, g_playPrewarmCheck, 0);
 
         ModToolsWidget actions = ui->HBox();
         g_playEngineReloadButton = ui->PushButton("Restart Map", g_playRoot);
@@ -7088,6 +7253,8 @@ namespace
         g_playUiThreadId = GetCurrentThreadId();
         g_playPaneRectCache = RECT{};
         rp::host->OnClicked(rp::self, g_playPrimaryButton, &PlayPrimaryClicked, nullptr);
+        rp::host->OnClicked(rp::self, g_playPrewarmCheck, &PlayPrewarmClicked, nullptr);
+        rp::host->OnClicked(rp::self, g_playWalkButton, &PlayWalkClicked, nullptr);
         rp::host->OnClicked(rp::self, g_playDisableAiCheck, &PlayDisableAiClicked, nullptr);
         rp::host->OnClicked(rp::self, g_playFlyCheck, &PlayFlyClicked, nullptr);
         rp::host->OnClicked(rp::self, g_playGodCheck, &PlayGodClicked, nullptr);
@@ -7154,6 +7321,7 @@ namespace
         LONG material = -1;
         std::vector<uint16_t> idx;
         std::vector<std::pair<float,float>> uv;
+        std::vector<uint32_t> color;                // per corner, empty = white
         uint16_t triFirst = 0, triCount = 0;
     };
     // A patch (mesh / curve brush) as Radiant's writer prints it: the control grid (rows = blocks, cols = points per block, RADIANT_FACTS
@@ -7165,6 +7333,7 @@ namespace
         std::string material;
         std::vector<PlayLiveVec3> pts;              // rows * cols, row-major
         std::vector<std::pair<float,float>> uv;     // per point
+        std::vector<uint32_t> color;                // per point, red in the low byte (map text: c r g b a, white when absent)
     };
 
     struct PlayLiveLocalObject
@@ -7189,6 +7358,7 @@ namespace
         bool fromPrefab = false;                  // built from the baked hull cache for a moved prefab (no Radiant brush behind it)
         std::string prefabBrushKey;               // fromPrefab: the brush's GUID key in its prefab file (selected inside the prefab)
         std::string ownerClass;                   // lower-case classname of the owning brush entity, empty for worldspawn
+        bool outlineOnly = false;                 // same as compiled: the game keeps its own copy, only the selection outline is drawn
     };
 
     std::map<std::string,PlayLiveLocalObject> g_playLiveRegistry;
@@ -7381,6 +7551,18 @@ namespace
         return { (PlayLiveDot(p, u) + t.hShift) / hs, (PlayLiveDot(p, v) + t.vShift) / vs };
     }
 
+    // The brush blocks the difference pass has read already (lower-case GUID -> text), main thread, null outside of it.
+    const std::unordered_map<std::string,std::string>* g_playPassBlocks = nullptr;
+    bool PlayPassBlock(const char* brushGuid, std::string& out)
+    {
+        if (!g_playPassBlocks || !brushGuid) return false;
+        std::string key = brushGuid;
+        for (char& ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const auto found = g_playPassBlocks->find(key);
+        if (found == g_playPassBlocks->end()) return false;
+        out = found->second;
+        return true;
+    }
     // The face texdefs of a settled brush through Radiant's writer (main thread, settled snapshot only, like the planes).
     char* PlayReadSettledBrushTextSeh(ModToolsBrushInst inst)   // no C++ objects here: SEH frame
     {
@@ -7407,10 +7589,14 @@ namespace
             !rp::Has(&rp::host->WriteEntityTextWith) || !rp::host->WriteEntityTextWith ||
             !rp::Has(&rp::host->FreeString) || !rp::host->FreeString)
             return false;
-        char* text = PlayReadSettledBrushTextSeh(inst);
-        if (!text) return false;
-        std::string copy(text);
-        PlayFreeHostStringSeh(text);
+        std::string copy;
+        if (!PlayPassBlock(brushGuid, copy))
+        {
+            char* text = PlayReadSettledBrushTextSeh(inst);
+            if (!text) return false;
+            copy = text;
+            PlayFreeHostStringSeh(text);
+        }
         if (physprim::Contains(copy)) copy = physprim::Convert(copy);   // a physics box / cylinder as the faces the compile gets
         PlayParseBrushFaceTexdefs(copy, brushGuid, out);
         return !out.empty();
@@ -7488,6 +7674,10 @@ namespace
                 if (tp != std::string::npos) sscanf(line.c_str() + tp, " t %f %f", &s0, &t0);
                 out.pts.push_back(v);
                 out.uv.push_back({ s0 / 1024.0f, t0 / 1024.0f });
+                unsigned c[4] = { 255, 255, 255, 255 };
+                const size_t cp = line.find(" c ");
+                if (cp != std::string::npos && sscanf(line.c_str() + cp, " c %u %u %u %u", &c[0], &c[1], &c[2], &c[3]) != 4) c[0] = c[1] = c[2] = c[3] = 255;
+                out.color.push_back((c[0] & 255) | (c[1] & 255) << 8 | (c[2] & 255) << 16 | (c[3] & 255) << 24);
                 continue;
             }
             if (!header)
@@ -7511,10 +7701,14 @@ namespace
             !rp::Has(&rp::host->WriteEntityTextWith) || !rp::host->WriteEntityTextWith ||
             !rp::Has(&rp::host->FreeString) || !rp::host->FreeString)
             return false;
-        char* text = PlayReadSettledBrushTextSeh(inst);
-        if (!text) return false;
-        std::string copy(text);
-        PlayFreeHostStringSeh(text);
+        std::string copy;
+        if (!PlayPassBlock(brushGuid, copy))
+        {
+            char* text = PlayReadSettledBrushTextSeh(inst);
+            if (!text) return false;
+            copy = text;
+            PlayFreeHostStringSeh(text);
+        }
         return PlayParsePatchText(copy, brushGuid, out);
     }
 
@@ -8204,7 +8398,7 @@ namespace
             // material visibility and collision: noDraw faces carry no material (never linked, never drawn), the object's
             // contents are the OR of its faces' contents with caulk faces left out while another face exists (a clip
             // brush with caulk sides stays clip), an inert owner (trigger, volume) neither draws nor collides
-            const bool inert=PlayOwnerClassInert(source.ownerClass);
+            const bool inert=source.outlineOnly || PlayOwnerClassInert(source.ownerClass);
             uint32_t contentsAll=0, contentsNoCaulk=0;
             bool anyFaceMaterial=false, anyDrawn=false, anyNonCaulk=false;
             for (const PlayLiveFace& f:source.faces)
@@ -8235,7 +8429,7 @@ namespace
                 else if (!inert) anyDrawn=true;   // no material: the colored fill
                 lf.vertCount=static_cast<LONG>(f.idx.size());
                 lf.triFirst=f.triFirst; lf.triCount=f.triCount;
-                for (size_t k=0;k<f.idx.size();++k) { lf.idx[k]=f.idx[k]; lf.uv[k][0]=f.uv[k].first; lf.uv[k][1]=f.uv[k].second; }
+                for (size_t k=0;k<f.idx.size();++k) { lf.idx[k]=f.idx[k]; lf.uv[k][0]=f.uv[k].first; lf.uv[k][1]=f.uv[k].second; lf.color[k]=k<f.color.size() ? f.color[k] : 0xFFFFFFFFu; }
             }
             target.collisionContents=0;
             if (inert || anyFaceMaterial)
@@ -8249,7 +8443,7 @@ namespace
                 static std::map<std::string,std::string> lastSaid;
                 char line[256];
                 snprintf(line,sizeof line,"owner %s%s, %s, %s",source.ownerClass.empty() ? "worldspawn" : source.ownerClass.c_str(),
-                    inert ? " (a trigger or volume entity: the game never draws it or collides with it, whatever its material)" : "",
+                    source.outlineOnly ? " (unchanged: outline only)" : inert ? " (a trigger or volume entity: the game never draws it or collides with it, whatever its material)" : "",
                     !(target.flags&brlive::LIVE_OBJECT_CONTENTS) ? "solid (no face material known)" : target.collisionContents ? "collides" : "no collision",
                     (target.flags&brlive::LIVE_OBJECT_NO_DRAW) ? "not drawn" : "drawn");
                 char contents[32]; snprintf(contents,sizeof contents,", contents 0x%08x",target.collisionContents);
@@ -8484,6 +8678,8 @@ namespace
         out.curve=false; out.material=g.material;
         out.rows=pr*nr+1; out.cols=pc*nc+1;
         out.pts.resize(static_cast<size_t>(out.rows)*static_cast<size_t>(out.cols)); out.uv.resize(out.pts.size());
+        const bool colored=g.color.size()==g.pts.size();
+        if (colored) out.color.resize(out.pts.size());
         for (LONG R=0;R<out.rows;++R)
         {
             const LONG i=(std::min)(R/nr,pr-1); const float t=static_cast<float>(R-i*nr)/static_cast<float>(nr);
@@ -8492,15 +8688,17 @@ namespace
             {
                 const LONG j=(std::min)(C/nc,pc-1); const float u=static_cast<float>(C-j*nc)/static_cast<float>(nc);
                 const float wc[3]={(1-u)*(1-u),2*u*(1-u),u*u};
-                PlayLiveVec3 p={0,0,0}; float s0=0, t0=0;
+                PlayLiveVec3 p={0,0,0}; float s0=0, t0=0, ch[4]={0,0,0,0};
                 for (int a=0;a<3;++a)
                     for (int b=0;b<3;++b)
                     {
                         const float w=wr[a]*wc[b]; const size_t src=static_cast<size_t>((2*i+a)*g.cols+(2*j+b));
                         p=PlayLiveAdd(p,PlayLiveMul(g.pts[src],w)); s0+=g.uv[src].first*w; t0+=g.uv[src].second*w;
+                        if (colored) for (int k=0;k<4;++k) ch[k]+=static_cast<float>((g.color[src]>>(8*k))&255)*w;
                     }
                 const size_t dst=static_cast<size_t>(R*out.cols+C);
                 out.pts[dst]=p; out.uv[dst]={s0,t0};
+                if (colored) { uint32_t v=0; for (int k=0;k<4;++k) v|=static_cast<uint32_t>((std::min)(255.0f,(std::max)(0.0f,ch[k]+0.5f)))<<(8*k); out.color[dst]=v; }
             }
         }
         return true;
@@ -8550,16 +8748,17 @@ namespace
                     {
                         const uint16_t a=local[localIndex(r,c)], b=local[localIndex(r,c+1)], cc=local[localIndex(r+1,c+1)], d=local[localIndex(r+1,c)];
                         const uint16_t order[4]={a,d,cc,b};   // counter-clockwise from the visible side
-                        std::vector<uint16_t> corners; std::vector<std::pair<float,float>> uvs;
+                        std::vector<uint16_t> corners; std::vector<std::pair<float,float>> uvs; std::vector<uint32_t> colors;
                         const size_t srcIdx[4]={static_cast<size_t>(r*g.cols+c),static_cast<size_t>((r+1)*g.cols+c),static_cast<size_t>((r+1)*g.cols+c+1),static_cast<size_t>(r*g.cols+c+1)};
                         for (int k=0;k<4;++k)
                         {
                             bool dup=false; for (uint16_t q:corners) if (q==order[k]) dup=true;
                             if (dup) continue;
                             corners.push_back(order[k]); uvs.push_back(g.uv[srcIdx[k]]);
+                            if (g.color.size()==g.pts.size()) colors.push_back(g.color[srcIdx[k]]);
                         }
                         if (corners.size()<3) continue;
-                        PlayLiveFace f; f.material=0; f.idx=corners; f.uv=uvs;
+                        PlayLiveFace f; f.material=0; f.idx=corners; f.uv=uvs; f.color=colors;
                         f.triFirst=static_cast<uint16_t>(obj.triangles.size()); f.triCount=0;
                         for (size_t k=2;k<corners.size();++k)
                             if (triArea2(corners[0],corners[k-1],corners[k])>1e-6f)
@@ -8599,10 +8798,13 @@ namespace
         return n;
     }
 
+    bool PlayBakedPatchSame(const std::string& guidKey, const PlayPatchGrid& grid);                     // below the baked hull cache: also same material and uvs
+    bool PlayBakedBrushSame(const ModToolsSelectedBrush& sel, ModToolsBrushInst inst);                  // also same texdefs
     bool PlayUpsertSettledPatch(const ModToolsSelectedBrush& sel, const PlayPatchGrid& grid)
     {
         std::vector<PlayLiveLocalObject> tiles;
         PlayBuildPatchLiveObjects(sel,grid,tiles);
+        if (PlayBakedPatchSame(PlayLiveGuidKey(sel.brushGuid),grid)) for (PlayLiveLocalObject& t:tiles) t.outlineOnly=true;
         const std::string guidKey=PlayLiveGuidKey(sel.brushGuid);
         if (tiles.empty()) { PlayEraseRegistryTiles(guidKey); return false; }
         LONG created=0, updated=0;
@@ -8670,6 +8872,7 @@ namespace
         }
         PlayLiveLocalObject candidate;
         if (!PlayBuildSettledLiveObject(sel,inst,candidate,exactOut)) return false;
+        candidate.outlineOnly=PlayBakedBrushSame(sel,inst);
         const std::string key=PlayLiveGuidKey(sel.brushGuid);
         auto found=g_playLiveRegistry.find(key);
         if (found==g_playLiveRegistry.end())
@@ -8772,6 +8975,8 @@ namespace
         PlayPublishSettledSelection(now,true);
     }
 
+    void PlayPublishBrushes(uint64_t now, bool afterDelete, const std::vector<ModToolsSelectedBrush>& selections, const std::vector<ModToolsBrushInst>& instances);
+    std::map<std::string,std::array<float,6>> g_playLiveSentBounds;   // key -> bounds of a selected brush when it was last sent or seen as compiled
     void PlayPublishSettledSelection(uint64_t now, bool afterDelete)
     {
         if (PlayPrefabDepth()>0) { g_playScopeDirty=true; g_playScopeDirtyAt=now; return; }   // inside a prefab: the scope capture, not brush objects in the file's space
@@ -8804,6 +9009,12 @@ namespace
         }
         selections.resize((std::min)(selectedRead,selections.size()));
         instances.resize((std::min)(instancesRead,instances.size()));
+        for (auto& pair:g_playLiveRegistry) pair.second.flags&=~brlive::LIVE_OBJECT_SELECTED;
+        PlayPublishBrushes(now,afterDelete,selections,instances);
+    }
+    // Any brushes of the map, selected or not, with their instances (matched by GUID).
+    void PlayPublishBrushes(uint64_t now, bool afterDelete, const std::vector<ModToolsSelectedBrush>& selections, const std::vector<ModToolsBrushInst>& instances)
+    {
         std::vector<std::string> instanceGuids(instances.size());
         for (size_t i=0;i<instances.size();++i)
         {
@@ -8811,7 +9022,6 @@ namespace
             if (PlayTrySettledBrushGuid(instances[i],guid)) instanceGuids[i]=PlayLiveGuidKey(guid);
         }
 
-        for (auto& pair:g_playLiveRegistry) pair.second.flags&=~brlive::LIVE_OBJECT_SELECTED;
         std::vector<bool> used(instances.size(),false);
         LONG published=0;
         LONG exactCount=0;
@@ -8820,6 +9030,7 @@ namespace
         for (const ModToolsSelectedBrush& sel:selections)
         {
             const std::string key=PlayLiveGuidKey(sel.brushGuid);
+            g_playLiveSentBounds[key]={sel.mins[0],sel.mins[1],sel.mins[2],sel.maxs[0],sel.maxs[1],sel.maxs[2]};
             size_t match=instances.size();
             for (size_t i=0;i<instances.size();++i)
                 if (!used[i] && !key.empty() && instanceGuids[i]==key) {match=i;break;}
@@ -8832,13 +9043,12 @@ namespace
             used[match]=true;
             if (afterDelete)
             {
-                const bool patch=PlayIsPatchBrush(sel.brushGuid);
-                if (patch ? PlayBakedPatchUnchanged(key) : PlayBakedHullUnchanged(sel.brushGuid,instances[match]))
+                // a repainted brush or patch keeps its live twin (a patch's upsert below decides that itself)
+                if (!PlayIsPatchBrush(sel.brushGuid) && PlayBakedBrushSame(sel,instances[match]))
                 {
                     // back at its compiled shape (undo): the compiled copy shows again, a live twin must not stay
                     ++unchangedBaked;
-                    if (patch) restoredLive+=static_cast<LONG>(PlayEraseRegistryTiles(key));
-                    else { auto live=g_playLiveRegistry.find(key); if (live!=g_playLiveRegistry.end()) { ++g_playLiveDeleteCount; g_playLiveRegistry.erase(live); ++restoredLive; } }
+                    { auto live=g_playLiveRegistry.find(key); if (live!=g_playLiveRegistry.end()) { ++g_playLiveDeleteCount; g_playLiveRegistry.erase(live); ++restoredLive; } }
                     continue;
                 }
             }
@@ -8887,6 +9097,56 @@ namespace
 
     // Republish selected live objects whose face materials changed since they were published (a click in the texture
     // window applies a material without any drag, so the release snapshot never runs for it).
+    bool PlayCompiledBounds(const std::string& key, std::array<float,6>& out);   // below the baked hull cache
+    bool PlayCompiledGuid(const std::string& key);
+    // Edits without a mouse drag (keyboard nudge, paste, duplicate, typed values): a selected brush that settled where the game
+    // does not have it is published like after a drag.
+    void PlayTryPublishSelectionEdit(uint64_t now, bool force)
+    {
+        static uint64_t lastCheck=0, lastHash=0, doneHash=0, lastGuids=0;
+        if (!force && (now-lastCheck<300 || PlayAnyEditorMouseButtonDown() || !PlayRadiantForeground())) return;
+        if (g_playLiveReleaseSnapshotPending || g_playLiveDeleteFollowupPending) return;
+        lastCheck=now;
+        size_t count=0, got=0;
+        if (!PlayTryFillSettledSelection(nullptr,0,count) || !count || count>2048) { lastHash=doneHash=lastGuids=0; return; }
+        std::vector<ModToolsSelectedBrush> sels(count);
+        if (!PlayTryFillSettledSelection(sels.data(),sels.size(),got)) return;
+        sels.resize((std::min)(got,sels.size()));
+        uint64_t hash=14695981039346656037ull, guids=hash;
+        auto mix=[](uint64_t& h, const void* p, size_t n) { for (size_t i=0;i<n;++i) h=(h^static_cast<const unsigned char*>(p)[i])*1099511628211ull; };
+        for (const ModToolsSelectedBrush& sel:sels)
+        {
+            mix(guids,sel.brushGuid,strnlen(sel.brushGuid,sizeof sel.brushGuid));
+            mix(hash,sel.mins,sizeof sel.mins); mix(hash,sel.maxs,sizeof sel.maxs);
+        }
+        hash^=guids;
+        const bool settled=force || hash==lastHash;
+        lastHash=hash;
+        if (!settled || hash==doneHash) return;
+        doneHash=hash;
+        const bool sameBrushes=guids==lastGuids;
+        lastGuids=guids;
+        bool edited=false;
+        if (PlayPrefabDepth()>0) edited=sameBrushes;   // no compiled reference inside a prefab: only a move of what stayed selected
+        else for (const ModToolsSelectedBrush& sel:sels)
+        {
+            const std::string key=PlayLiveGuidKey(sel.brushGuid);
+            if (key.empty()) continue;
+            const std::array<float,6> cur={sel.mins[0],sel.mins[1],sel.mins[2],sel.maxs[0],sel.maxs[1],sel.maxs[2]};
+            std::array<float,6> ref;
+            const auto sent=g_playLiveSentBounds.find(key);
+            if (sent!=g_playLiveSentBounds.end()) ref=sent->second;
+            else if (!PlayCompiledBounds(key,ref))
+            {
+                if (PlayCompiledGuid(key)) { g_playLiveSentBounds[key]=cur; continue; }   // compiled, shape not cached (a curve): this is its reference
+                edited=true; break;   // new since the Play
+            }
+            for (int i=0;i<6;++i) if (std::fabs(cur[i]-ref[i])>0.1f) edited=true;
+            if (edited) break;
+        }
+        if (edited) PlayPublishSettledSelection(now,true);
+    }
+
     void PlayTryPublishMaterialChange(uint64_t now)
     {
         if (!g_playLiveMaterialCheckPending || now < g_playLiveMaterialCheckDue) return;
@@ -8979,6 +9239,7 @@ namespace
         float mins[3] = {0.0f,0.0f,0.0f};
         float maxs[3] = {0.0f,0.0f,0.0f};
         std::vector<PlayLiveFaceTex> tex;    // the face lines' texdefs (world space): hole fills draw a neighbour's face with them
+        std::string ownerClass;              // the owning entity's classname, empty for worldspawn
     };
     // HOLE FILLS: cod2map drops a face that lies inside or flush against another structural brush, so the floor under a sunk brush was never in the BSP.
     // For every hidden hull H and baked brush N that stays and touches it, the convex slab N (inset kPlayFillInset) intersected with H (grown kPlayFillExpand) is drawn
@@ -8988,6 +9249,7 @@ namespace
     constexpr size_t kPlayMaxFills = 192;
 
     std::map<std::string,PlayLiveHide> g_playLiveHides;   // key = PlayLiveGuidKey
+    std::set<std::string> g_playBakedGuids;   // every GUID of the compiled map text
     std::map<std::string,PlayBakedHull> g_playBakedHulls; // key = PlayLiveGuidKey, from the saved .map
     // PATCHES: every `mesh` block of the saved map as its control grid (curves are tessellated by the compiler and cannot be matched point for point: not cached).
     // A record is the grid the game was compiled with, the bridge blanks world triangles on its surface and zeroes the clipmap partitions whose vertices lie on it.
@@ -8997,6 +9259,9 @@ namespace
         std::vector<PlayLiveVec3> pts;
         float mins[3] = {0.0f,0.0f,0.0f};
         float maxs[3] = {0.0f,0.0f,0.0f};
+        std::string material;                    // the map's own patches only, with uv per point (hole fills, unchanged test)
+        std::vector<std::pair<float,float>> uv;
+        std::vector<uint32_t> color;
     };
     struct PlayLivePatchHide
     {
@@ -9122,6 +9387,7 @@ namespace
     // STATIC MODELS: every misc_model of the saved map (and those inside prefab instances, placed) with its compiled placement. Deleted or moved -> a protocol v23 ModelHideRecord
     // (the bridge hides the baked instance and disables its collision model), back -> shown again.
     void PlayAnglesToAxis(const float angles[3], float ax[3][3]);
+    bool g_playLiveModelsWaiting=false;   // a published live model has no answer from the bridge yet
     std::map<std::string,PlayBakedModel> g_playBakedModels;     // key = PlayLiveGuidKey(entity guid)
     bool g_playLiveDeleteModels = true;          // [playtest] live_delete_models
     LONG g_playModelHideGeneration = 0;
@@ -9185,6 +9451,13 @@ namespace
         {
             g_playNavDueMs = 0;
             if (g_playLiveShared->liveNavState != 2) { PlayAppendLog("[NAV] refresh skipped: the bridge's nav module is not up (state " + std::to_string((long)g_playLiveShared->liveNavState) + ")"); }
+            else if (g_playLiveShared->zoneCount >= kPlayNavZoneLimit)
+            {
+                static uint32_t toldEpoch = ~0u;   // once per level, every time for the command
+                if (toldEpoch != (uint32_t)g_playNavLevelEpoch || g_playNavDueWhy != "baked brush edited")
+                    PlayNote("The nav mesh has had all the updates one run of the map can take. Zombies keep the current one until the next Play.");
+                toldEpoch = (uint32_t)g_playNavLevelEpoch;
+            }
             else
             {
                 PlayMapInfo m; std::string error;
@@ -9376,7 +9649,22 @@ namespace
         g_playLiveShared->hideCount=n;
         // patches: one record per tile of at most 16 x 16 points, "<guid>#k"
         LONG np=0;
-        auto putPatch=[&](const std::string& hguid, const PlayBakedPatch& g)
+        // terrain layers share one grid: the ground stays solid while one of them is still compiled in
+        auto layered=[&](const std::string& key, const PlayBakedPatch& g)
+        {
+            for (const auto& pair:g_playBakedPatches)
+            {
+                const PlayBakedPatch& o=pair.second;
+                if (pair.first==key || o.rows!=g.rows || o.cols!=g.cols || o.pts.size()!=g.pts.size()) continue;
+                const auto hide=g_playLivePatchHides.find(pair.first);
+                if (hide!=g_playLivePatchHides.end() && hide->second.active) continue;
+                bool same=true;
+                for (size_t i=0;i<g.pts.size() && same;++i) same=PlayLiveLenSq(PlayLiveSub(o.pts[i],g.pts[i]))<0.25f;
+                if (same) return true;
+            }
+            return false;
+        };
+        auto putPatch=[&](const std::string& hguid, const PlayBakedPatch& g, bool keepCollision)
         {
             if (g.rows<2 || g.cols<2 || g.pts.size()!=static_cast<size_t>(g.rows)*static_cast<size_t>(g.cols)) return;
             const LONG side=brlive::kMaxPatchHideSide;
@@ -9393,7 +9681,8 @@ namespace
                     std::memset(&r,0,sizeof r);
                     const std::string name=tilesR*tilesC>1 ? hguid+"#"+std::to_string(tile) : hguid;
                     strncpy_s(r.sourceGuid,name.c_str(),_TRUNCATE);
-                    r.flags=brlive::HIDE_RENDER|(g_playLiveDeleteCollision ? brlive::HIDE_COLLISION : 0);
+                    r.flags=brlive::HIDE_RENDER|(g_playLiveDeleteCollision && !keepCollision ? brlive::HIDE_COLLISION : 0);
+                    if (g.material.size()<sizeof r.material) strncpy_s(r.material,g.material.c_str(),_TRUNCATE);
                     r.rows=r1-r0+1; r.cols=c1-c0+1;
                     LONG k=0;
                     for (LONG rr=r0;rr<=r1;++rr)
@@ -9405,12 +9694,12 @@ namespace
                         }
                 }
         };
-        for (const auto& pair:g_playLivePatchHides) { const PlayLivePatchHide& h=pair.second; if (h.active) putPatch(h.guid,h.grid); }
+        for (const auto& pair:g_playLivePatchHides) { const PlayLivePatchHide& h=pair.second; if (h.active) putPatch(h.guid,h.grid,layered(pair.first,h.grid)); }
         for (const auto& pair:g_playBakedPrefabs)   // patches inside prefab instances: the whole interior when the instance moved, else the changed ones
         {
             const PlayBakedPrefab& bp=pair.second;
             if (!bp.hidden && !bp.fileChanged) continue;
-            for (const PlayBakedPrefabPatch& pp:bp.patches) if (bp.hidden || pp.stale) putPatch(pp.recordGuid,pp.grid);
+            for (const PlayBakedPrefabPatch& pp:bp.patches) if (bp.hidden || pp.stale) putPatch(pp.recordGuid,pp.grid,false);
         }
         g_playLiveShared->patchHideCount=np;
         g_playLiveShared->hideGeneration=++g_playLiveHideGeneration;
@@ -10029,11 +10318,20 @@ namespace
 
     // Radiant's light build (the toolbar bolt's Rebuild All, CCamWnd 0x1402F31D0(cam, sun, probes)), started for an ssi change while the game runs.
     // It waits for a running or paused bake (cancel then rebuild within seconds is a suspected crash trap) and for real lighting in the 3D view (the bake only steps there). PlayLiveBakeTick sends the finished bake to the game.
-    void PlaySkyBakeWaiting(const std::string& why)
+    void PlaySkyBakeWaiting(const std::string& why, const char* note=nullptr)
     {
         if (g_playSkyBakeWait==why) return;
         g_playSkyBakeWait=why;
         PlayAppendLog("[LIVE SKY] the light bake for the new ssi waits: "+why);
+        if (note) PlayNote(note);
+    }
+    // the 3D view's tab is in front: Radiant drops a light build asked for while it is hidden
+    bool PlayCameraShown(void* cam)
+    {
+        using VisibleFn=bool (*)(const void*);
+        const HMODULE w=GetModuleHandleW(L"Qt5Widgets64r.dll");
+        const auto visible=w ? reinterpret_cast<VisibleFn>(GetProcAddress(w,"?isVisible@QWidget@@QEBA_NXZ")) : nullptr;
+        return !visible || visible(cam);
     }
     int PlayCallBuildLightingSeh(void* fn, void* cam)
     {
@@ -10053,7 +10351,8 @@ namespace
         char* cam=nullptr;
         if (mainWinPtr && *mainWinPtr) { char* qe=*reinterpret_cast<char**>(static_cast<char*>(*mainWinPtr)+64); cam=qe ? *reinterpret_cast<char**>(qe+240) : nullptr; }
         if (!build || !cam) { g_playSkyBakeDueMs=0; PlayAppendLog("[LIVE SKY] ssi changed: Radiant's light build is not available; bake by hand to update the game's baked lighting"); return; }
-        if (*reinterpret_cast<int*>(cam+232)!=4) { PlaySkyBakeWaiting("turn on real lighting in the 3D view (the bake only runs there)"); return; }
+        if (!PlayCameraShown(cam)) { PlaySkyBakeWaiting("the Camera view is hidden (the bake only runs there)","New sky in the game. To build its light, open the Camera tab and leave it open."); return; }
+        if (*reinterpret_cast<int*>(cam+232)!=4) { PlaySkyBakeWaiting("turn on real lighting in the 3D view (the bake only runs there)","New sky in the game. To build its light, turn on real lighting in the Camera view."); return; }
         if (!PlayCallBuildLightingSeh(build,cam)) { g_playSkyBakeDueMs=0; PlayAppendLog("[LIVE SKY] Radiant's light build raised an exception; not retried"); return; }
         g_playSkyBakeDueMs=0; g_playSkyBakeWait.clear();
         g_playSkyBakedKey=g_playSkyBakeWantKey;
@@ -10190,6 +10489,7 @@ namespace
     // every pass (50 ms, also during a drag) a changed, new or gone light goes out as a protocol v27 LiveLight record, and the bridge rewrites the compiled light with the same guid in place or adds a dynamic scene light (bridge/livelight.cpp).
     constexpr size_t kPlayLightConfigSize = brlive::kLightConfigSize;
     constexpr size_t kPlayEInstLight = 552, kPlayEInstNext = 768, kPlayEntityGuid = 352;
+    constexpr size_t kPlayLightSettings = 0x208;   // behind it umbraId and pointers, new with every map load
     constexpr size_t kPlayLightType = 64, kPlayLightGuid = 68, kPlayLightProbeOnly = 0x88;
     struct PlayLightConfig { unsigned char c[kPlayLightConfigSize]; };
     std::map<uint32_t,PlayLightConfig> g_playBakedLights;       // key = GfxConfig_Light.guid
@@ -10289,7 +10589,7 @@ namespace
             {
                 auto base=g_playBakedLights.find(pair.first);
                 if (base==g_playBakedLights.end()) { add(pair.first,brlive::LIVELIGHT_NEW,pair.second.c); ++fresh; }
-                else if (std::memcmp(base->second.c,pair.second.c,kPlayLightConfigSize)!=0) { add(pair.first,0,pair.second.c); ++changed; }
+                else if (std::memcmp(base->second.c,pair.second.c,kPlayLightSettings)!=0) { add(pair.first,0,pair.second.c); ++changed; }
             }
             for (const auto& pair:g_playBakedLights) if (!lights.count(pair.first)) { add(pair.first,brlive::LIVELIGHT_REMOVED,nullptr); ++removed; }
         }
@@ -10645,6 +10945,7 @@ namespace
                 pp.recordGuid=PlayPrefabRecordGuid(entityKey,guid,out.patches.size()+200000);
                 pp.fileKey=nkey+"|"+PlayLowerAscii(guid);
                 pp.grid.rows=rows; pp.grid.cols=cols; pp.grid.pts.resize(pts.size());
+                pp.grid.material=g.material;
                 pp.local=g;
                 for (size_t i=0;i<pts.size();++i)
                 {
@@ -10660,8 +10961,44 @@ namespace
         stack.pop_back();
     }
 
+    // ---- Differences between the open map and the running level ----
+    std::unordered_map<std::string,uint64_t> g_playBakedBlockHash;   // lower-case brush GUID -> hash of its compiled .map block
+    uint64_t g_playDiffDueMs=0;                                      // 0 = none asked
+    bool g_playDiffPrefabs=false;                                    // read the prefab files again first
+    void PlayWantDifferences(uint64_t delayMs) { g_playDiffDueMs=delayMs ? GetTickCount64()+delayMs : 0; }
+
+    uint64_t PlayHashBlock(const std::string& text, size_t begin, size_t end)
+    {
+        uint64_t h=14695981039346656037ull;
+        for (size_t i=begin;i<end;++i) if (text[i]!='\r') h=(h^static_cast<unsigned char>(text[i]))*1099511628211ull;
+        return h;
+    }
+    // fn(lower-case guid, begin, end): every brush, mesh and curve block, from its guid line to its closing line.
+    template <class Fn> void PlayForEachBrushBlock(const std::string& text, Fn fn)
+    {
+        size_t pos=0, begin=0; int depth=0; std::string guid;
+        while (pos<text.size())
+        {
+            const size_t eol=(std::min)(text.find('\n',pos),text.size());
+            size_t b=pos; while (b<eol && (text[b]==' ' || text[b]=='\t')) ++b;
+            const size_t line=pos;
+            pos=eol+1;
+            if (b>=eol) continue;
+            if (text[b]=='{') { if (++depth==2) guid.clear(); }
+            else if (text[b]=='}') { if (depth==2 && !guid.empty()) fn(guid,begin,(std::min)(pos,text.size())); if (depth>0) --depth; }
+            else if (depth==2 && guid.empty() && text.compare(b,6,"guid \"")==0)
+            {
+                const size_t q=text.find('"',b+6);
+                if (q==std::string::npos || q>=eol) continue;
+                guid=PlayLowerAscii(text.substr(b+6,q-b-6)); begin=line;
+            }
+        }
+    }
+
     void PlayLoadBakedHulls(const char* why)
     {
+        g_playLiveSentBounds.clear();
+        g_playBakedGuids.clear();
         g_playBakedHulls.clear();
         g_playBakedPatches.clear();
         g_playBakedPrefabs.clear();
@@ -10673,18 +11010,29 @@ namespace
         g_playPrefabFileTimes.clear();
         g_playSeenEntityKeys.clear();
         g_playBakedHullsLoaded=false;
+        g_playLiveScriptInMap=false;
+        {
+            PlayMapInfo info; std::string err;
+            if (PlayResolveCurrentMap(info,err))
+                g_playLiveScriptInMap=PlayReadTextFile(PlayMapGscPath(info),8*1024*1024).find("// <BETTERRADIANT_PLAYTEST_LIVEPREVIEW_CALL>")!=std::string::npos;
+        }
         const uint64_t t0=GetTickCount64();
         const std::wstring path=PlayCurrentMapPathW();
         if (path.empty()) { PlayAppendLog("[LIVE DELETE] baked hulls: no map path"); return; }
-        FILE* f=_wfopen(path.c_str(),L"rb");
-        if (!f) { PlayAppendLog("[LIVE DELETE] baked hulls: the map file could not be read"); return; }
-        std::string text;
+        const std::shared_ptr<const std::string> built=PlayBuiltText(path);
+        std::string disk;
+        if (!built)
         {
+            FILE* f=_wfopen(path.c_str(),L"rb");
+            if (!f) { PlayAppendLog("[LIVE DELETE] baked hulls: the map file could not be read"); return; }
             char chunk[65536];
             size_t got;
-            while ((got=fread(chunk,1,sizeof chunk,f))>0) text.append(chunk,got);
+            while ((got=fread(chunk,1,sizeof chunk,f))>0) disk.append(chunk,got);
             fclose(f);
         }
+        const std::string& text=built ? *built : disk;
+        g_playBakedBlockHash.clear();
+        PlayForEachBrushBlock(text,[&](const std::string& guid, size_t begin, size_t end) { g_playBakedBlockHash[guid]=PlayHashBlock(text,begin,end); });
         size_t brushes=0, failed=0;
         std::vector<std::pair<std::string,PlayPrefabPlacement>> prefabs;   // entity guid, placement
         PlayParseMapTextP(text,
@@ -10693,6 +11041,7 @@ namespace
                 PlayBakedHull hull;
                 if (!PlayOrientHull(raw.data(),raw.size()/9,hull.planes,hull.mins,hull.maxs)) return false;
                 if (g_playLiveFillHoles) PlayParseBrushFaceTexdefs(block,nullptr,hull.tex);
+                if (strcmp(g_playParseOwnerClass,"worldspawn")!=0) hull.ownerClass=g_playParseOwnerClass;
                 g_playBakedHulls[PlayLiveGuidKey(guid.c_str())]=std::move(hull);
                 return true;
             },
@@ -10715,6 +11064,19 @@ namespace
                 PlayBakedPatch g; g.rows=rows; g.cols=cols; g.pts=pts; PlayPatchBounds(g);
                 g_playBakedPatches[PlayLiveGuidKey(guid.c_str())]=std::move(g);
             }, brushes, failed);
+        std::unordered_map<std::string,size_t> lines;
+        PlayIndexGuidLines(text,lines);
+        for (const auto& line:lines) g_playBakedGuids.insert(PlayLiveGuidKey(line.first.c_str()));
+        if (!g_playBakedPatches.empty())
+        {
+            for (auto& pair:g_playBakedPatches)
+            {
+                const auto at=lines.find(PlayLowerAscii(pair.first));
+                PlayPatchGrid g;
+                if (at==lines.end() || !PlayParsePatchAt(text,at->second,g) || g.pts.size()!=pair.second.pts.size()) continue;
+                pair.second.material=g.material; pair.second.uv.swap(g.uv); pair.second.color.swap(g.color);
+            }
+        }
         size_t prefabHulls=0, prefabModels=0, prefabPatches=0, prefabFailed=0, files=0, missing=0;
         if (g_playLiveDeletePrefabs && !prefabs.empty())
         {
@@ -10742,14 +11104,28 @@ namespace
         g_playBakedHullsLoaded=true;
         ++g_playBakedLoadSerial;   // the light baseline is taken at the next light pass
         g_playBakedHullsPath=path;
+        // a joined game's level is the host's build: without its text the file here says nothing about what differs
+        PlayWantDifferences(!g_playJoinMode || built ? 200 : 0);
         char msg[800]={};
-        snprintf(msg,sizeof msg,"[LIVE DELETE] baked hulls: %u brush(es), %u mesh patch(es) and %u static model(s) from the saved map (%u not closed), %u prefab instance(s) with %u interior brush(es), %u patch(es) and %u model(s) from %u file(s) (%u not closed, %u file(s) missing), %s, %u ms",
-            (unsigned)brushes,(unsigned)g_playBakedPatches.size(),(unsigned)g_playBakedModels.size(),(unsigned)failed,(unsigned)g_playBakedPrefabs.size(),(unsigned)prefabHulls,(unsigned)prefabPatches,(unsigned)prefabModels,(unsigned)files,(unsigned)prefabFailed,(unsigned)missing,why ? why : "",
+        snprintf(msg,sizeof msg,"[LIVE DELETE] baked hulls: %u brush(es), %u mesh patch(es) and %u static model(s) from %s (%u not closed), %u prefab instance(s) with %u interior brush(es), %u patch(es) and %u model(s) from %u file(s) (%u not closed, %u file(s) missing), %s, %u ms",
+            (unsigned)brushes,(unsigned)g_playBakedPatches.size(),(unsigned)g_playBakedModels.size(),built ? "the text the level was built from" : "the saved map",(unsigned)failed,(unsigned)g_playBakedPrefabs.size(),(unsigned)prefabHulls,(unsigned)prefabPatches,(unsigned)prefabModels,(unsigned)files,(unsigned)prefabFailed,(unsigned)missing,why ? why : "",
             (unsigned)(GetTickCount64()-t0));
         PlayAppendLog(msg);
     }
 
-    void PlayDropBakedHulls() { g_playBakedHulls.clear(); g_playBakedPatches.clear(); g_playBakedPrefabs.clear(); g_playBakedModels.clear(); g_playBakedDecals.clear(); g_playBakedFx.clear(); g_playBakedSuns.clear(); g_playLiveModelWanted.clear(); g_playLiveModelWantedTop.clear(); g_playPrefabFileTimes.clear(); g_playSeenEntityKeys.clear(); g_playBakedHullsLoaded=false; }
+    bool PlayCompiledGuid(const std::string& key) { return !g_playBakedHullsLoaded || g_playBakedGuids.count(key)!=0; }
+    bool PlayCompiledBounds(const std::string& key, std::array<float,6>& out)
+    {
+        const float *mn=nullptr, *mx=nullptr;
+        const auto hull=g_playBakedHulls.find(key);
+        const auto patch=g_playBakedPatches.find(key);
+        if (hull!=g_playBakedHulls.end()) { mn=hull->second.mins; mx=hull->second.maxs; }
+        else if (patch!=g_playBakedPatches.end()) { mn=patch->second.mins; mx=patch->second.maxs; }
+        else return false;
+        out={mn[0],mn[1],mn[2],mx[0],mx[1],mx[2]};
+        return true;
+    }
+    void PlayDropBakedHulls() { g_playLiveSentBounds.clear(); g_playBakedGuids.clear(); g_playBakedHulls.clear(); g_playBakedPatches.clear(); g_playBakedPrefabs.clear(); g_playBakedModels.clear(); g_playBakedDecals.clear(); g_playBakedFx.clear(); g_playBakedSuns.clear(); g_playLiveModelWanted.clear(); g_playLiveModelWantedTop.clear(); g_playPrefabFileTimes.clear(); g_playSeenEntityKeys.clear(); g_playBakedBlockHash.clear(); g_playDiffDueMs=0; g_playBakedHullsLoaded=false; }
 
     bool PlayHideFromBaked(const std::string& key, PlayLiveHide& out)
     {
@@ -10845,6 +11221,13 @@ namespace
         }
     }
 
+    // a compiled trigger or volume: nothing of it is drawn, solid or in the nav mesh, so there is nothing to hide
+    bool PlayBakedInert(const std::string& key)
+    {
+        const auto baked=g_playBakedHulls.find(key);
+        return baked!=g_playBakedHulls.end() && PlayOwnerClassInert(baked->second.ownerClass);
+    }
+
     // After Select_Delete ran: every candidate that is gone becomes (or re-arms) a hide record.
     void PlayCommitDeleteCandidates(std::vector<PlayLiveHide>& candidates)
     {
@@ -10872,6 +11255,7 @@ namespace
                 g_playLiveRegistry.erase(live);
                 ++liveRemoved;
             }
+            if (PlayBakedInert(key)) { ++skipped; continue; }
             if (names.size()<240) { if (!names.empty()) names+=", "; names+=h.guid; }
             auto found=g_playLiveHides.find(key);
             if (found!=g_playLiveHides.end()) { found->second=std::move(h); ++rearmed; continue; }
@@ -11051,6 +11435,34 @@ namespace
         std::vector<PlayLivePlane> current;
         if (!PlayCurrentHull(nullptr,inst,current)) return false;
         return PlaySameHull(baked->second.planes,current);
+    }
+
+    bool PlayBakedPatchSame(const std::string& guidKey, const PlayPatchGrid& grid)
+    {
+        if (!g_playBakedHullsLoaded || grid.curve) return false;
+        const auto baked=g_playBakedPatches.find(guidKey);
+        if (baked==g_playBakedPatches.end() || baked->second.rows!=grid.rows || baked->second.cols!=grid.cols || baked->second.pts.size()!=grid.pts.size() ||
+            baked->second.uv.size()!=grid.uv.size() || baked->second.color!=grid.color || _stricmp(baked->second.material.c_str(),grid.material.c_str())!=0) return false;
+        for (size_t i=0;i<grid.pts.size();++i)
+        {
+            if (PlayLiveLenSq(PlayLiveSub(baked->second.pts[i],grid.pts[i]))>0.125f*0.125f) return false;
+            if (std::fabs(baked->second.uv[i].first-grid.uv[i].first)>0.002f || std::fabs(baked->second.uv[i].second-grid.uv[i].second)>0.002f) return false;
+        }
+        return true;
+    }
+    bool PlayBakedBrushSame(const ModToolsSelectedBrush& sel, ModToolsBrushInst inst)
+    {
+        if (!inst || !PlayBakedHullUnchanged(sel.brushGuid,inst)) return false;
+        const std::vector<PlayLiveFaceTex>& a=g_playBakedHulls[PlayLiveGuidKey(sel.brushGuid)].tex;
+        std::vector<PlayLiveFaceTex> b;
+        if (a.empty() || !PlayTryReadSettledBrushTexdefs(inst,sel.brushGuid,b) || a.size()!=b.size()) return false;
+        for (size_t i=0;i<a.size();++i)
+        {
+            const auto off=[](float x, float y) { return std::fabs(x-y)>0.01f; };
+            if (_stricmp(a[i].material.c_str(),b[i].material.c_str())!=0 || off(a[i].hStretch,b[i].hStretch) || off(a[i].vStretch,b[i].vStretch) ||
+                off(a[i].hShift,b[i].hShift) || off(a[i].vShift,b[i].vShift) || off(a[i].rot,b[i].rot)) return false;
+        }
+        return true;
     }
 
     // Every 500 ms (at once after a settled edit): records and Live Edit objects with a baked hull are checked against the map. Absent or another hull -> hidden,
@@ -11433,6 +11845,7 @@ namespace
                 }
             }
             if (m.isNew || !g_playLiveDeleteModels) want=false;   // nothing baked to hide
+            if (entities[i] && !g_playLiveScriptInMap) want=false;   // nothing would draw the moved model
             if (m.hidden==want) continue;
             m.hidden=want; changed=true;
             if (want) ++hiddenNow; else ++shownAgain;
@@ -11512,6 +11925,7 @@ namespace
             else if (st==3) ++unavailable;
             else ++waiting;
         }
+        g_playLiveModelsWaiting=waiting!=0;
         for (auto& slot:g_playLiveModelRecordSlots) if (!slot.empty() && !usable.count(slot)) slot.clear();
         for (const auto& u:usable)
         {
@@ -11811,7 +12225,13 @@ namespace
                 if (baked!=g_playBakedPatches.end()) reference=&baked->second;
                 else if (record!=g_playLivePatchHides.end()) reference=&record->second.grid;
                 LONG rows=0, cols=0;
-                if (reference && PlayCurrentPatchGrid(key,rows,cols,xyz)) want=!PlaySameGrid(*reference,rows,cols,xyz.data());
+                if (reference && PlayCurrentPatchGrid(key,rows,cols,xyz))
+                {
+                    want=!PlaySameGrid(*reference,rows,cols,xyz.data());
+                    // same grid, other material or blend: the live copy replaces the compiled one
+                    const auto live=g_playLiveRegistry.find(PlayPatchTileKey(key,0));
+                    if (live!=g_playLiveRegistry.end() && !live->second.outlineOnly) want=true;
+                }
                 else if (record!=g_playLivePatchHides.end()) want=record->second.active;
                 else want=false;
             }
@@ -11937,6 +12357,98 @@ namespace
         out.fromPrefab=true;   // no Radiant brush behind it
         return true;
     }
+    // cod2map also cuts terrain away under a structural brush: the part of baked patch N inside hidden hull H, a quarter unit below N's surface.
+    void PlayBuildPatchFill(const PlayBakedPatch& n, const PlayFillHull& h, const std::string& sourceGuid, std::vector<PlayLiveLocalObject>& out)
+    {
+        struct Corner { PlayLiveVec3 p; float u, v, c[4]; };
+        out.clear();
+        if (n.uv.size()!=n.pts.size() || n.material.empty() || PlayToolMaterial(n.material)) return;
+        PlayLiveLocalObject obj;
+        auto flush=[&]()
+        {
+            if (!obj.faces.empty())
+            {
+                obj.sourceGuid=sourceGuid;
+                obj.geometryType=brlive::LIVE_GEOMETRY_PATCH;
+                obj.stats.geometryType=brlive::LIVE_GEOMETRY_PATCH;
+                obj.stats.faceCount=static_cast<LONG>(obj.faces.size());
+                obj.flags=brlive::LIVE_OBJECT_ACTIVE|brlive::LIVE_OBJECT_RENDER;
+                obj.materials.push_back(n.material);
+                obj.fromPrefab=true;   // no Radiant brush behind it
+                out.push_back(std::move(obj));
+            }
+            obj=PlayLiveLocalObject();
+        };
+        for (LONG r=0;r+1<n.rows;++r)
+            for (LONG c=0;c+1<n.cols;++c)
+            {
+                const size_t i0=static_cast<size_t>(r*n.cols+c), i1=i0+1, i3=i0+static_cast<size_t>(n.cols), i2=i3+1;
+                const size_t tris[2][3]={{i0,i3,i2},{i0,i2,i1}};   // counter-clockwise from the visible side
+                for (const auto& t:tris)
+                {
+                    PlayLiveVec3 up=PlayLiveCross(PlayLiveSub(n.pts[t[1]],n.pts[t[0]]),PlayLiveSub(n.pts[t[2]],n.pts[t[0]]));
+                    const float len=std::sqrt(PlayLiveLenSq(up));
+                    if (len<1e-3f) continue;
+                    up=PlayLiveMul(up,kPlayFillInset/len);
+                    std::vector<Corner> poly;
+                    for (size_t k:t)
+                    {
+                        Corner q={PlayLiveSub(n.pts[k],up),n.uv[k].first,n.uv[k].second,{255,255,255,255}};
+                        if (n.color.size()==n.pts.size()) for (int i=0;i<4;++i) q.c[i]=static_cast<float>((n.color[k]>>(8*i))&255);
+                        poly.push_back(q);
+                    }
+                    for (const PlayLivePlane& p:*h.planes)
+                    {
+                        std::vector<Corner> kept;
+                        for (size_t k=0;k<poly.size();++k)
+                        {
+                            const Corner& a=poly[k]; const Corner& b=poly[(k+1)%poly.size()];
+                            const float da=PlayLiveDot(p.n,a.p)-p.d-kPlayFillExpand, db=PlayLiveDot(p.n,b.p)-p.d-kPlayFillExpand;
+                            if (da<=0.0f) kept.push_back(a);
+                            if ((da<0.0f && db>0.0f) || (da>0.0f && db<0.0f))
+                            {
+                                const float f=da/(da-db);
+                                Corner q={PlayLiveAdd(a.p,PlayLiveMul(PlayLiveSub(b.p,a.p),f)),a.u+(b.u-a.u)*f,a.v+(b.v-a.v)*f,{}};
+                                for (int i=0;i<4;++i) q.c[i]=a.c[i]+(b.c[i]-a.c[i])*f;
+                                kept.push_back(q);
+                            }
+                        }
+                        poly.swap(kept);
+                        if (poly.size()<3) break;
+                    }
+                    std::vector<Corner> clean;
+                    for (const Corner& q:poly) if (clean.empty() || PlayLiveLenSq(PlayLiveSub(clean.back().p,q.p))>0.0025f) clean.push_back(q);
+                    while (clean.size()>1 && PlayLiveLenSq(PlayLiveSub(clean.back().p,clean[0].p))<=0.0025f) clean.pop_back();
+                    if (clean.size()<3 || clean.size()>static_cast<size_t>(brlive::kMaxFaceVerts)) continue;
+                    // the bridge rejects a whole snapshot over one degenerate triangle
+                    bool good=true;
+                    for (size_t k=2;k<clean.size() && good;++k)
+                        good=PlayLiveLenSq(PlayLiveCross(PlayLiveSub(clean[k-1].p,clean[0].p),PlayLiveSub(clean[k].p,clean[0].p)))>1e-4f;
+                    if (!good) continue;
+                    if (obj.vertices.size()+clean.size()>static_cast<size_t>(brlive::kMaxVertices) || obj.faces.size()+1>static_cast<size_t>(brlive::kMaxFaces)) flush();
+                    const uint16_t base=static_cast<uint16_t>(obj.vertices.size());
+                    PlayLiveFace f; f.material=0; f.triFirst=static_cast<uint16_t>(obj.triangles.size()); f.triCount=static_cast<uint16_t>(clean.size()-2);
+                    for (size_t k=0;k<clean.size();++k)
+                    {
+                        obj.vertices.push_back(clean[k].p);
+                        f.idx.push_back(static_cast<uint16_t>(base+k)); f.uv.push_back({clean[k].u,clean[k].v});
+                        uint32_t color=0; for (int i=0;i<4;++i) color|=static_cast<uint32_t>((std::min)(255.0f,clean[k].c[i]+0.5f))<<(8*i);
+                        f.color.push_back(color);
+                        obj.edges.push_back(brlive::Edge{static_cast<uint16_t>(base+k),static_cast<uint16_t>(base+(k+1)%clean.size())});
+                        if (k>=2) obj.triangles.push_back(brlive::Triangle{base,static_cast<uint16_t>(base+k-1),static_cast<uint16_t>(base+k)});
+                    }
+                    obj.faces.push_back(std::move(f));
+                }
+            }
+        flush();
+    }
+    // cod2map cuts the world's faces only under solid brushes of the world itself: no trigger, volume, script_brushmodel, clip or water
+    bool PlayCutsWorld(const std::string& ownerClass, const std::vector<PlayLiveFaceTex>& tex)
+    {
+        if (!ownerClass.empty() && ownerClass!="worldspawn" && ownerClass!="func_group") return false;
+        for (const PlayLiveFaceTex& t:tex) if (PlayMaterialPropsFor(t.material).contents&kPlayContentsSolid) return true;
+        return tex.empty();
+    }
     void PlayReconcileFills()
     {
         std::vector<PlayFillHull> hidden, stay;
@@ -11946,12 +12458,15 @@ namespace
             {
                 const PlayLiveHide& h=pair.second;
                 if (!h.active) continue;
+                const auto baked=g_playBakedHulls.find(pair.first);
+                if (baked!=g_playBakedHulls.end() && !PlayCutsWorld(baked->second.ownerClass,baked->second.tex)) continue;
                 hidden.push_back({h.guid,&h.planes,h.mins,h.maxs,{}});
             }
             for (const auto& pair:g_playBakedHulls)
             {
                 auto hide=g_playLiveHides.find(pair.first);
                 if (hide!=g_playLiveHides.end() && hide->second.active) continue;
+                if (!PlayCutsWorld(pair.second.ownerClass,{})) continue;
                 stay.push_back({pair.first,&pair.second.planes,pair.second.mins,pair.second.maxs,pair.second.tex});
             }
             for (const auto& pair:g_playBakedPrefabs)
@@ -11961,6 +12476,7 @@ namespace
                 for (const PlayBakedPrefabHull& h:bp.hulls)
                 {
                     const bool hid=bp.hidden || (bp.fileChanged && h.stale);
+                    if (!PlayCutsWorld(h.ownerClass,hid ? h.localTex : std::vector<PlayLiveFaceTex>())) continue;
                     if (hid) { hidden.push_back({h.recordGuid,&h.hull.planes,h.hull.mins,h.hull.maxs,{}}); continue; }
                     PlayFillHull f={h.recordGuid,&h.hull.planes,h.hull.mins,h.hull.maxs,h.localTex};
                     for (PlayLiveFaceTex& t:f.tex) for (int k=0;k<3;++k) { float p[3]={t.pts[k].x,t.pts[k].y,t.pts[k].z}, q[3]; PlayXformPoint(x,p,q); t.pts[k]={q[0],q[1],q[2]}; }
@@ -11981,10 +12497,23 @@ namespace
                 desired[PlayLiveGuidKey(PlayPrefabRecordGuid(h.guid,n.guid,777).c_str())]={hi,si};
             }
         }
+        std::map<std::string,std::pair<size_t,std::string>> desiredPatches;   // key -> (hidden index, patch key)
+        for (size_t hi=0;hi<hidden.size();++hi)
+            for (const auto& pair:g_playBakedPatches)
+            {
+                const PlayFillHull& h=hidden[hi]; const PlayBakedPatch& n=pair.second;
+                bool touch=desired.size()+desiredPatches.size()<kPlayMaxFills;
+                for (int a=0;a<3 && touch;++a) if (n.maxs[a]<h.mins[a]-kPlayFillExpand || n.mins[a]>h.maxs[a]+kPlayFillExpand) touch=false;
+                if (!touch) continue;
+                const auto hide=g_playLivePatchHides.find(pair.first);
+                if (hide!=g_playLivePatchHides.end() && hide->second.active) continue;
+                desiredPatches[PlayLiveGuidKey(PlayPrefabRecordGuid(h.guid,pair.first,778).c_str())]={hi,pair.first};
+            }
         size_t created=0, removed=0, failed=0;
         for (auto it=g_playLiveFills.begin(); it!=g_playLiveFills.end();)
         {
-            if (desired.count(it->first)) { ++it; continue; }
+            if (desired.count(it->first) || desiredPatches.count(it->first)) { ++it; continue; }
+            removed+=PlayEraseRegistryTiles(it->first);
             auto found=g_playLiveRegistry.find(it->first);
             if (found!=g_playLiveRegistry.end()) { ++g_playLiveDeleteCount; g_playLiveRegistry.erase(found); ++removed; }
             it=g_playLiveFills.erase(it);
@@ -12014,6 +12543,24 @@ namespace
             g_playLiveRegistry.emplace(d.first,std::move(obj)); ++g_playLiveCreateCount; ++created;
             g_playLiveFills[d.first]=h.guid+"|"+n.guid;
         }
+        for (const auto& d:desiredPatches)
+        {
+            if (g_playLiveFills.count(d.first)) continue;
+            const PlayFillHull& h=hidden[d.second.first]; const PlayBakedPatch& n=g_playBakedPatches[d.second.second];
+            std::vector<PlayLiveLocalObject> pieces;
+            PlayBuildPatchFill(n,h,PlayPrefabRecordGuid(h.guid,d.second.second,778),pieces);
+            // a hull over a whole terrain would take the registry: leave room for the edits themselves
+            if (pieces.empty() || g_playLiveRegistry.size()+pieces.size()>static_cast<size_t>(brlive::kMaxLiveObjects)/2) { g_playLiveFills[d.first]="-"; continue; }
+            size_t faces=0;
+            for (size_t k=0;k<pieces.size();++k)
+            {
+                faces+=pieces[k].faces.size();
+                pieces[k].liveObjectId=PlayAllocateLiveObjectId(); pieces[k].generation=1; pieces[k].operation=brlive::LIVE_OBJECT_CREATE;
+                g_playLiveRegistry.emplace(PlayPatchTileKey(d.first,static_cast<LONG>(k)),std::move(pieces[k])); ++g_playLiveCreateCount; ++created;
+            }
+            g_playLiveFills[d.first]=h.guid+"|"+d.second.second;
+            PlayAppendLog("[LIVE FILL] "+h.guid+" in terrain "+d.second.second+": "+std::to_string(faces)+" face(s), "+n.material);
+        }
         if (!created && !removed) { if (failed) { char line[200]={}; snprintf(line,sizeof line,"[LIVE FILL] no fill drawn: %u pair(s) rejected",(unsigned)failed); PlayAppendLog(line); } return; }
         ++g_playLiveRegistryGeneration;
         if (g_playLiveRegistry.empty()) PlayPublishLiveClear();
@@ -12031,8 +12578,18 @@ namespace
     }
     void PlayReconcileLiveHidesInner(uint64_t now, bool force)
     {
+        static bool pending=false;   // a forced pass that came while a mouse button was down (in any program) runs on a later tick
+        if (force) pending=true;
+        force=pending;
         if (!force && now-g_playLiveLastHideReconcile<500) return;
-        if (PlayAnyEditorMouseButtonDown() || g_playInputCaptured || (!force && !PlayRadiantForeground())) return;
+        // a forced pass also runs while the user plays (a peer's edit), the mouse belongs to the game then
+        if (g_playInputCaptured ? !force : PlayAnyEditorMouseButtonDown() || (!force && !PlayRadiantForeground()))
+        {
+            // a hidden model's copy still waits for the bridge's answer: finish it while the user plays
+            if (g_playLiveModelsWaiting && now-g_playLiveLastHideReconcile>=500) { g_playLiveLastHideReconcile=now; PlayPublishLiveModels(now); }
+            return;
+        }
+        pending=false;
         g_playLiveLastHideReconcile=now;
         {
             size_t prefabsHidden=0, prefabsShown=0, objectsSkipped=0;
@@ -12072,6 +12629,7 @@ namespace
                 PlayAppendLog(line);
             }
         }
+        if (PlayPrefabDepth()>0) return;   // the map's own brushes are not listed inside a prefab: missing does not mean deleted
         PlayReconcilePatchHides(now);
         std::set<std::string> keys;
         for (const auto& pair:g_playLiveHides) keys.insert(pair.first);
@@ -12130,7 +12688,7 @@ namespace
             }
             if (record==g_playLiveHides.end())
             {
-                if (!want || baked==g_playBakedHulls.end() || g_playLiveHides.size()>=static_cast<size_t>(brlive::kMaxHideRecords)) continue;
+                if (!want || baked==g_playBakedHulls.end() || PlayBakedInert(key) || g_playLiveHides.size()>=static_cast<size_t>(brlive::kMaxHideRecords)) continue;
                 PlayLiveHide hide;
                 if (!PlayHideFromBaked(key,hide)) continue;
                 g_playLiveHides.emplace(key,std::move(hide));
@@ -12152,11 +12710,43 @@ namespace
         PlayAppendLog(line);
     }
 
-    void PlayReconcileLiveRegistryDeletes(uint64_t now)
+    // An unselected brush or patch is back at its compiled shape while its live twin still has another one.
+    bool PlayTwinLeftBehind(const std::string& guidKey, ModToolsBrush brush, const PlayLiveLocalObject& twin)
     {
-        if (now-g_playLiveLastRegistryReconcile<500 || g_playLiveRegistry.empty() ||
-            PlayAnyEditorMouseButtonDown() || g_playLiveReleaseSnapshotPending || g_playLiveDeleteFollowupPending ||
-            g_playInputCaptured || !PlayRadiantForeground()) return;
+        if (!g_playBakedHullsLoaded || twin.outlineOnly || twin.vertices.empty()) return false;
+        constexpr float kFar=0.25f;
+        const auto patch=g_playBakedPatches.find(guidKey);
+        if (patch!=g_playBakedPatches.end())
+        {
+            if (patch->second.pts.empty() || !PlayBakedPatchUnchanged(guidKey)) return false;
+            // by bounds: a curve's drawn points are not its control points, but stay inside them
+            PlayLiveVec3 lo=patch->second.pts[0], hi=lo;
+            for (const PlayLiveVec3& p:patch->second.pts)
+            {
+                lo={(std::min)(lo.x,p.x),(std::min)(lo.y,p.y),(std::min)(lo.z,p.z)};
+                hi={(std::max)(hi.x,p.x),(std::max)(hi.y,p.y),(std::max)(hi.z,p.z)};
+            }
+            for (const PlayLiveVec3& v:twin.vertices)
+                if (v.x<lo.x-kFar || v.y<lo.y-kFar || v.z<lo.z-kFar || v.x>hi.x+kFar || v.y>hi.y+kFar || v.z>hi.z+kFar) return true;
+            return false;
+        }
+        const auto baked=g_playBakedHulls.find(guidKey);
+        std::vector<PlayLivePlane> current;
+        if (baked==g_playBakedHulls.end() || !PlayCurrentHull(brush,nullptr,current) || !PlaySameHull(baked->second.planes,current)) return false;
+        for (const PlayLivePlane& plane:current)
+        {
+            float top=-1.0e9f;
+            for (const PlayLiveVec3& v:twin.vertices) top=(std::max)(top,PlayLiveDot(plane.n,v)-plane.d);
+            if (std::fabs(top)>kFar) return true;
+        }
+        return false;
+    }
+
+    void PlayReconcileLiveRegistryDeletes(uint64_t now, bool force)
+    {
+        if ((!force && now-g_playLiveLastRegistryReconcile<500) || g_playLiveRegistry.empty() ||
+            (!g_playInputCaptured && (g_playLiveReleaseSnapshotPending || g_playLiveDeleteFollowupPending)) || PlayPrefabDepth()>0 ||   // both wait until the user is back
+            (g_playInputCaptured ? !force : PlayAnyEditorMouseButtonDown() || (!force && !PlayRadiantForeground()))) return;   // see the hide pass
         g_playLiveLastRegistryReconcile=now;
 
         size_t selectionCount=0;
@@ -12187,6 +12777,8 @@ namespace
             if (brushes[i])
             {
                 if (found->second.stalePasses) {found->second.stalePasses=0;changed=true;}
+                // undone and deselected before the undo was published: the compiled copy shows again, the old twin goes
+                if (PlayTwinLeftBehind(lookups[i],brushes[i],found->second)) { eraseKeys.push_back(keys[i]); ++g_playLiveDeleteCount; ++g_playLiveRegistryGeneration; changed=true; }
                 continue;
             }
             ++found->second.stalePasses;
@@ -12375,7 +12967,7 @@ namespace
         const bool liveZoneInjectWindowOpen = liveZoneGameWindow != nullptr &&
             (g_playLiveZoneLaunchMs == 0 || GetTickCount64() - g_playLiveZoneLaunchMs >= 20000);
         // Play From Here needs the mailbox too: the module leaves the table alone without patch fastfiles (the slot is only written while both exist), so it may run with live mode off.
-        if ((g_playLiveZone || g_playFromCamera || g_playDisableAi || g_playFly || g_playGod || g_playJoinMode || g_playLanWanted || scriptHooks) && g_playLiveBridgeInjected && !g_playLiveZoneArmed && liveZoneInjectWindowOpen)
+        if ((g_playLiveZone || g_playFromCamera || g_playDisableAi || g_playFly || g_playGod || g_playJoinMode || g_playLanWanted || scriptHooks || !g_playWaitTextures || PlayLiveScriptWanted()) && g_playLiveBridgeInjected && !g_playLiveZoneArmed && liveZoneInjectWindowOpen)
         {
             // The module reads the usermap name from its ini (it writes that name into the engine's patchable-map table).
             const std::wstring ini = PlayJoin(PlayThisModuleDir(), L"BO3LiveZone.ini");
@@ -12392,6 +12984,8 @@ namespace
             if (zs == brlive::ZONE_READY)
             {
                 g_playLiveZoneInjected = true;
+                // BO3 ignores this dvar on the launch line.
+                PlayLiveZoneSendCommands({ g_playWaitTextures ? "waitForStreamer 1" : "waitForStreamer 0" });
                 // Spawn at camera: the same sets again through the mailbox, same generation, so a receiver that already moved the player does nothing and one that missed the launch-line values moves them now.
                 if (!g_playCamDvar.empty() && !g_playJoinMode) PlayLiveZoneSendCommands(PlayHereConsoleSets());
                 if (g_playLiveZone)
@@ -12533,7 +13127,7 @@ namespace
                     PlayMapInfo m; std::string error;
                     if (!PlayResolveCurrentMap(m, error)) { PlayAppendLog("[TEXTURED] " + name + " is not in the level and the map could not be resolved: " + error); continue; }
                     if (g_playLiveZone) PlayAddLiveMaterial(m, name);   // persists it through the patch zone on the next Play
-                    else if (!g_playLiveMaterialsNoZoneWarned)
+                    else if (!g_playLiveMaterialLoad && !g_playLiveMaterialsNoZoneWarned)
                     {
                         g_playLiveMaterialsNoZoneWarned = true;
                         PlayAppendLog("[TEXTURED] live_zone=0: materials the level lacks cannot be added through the patch zone (set live_zone=1).");
@@ -12558,6 +13152,11 @@ namespace
                     }
                 }
                 // start the link once the clicks settle, one at a time, never beside a build
+                if (!g_playLiveMatPending.empty() && g_playLiveShared->zoneCount >= kPlayMaterialZoneLimit)
+                {
+                    g_playLiveMatPending.clear(); g_playLiveMaterialsDueMs = 0;
+                    PlayNote("This run of the map cannot take more new materials, models or effects. They show from the next Play.");
+                }
                 if (!g_playLiveMatPending.empty() && g_playLiveMaterialsDueMs && now >= g_playLiveMaterialsDueMs && !PlayBusy() && !g_playLoadWatch && !g_playLiveMatRunning &&
                     g_playLiveShared->engineWorldActive && g_playLiveShared->mainFrameHookInstalled)
                 {
@@ -12566,14 +13165,10 @@ namespace
                     else
                     {
                         std::vector<std::string> names; names.swap(g_playLiveMatPending);
-                        if (g_playLiveKeptPid != g_playGamePid) { g_playLiveKeptPid = g_playGamePid; g_playLiveKeptZones = 0; g_playLiveSessionNames.clear(); }
+                        if (g_playLiveKeptPid != g_playGamePid) { g_playLiveKeptPid = g_playGamePid; g_playLiveSessionNames.clear(); }
                         for (auto& n : names) if (std::find(g_playLiveSessionNames.begin(), g_playLiveSessionNames.end(), n) == g_playLiveSessionNames.end()) g_playLiveSessionNames.push_back(n);
-                        // earlier live zones stay loaded, so a zone carries only the new names, a FULL zone replaces them all
-                        const bool full = g_playLiveKeptZones >= kPlayLiveKeepZones;
-                        if (full) { names = g_playLiveSessionNames; g_playLiveKeptZones = 0; }
-                        else ++g_playLiveKeptZones;
                         g_playLiveMaterialsDueMs = 0;
-                        const std::wstring zoneName = m.mapName + (full ? L"_lmf" : L"_lm") + std::to_wstring((unsigned long long)((GetTickCount64() / 1000) % 1000000));
+                        const std::wstring zoneName = m.mapName + L"_lm" + std::to_wstring((unsigned long long)((GetTickCount64() / 1000) % 1000000));
                         PlayAppendLog("[TEXTURED] linking " + std::to_string(names.size()) + " material(s) as live zone " + PlayWideToUtf8(zoneName) + " ...");
                         {
                             // the batch mixes materials with models, effects and sky models ("xmodel,<name>", "fx,<name>")
@@ -12845,6 +13440,135 @@ namespace
         InterlockedIncrement(&g_playLiveShared->liveRegistrySeq);
     }
 
+    struct PlayDiffScan { std::vector<ModToolsEntity> entities; std::map<std::string,ModToolsBrush> brushes; std::map<ModToolsEntity,std::vector<ModToolsBrush>> selected; };
+    void PlayDiffBrushFn(ModToolsBrush b, void* user)
+    {
+        char guid[40]={};
+        if (rp::host->BrushGuid(rp::self,b,guid) && guid[0]) static_cast<PlayDiffScan*>(user)->brushes[PlayLowerAscii(guid)]=b;
+    }
+    void PlayDiffEntityFn(ModToolsEntity e, void* user)
+    {
+        static_cast<PlayDiffScan*>(user)->entities.push_back(e);
+        rp::host->ForEachEntityBrush(rp::self,e,PlayDiffBrushFn,user);
+    }
+    // Publishes what the open map has and the running level lacks, and hides what the map no longer has: edits made during a build or
+    // that came with a reload never passed through the edit hooks. Compares .map blocks, then the publish path compares shapes.
+    void PlayPublishDifferences(uint64_t now)
+    {
+        const uint64_t t0=GetTickCount64();
+        if (g_playLiveRegistry.empty() && g_playLiveHides.empty() && g_playLivePatchHides.empty() && !rp::host->IsMapModified(rp::self) && PlayTeamCreate("peeraddrs").empty())
+        {
+            const std::wstring path=PlayCurrentMapPathW();
+            const auto built=PlayBuiltText(path);
+            std::string disk;
+            if (built && PlayReadFileForHash(path,disk) && disk==*built) return;   // saved, and the level was built from exactly that
+        }
+        PlayDiffScan scan;
+        rp::host->ForEachEntity(rp::self,PlayDiffEntityFn,&scan);
+        std::map<ModToolsBrush,ModToolsBrushInst> selectedInst;   // selected brushes are unlinked from their entity
+        size_t count=0;
+        if (!PlayTryFillSettledBrushInsts(nullptr,0,count)) return;
+        std::vector<ModToolsBrushInst> insts(count,nullptr);
+        if (count && !PlayTryFillSettledBrushInsts(insts.data(),insts.size(),count)) return;
+        for (ModToolsBrushInst inst:insts)
+        {
+            ModToolsBrush b=inst ? rp::host->BrushOfInst(rp::self,inst) : nullptr;
+            if (!b) continue;
+            PlayDiffBrushFn(b,&scan);
+            scan.selected[rp::host->BrushOwner(rp::self,b)].push_back(b);
+            selectedInst[b]=inst;
+        }
+        std::set<std::string> live;   // brushes with a live twin: back at the compiled shape they lose it
+        for (const auto& pair:g_playLiveRegistry) if (!pair.second.fromPrefab) live.insert(PlayLowerAscii(PlayRegistryKeyGuid(pair.first)));
+        std::unordered_map<std::string,std::string> blocks;
+        for (ModToolsEntity e:scan.entities)
+        {
+            if (rp::host->EntityFixedSize(rp::self,e)) continue;   // models, prefabs and lights have passes of their own
+            const std::vector<ModToolsBrush>& extra=scan.selected[e];
+            char* raw=extra.empty() ? rp::host->WriteEntityText(rp::self,e) : rp::host->WriteEntityTextWith(rp::self,e,extra.data(),extra.size());
+            if (!raw) { PlayAppendLog("[LIVE DIFF] an entity could not be read: nothing was compared"); return; }
+            const std::string text(raw);
+            rp::host->FreeString(rp::self,raw);
+            PlayForEachBrushBlock(text,[&](const std::string& guid, size_t begin, size_t end)
+            {
+                const auto was=g_playBakedBlockHash.find(guid);
+                if (was==g_playBakedBlockHash.end() || was->second!=PlayHashBlock(text,begin,end) || live.count(guid)) blocks[guid]=text.substr(begin,end-begin);
+            });
+        }
+        std::vector<ModToolsSelectedBrush> brushes; std::vector<ModToolsBrushInst> instances;
+        for (const auto& block:blocks)
+        {
+            const auto at=scan.brushes.find(block.first);
+            if (at==scan.brushes.end()) continue;
+            const auto sel=selectedInst.find(at->second);
+            ModToolsBrushInst inst=sel!=selectedInst.end() ? sel->second : rp::host->BrushInstOf(rp::self,at->second);
+            ModToolsSelectedBrush b={};
+            ModToolsEntity owner=rp::host->BrushOwner(rp::self,at->second);
+            if (!inst || !owner || !rp::host->BrushGuid(rp::self,at->second,b.brushGuid) || !rp::host->BrushBounds(rp::self,at->second,b.mins,b.maxs)) continue;
+            rp::host->EntityGuid(rp::self,owner,b.entityGuid);
+            brushes.push_back(b); instances.push_back(inst);
+        }
+        g_playPassBlocks=&blocks;
+        PlayPublishBrushes(now,true,brushes,instances);
+        g_playPassBlocks=nullptr;
+
+        size_t gone=0, full=0;
+        for (const auto& pair:g_playBakedHulls)
+        {
+            if (scan.brushes.count(PlayLowerAscii(pair.first)) || g_playLiveHides.count(pair.first) || PlayBakedInert(pair.first)) continue;
+            PlayLiveHide hide;
+            if (g_playLiveHides.size()>=static_cast<size_t>(brlive::kMaxHideRecords)) { ++full; continue; }
+            if (PlayHideFromBaked(pair.first,hide)) { g_playLiveHides.emplace(pair.first,std::move(hide)); ++g_playLiveHideAdded; ++gone; }
+        }
+        for (const auto& pair:g_playBakedPatches)
+        {
+            if (scan.brushes.count(PlayLowerAscii(pair.first)) || g_playLivePatchHides.count(pair.first)) continue;
+            PlayLivePatchHide hide;
+            if (g_playLivePatchHides.size()>=static_cast<size_t>(brlive::kMaxPatchHides)) { ++full; continue; }
+            if (PlayPatchHideFromBaked(pair.first,hide)) { g_playLivePatchHides.emplace(pair.first,std::move(hide)); ++gone; }
+        }
+        if (gone) PlayPublishLiveHides();
+        PlayReconcileLiveRegistryDeletes(now,true);
+        PlayReconcileLiveHides(now,true);
+        char line[320]={};
+        snprintf(line,sizeof line,"[LIVE DIFF] the open map against the running level: %u brush(es) differ or are live, %u gone%s, %u ms",
+            (unsigned)brushes.size(),(unsigned)gone,full ? " (more than the game can hide)" : "",(unsigned)(GetTickCount64()-t0));
+        PlayAppendLog(line);
+    }
+    bool PlayDiffHostReady()
+    {
+        return rp::host && rp::Has(&rp::host->WriteEntityTextWith) && rp::host->WriteEntityTextWith && rp::Has(&rp::host->EntityFixedSize) && rp::host->EntityFixedSize &&
+               rp::Has(&rp::host->BrushInstOf) && rp::host->BrushInstOf && rp::Has(&rp::host->BrushBounds) && rp::host->BrushBounds;
+    }
+    void PlayJoinLevelTick(uint64_t now);
+    uint64_t g_playPeerDueMs=0;   // a peer's edit came in: entities, hides and lights are compared once it is quiet
+    int g_playPeerPasses=0;       // passes left at least: a live object goes when two in a row miss its brush
+    // Runs while the user plays too: that is when a peer edits.
+    void PlayTickDifferences(uint64_t now)
+    {
+        PlayJoinLevelTick(now);
+        if (!g_playDiffDueMs && !g_playPeerDueMs) return;
+        if (!g_playLivePreview || !PlayLiveEditBuild() || PlayBusy() || !g_playLiveShared || !g_playLiveBridgeInjected || !g_playLiveSentDisabled || !g_playBakedHullsLoaded) return;
+        if (PlayPrefabDepth()>0 || (!g_playInputCaptured && PlayAnyEditorMouseButtonDown())) return;
+        if (_wcsicmp(PlayCurrentMapPathW().c_str(),g_playBakedHullsPath.c_str())!=0) return;
+        if (g_playDiffDueMs && now>=g_playDiffDueMs)
+        {
+            g_playDiffDueMs=0; g_playPeerDueMs=now; g_playPeerPasses=2;
+            if (g_playDiffPrefabs) { g_playDiffPrefabs=false; PlayRefreshPrefabGeometry("the map was loaded again"); }
+            if (PlayDiffHostReady()) PlayPublishDifferences(now);
+        }
+        if (g_playPeerDueMs && now>=g_playPeerDueMs)
+        {
+            PlayReconcileLiveRegistryDeletes(now,true);
+            PlayReconcileLiveHides(now,true);
+            PlayReconcileLights(now);
+            // again while a pass was held up by a pending follow-up or an object missed its brush only once
+            bool again=--g_playPeerPasses>0 || (!g_playInputCaptured && (g_playLiveReleaseSnapshotPending || g_playLiveDeleteFollowupPending));
+            for (const auto& pair:g_playLiveRegistry) again=again || pair.second.stalePasses>0;
+            g_playPeerDueMs=again ? now+300 : 0;
+        }
+    }
+
     void PlayTickLivePreview()
     {
         if(!g_playLivePreview || !PlayLiveEditBuild() || g_playInputCaptured || PlayBusy()) return;
@@ -12855,8 +13579,9 @@ namespace
         // Registry deletion reconciliation uses stable GUIDs only and never retains a Radiant pointer.
         PlayTryPublishDeleteFollowup(now);   // clip pieces (Select_Delete ran, the pieces are the new selection)
         PlayTryPublishReleaseSnapshot(now);
+        PlayTryPublishSelectionEdit(now,false);
         PlayTryPublishMaterialChange(now);
-        PlayReconcileLiveRegistryDeletes(now);
+        PlayReconcileLiveRegistryDeletes(now,false);
         PlayReconcileLiveHides(now,false);
         PlayReconcileLights(now);
         PlaySyncLiveSelectionFlags(now);
@@ -12865,6 +13590,7 @@ namespace
             PlayPublishLiveClear();
             PlayPublishLiveRegistry();
             if (!g_playBakedHullsLoaded) PlayLoadBakedHulls("bridge connected");
+            else PlayWantDifferences(200);
             PlayPublishLiveHides();
             g_playLiveSentDisabled=true;
             g_playLastLiveKey.clear();
@@ -13055,6 +13781,7 @@ namespace
             if (oldPrewarm != g_playPrewarmOnMapOpen) rp::ConfigSet("playtest", "prewarm_on_map_open", g_playPrewarmOnMapOpen ? "1" : "0");
         }
         if (!g_playPrewarmOnMapOpen || !g_playEmbedGame) return;   // a parked game needs the BO3 Live pane to come back in
+        if (!g_playGamePid && PlayWalkActive()) return;            // BO3's window would take the focus and end the walk
 
         PlayMapInfo m; std::string error;
         if (!PlayResolveCurrentMap(m, error)) return;
@@ -13104,18 +13831,27 @@ namespace
 
         // Never hijack/hide a BO3 instance the user launched manually. Smart Play can still adopt it explicitly.
         if (PlayFindBo3ProcessId()) return;
-        if (!PlayPrewarmOutputsReady(m)) return; // first-ever build still has to happen once
+        // Only for somebody who is about to play: one of the two panes has to be on screen
+        auto shown = [](ModToolsPane pane) { return pane && rp::host->PaneVisible && rp::host->PaneVisible(rp::self, pane); };
+        if (!shown(g_playPane) && !shown(g_playGamePane)) return;
+        static std::string unbuilt;
+        if (!PlayPrewarmOutputsReady(m)) // first-ever build still has to happen once
+        {
+            if (unbuilt != mapUtf8) { unbuilt = mapUtf8; PlayNote("BO3 starts in the background once this map was built: press Play once."); }
+            return;
+        }
+        unbuilt.clear();
 
         // Small backoff prevents Steam/process churn if BO3 is still shutting down or a map just crashed.
         if (now - g_playLastPrewarmAttempt < 2500) return;
         g_playLastPrewarmAttempt = now;
         {
             const double freeGb = PlayFreeMemoryGb();
-            const int needGb = (std::max)(1, rp::ConfigGetInt("playtest", "prewarm_min_free_gb", 12));
+            const int needGb = (std::max)(1, rp::ConfigGetInt("playtest", "background_min_free_gb", 9));
             if (freeGb < needGb)
             {
                 static uint64_t lastLog = 0;
-                if (now - lastLog > 600000) { lastLog = now; char line[200]; snprintf(line, sizeof line, "[PREWARM] %.1f GB of memory free (needs %d): no background start for now.", freeGb, needGb); PlayAppendLog(line); }
+                if (now - lastLog > 600000) { lastLog = now; char line[200]; snprintf(line, sizeof line, "BO3 is not started in the background: %.1f GB of memory free, it needs %d.", freeGb, needGb); PlayNote(line); }
                 g_playLastPrewarmAttempt = now + 27500;   // look again in 30 s
                 return;
             }
@@ -13139,8 +13875,8 @@ namespace
         if (!pid || !PlayWaitOpen("load")) { g_playLoadWatch = false; PlayWaitEnd("load"); return; }   // the game went (its exit note says so) or the wait gave up
         brlive::SharedState* sh = (g_playLiveShared && g_playLiveBridgePid == pid) ? g_playLiveShared : nullptr;
         if (!sh || !sh->engineWorldActive) { g_playLoadSawInactive = true; return; }
-        const LONG base = g_playLoadShutdownBase;
-        if (!g_playLoadSawInactive && !(base >= 0 && sh->lifecycleShutdownCallCount != base)) return;   // still the level from before the reload
+        const LONG base = g_playLoadInitBase;
+        if (!g_playLoadSawInactive && !(base >= 0 && sh->lifecycleInitCallCount != base)) return;   // still the level from before the reload
         g_playLoadWatch = false;
         const uint64_t ms = PlayWaitEnd("load");
         const uint64_t started = g_playStartedMs.load();
@@ -13210,8 +13946,10 @@ namespace
             // the clear restores the baked brushes of a level that is being replaced: no nav refresh for it
             g_playNavGeometrySeen = g_playLiveHideGeneration; g_playNavDueMs = 0;
         }
+        if (g_playDiffAfterBuild.exchange(false) && g_playBakedHullsLoaded) PlayWantDifferences(200);
         PlayTrackReleaseSnapshot(now);
         PlayTickLivePreview();
+        PlayTickDifferences(now);
         PlayLiveBakeTick(now);
 
         // Input handoff for embedded PIE-style testing: BO3 stays over its dedicated BO3 Live pane. No escape chord is reserved: pause with Esc so BO3 releases the cursor, then click Radiant.
@@ -13368,6 +14106,7 @@ namespace
         if (g_playLivePreview) PlayInstallUndoHook();
         g_playLanguage = rp::ConfigGet("playtest", "language", "english");
         g_playExtraArgs = rp::ConfigGet("playtest", "extra_args", "");
+        g_playWaitTextures = rp::ConfigGetBool("playtest", "wait_for_textures", false);
         PlayDvarsLoad();
         PlayLiveMaterialsRemoveAllZones("Radiant started");
         PlayRemoveOldCarriers();
@@ -13431,7 +14170,7 @@ namespace
         // Qt widgets, menu callbacks and panes belong to the host and are destroyed on unload.
         g_playPane = nullptr;
         g_playGamePane = nullptr;
-        g_playRoot = g_playPrimaryButton = g_playCheckButton = g_playFullCheck = nullptr;
+        g_playRoot = g_playPrimaryButton = g_playWalkButton = g_playCheckButton = g_playFullCheck = nullptr;
         g_playFromCameraCheck = g_playFlyCheck = g_playDisableAiCheck = g_playGodCheck = nullptr;
         g_playWarmCheck = g_playPrewarmCheck = g_playEmbedCheck = g_playNavCheck = g_playAutoRestartCheck = g_playInstantStartCheck = g_playLiveCheck = nullptr;
         g_playCloseButton = g_playDvarsButton = nullptr;
@@ -13462,12 +14201,38 @@ namespace
         PlayGdtSqlClose();
     }
 
+    // Another map is about to open (a joined Team Create map too): the waiting game holds memory the load needs
+    void OnMapLoading(const wchar_t* path)
+    {
+        if (!path || !g_playParked || g_playGameMap.empty() || PlayBusy()) return;
+        std::wstring stem = path; stem.erase(0, stem.find_last_of(L"\\/") + 1);   // npos + 1 = 0: nothing to cut
+        const std::string name = PlayWideToUtf8(stem.substr(0, stem.find_last_of(L'.')));
+        if (name.empty() || _stricmp(name.c_str(), g_playGameMap.c_str()) == 0) return;
+        PlayAppendLog("[PREWARM] " + name + " is opening: the BO3 waiting with " + g_playGameMap + " is closed first.");
+        if (g_playParkMuted && PlaySetProcessMuted(g_playGamePid, false) > 0) rp::ConfigSet("playtest", "park_muted", "0");
+        PlayStop(false);
+    }
+    // The running game's level is the open map and its reference is known.
+    bool PlayLevelIsOpenMap()
+    {
+        if (!g_playGamePid || !g_playLiveShared || !g_playBakedHullsLoaded || g_playGameMap.empty()) return false;
+        PlayMapInfo m; std::string error;
+        return PlayResolveCurrentMap(m,error) && _stricmp(PlayWideToUtf8(m.mapName).c_str(),g_playGameMap.c_str())==0 &&
+               _wcsicmp(PlayCurrentMapPathW().c_str(),g_playBakedHullsPath.c_str())==0;
+    }
     void OnMapLoaded(const wchar_t*)
     {
         PlayGdtSqlClose();   // material properties are read again (a material edited in APE meanwhile)
         g_playPrefabScopeText.clear(); g_playPrefabScopeHash.clear();   // Radiant re-read every prefab file
         g_playScopeDepth=0; g_playScopeKey.clear(); g_playScopeDirty=false;
-        PlayClearLiveRegistry("Radiant map loaded or reloaded");
+        if (PlayLevelIsOpenMap())
+        {
+            // the same map again (Team Create's reload path): the level still runs what it was built from
+            g_playDiffPrefabs=true;
+            PlayWantDifferences(300);
+            PlayAppendLog("[LIVE] The map was loaded again while its game runs: Live Edit stays on and looks for what changed.");
+        }
+        else PlayClearLiveRegistry("Radiant map loaded or reloaded");
         PlayUpgradeGscHooks();
     }
     void OnBeforeScopeChange(void)
@@ -13568,6 +14333,12 @@ namespace
     {
         const std::string map = PlayWideToUtf8(m.mapName);
         const std::string r = PlayTeamCreate(("zonesync fetch " + map).c_str());
+        if (r == "DECLINED")
+        {
+            g_playState = PLAY_IDLE; g_playThreadDone = true; PlayJoinLeave();
+            PlayNote("Not joined: your own build of " + map + " was left alone.");
+            return false;
+        }
         if (r.rfind("ASKING", 0) != 0 && r.rfind("FETCHING", 0) != 0)   // FETCHING: a background copy of this build is already under way
         {
             PlaySetError("[JOIN] Team Create could not ask the host for its build: " + (r.empty() ? std::string("Team Create is not loaded or too old (update it on both PCs)") : r));
@@ -13643,6 +14414,31 @@ namespace
         PlaySetError("[JOIN] Could not get the host's build: " + (r.size() > 7 && r.rfind("FAILED", 0) == 0 ? r.substr(7) : r));
     }
 
+    // The .map text the host's level was built from (Team Create "zonesync level"): this PC's file may be older or newer than it.
+    int g_playJoinLevel = 0;        // 1 = wanted, 0 = here or not to be had
+    int g_playJoinLevelTries = 0;
+    void PlayJoinLevelTick(uint64_t now)
+    {
+        static uint64_t last = 0;
+        if (!g_playJoinLevel || !g_playJoinMode || g_playJoinFetching || PlayBusy() || !g_playGamePid || now - last < 1000) return;
+        last = now;
+        PlayMapInfo m; std::string error;
+        if (!PlayResolveCurrentMap(m, error)) return;
+        const std::string r = PlayTeamCreate(("zonesync level " + PlayWideToUtf8(m.mapName)).c_str());
+        if (r.rfind("READY", 0) == 0)
+        {
+            g_playJoinLevel = 0;
+            PlaySetBuiltText(PlayCurrentMapPathW(), PlayTeamCreate("zonesync leveltext"));
+            PlayClearLiveRegistry("the host's map text is here");
+            PlayLoadBakedHulls("the host's build");
+        }
+        else if (r.rfind("ASKING", 0) != 0 || ++g_playJoinLevelTries > 60)
+        {
+            g_playJoinLevel = 0;
+            PlayAppendLog("[JOIN] The host could not say what its level was built from: edits made before the join are not compared.");
+        }
+    }
+
     // host: an IPv4 or host name, empty = the Team Create host this Radiant is connected to
     bool PlayJoinStart(std::string host)
     {
@@ -13658,6 +14454,9 @@ namespace
             if (!(isalnum((unsigned char)ch) || ch == '.' || ch == '-'))
             { PlayAppendLog("[JOIN] '" + host + "' is not an IP address or host name."); PlayShowPane(); return false; }
         g_playJoinHost = host;
+        PlaySetBuiltText(PlayCurrentMapPathW(), "");   // the host's build is about to run here
+        PlayClearLiveRegistry("joining the host's game"); PlayDropBakedHulls();
+        g_playJoinLevel = 1; g_playJoinLevelTries = 0;
         PlayHideIpTick(true);   // before the first line that names it
         const bool ok = PlayStart(false, true);
         if (!ok) PlayJoinLeave();
@@ -13710,6 +14509,17 @@ namespace
         {
             reply = (g_playGamePid && g_playGamePresented && !g_playParked && !g_playJoinMode) ? "1" : "0"; return reply.c_str();
         }
+        if (c == "level text")   // Team Create's host: the .map text the running level was built from, empty when not known
+        {
+            const std::wstring path = PlayCurrentMapPathW();
+            if (const auto built = PlayBuiltText(path)) { reply = *built; return reply.c_str(); }
+            PlayMapInfo m; std::string error; PlayBuildFingerprint print;
+            reply.clear();
+            if (PlayResolveCurrentMap(m, error)) PlayLoadFingerprint(m.statePath, print);
+            if (!print.valid || !PlayReadFileForHash(path, reply) || PlayHashBytes(kPlayFnvOffset, reply.data(), reply.size()) != print.mapAll) reply.clear();
+            return reply.c_str();
+        }
+        if (c == "walk") { PlayWalkClicked(nullptr); reply = PlayWalkActive() ? "walking" : "not walking"; return reply.c_str(); }   // the Walk button
         if (c == "livepane")   // what Play does with a closed BO3 Live pane: open it over the Camera pane
         {
             const int r = PlayOpenGamePane();
@@ -13719,6 +14529,17 @@ namespace
         if (c == "ui" || c == "console")
         {
             PlayShowPane(); reply = PlayStatusText(); return reply.c_str();
+        }
+        if (c == "restart" || c == "fastrestart") { if (c == "restart") PlayEngineReloadClicked(nullptr); else PlayEngineFastRestartClicked(nullptr); reply = c; return reply.c_str(); }
+        if (c == "god" || c == "fly" || c == "ai")   // the pane's boxes: flips one like a click
+        {
+            const ModToolsUiApi* ui = rp::host->ui;
+            ModToolsWidget box = c == "god" ? g_playGodCheck : c == "fly" ? g_playFlyCheck : g_playDisableAiCheck;
+            if (!box || !ui || !ui->IsChecked || !ui->SetChecked) { reply = "the pane is not up"; return reply.c_str(); }
+            const int on = ui->IsChecked(box) ? 0 : 1;
+            ui->SetChecked(box, on);
+            if (c == "god") PlayGodClicked(nullptr); else if (c == "fly") PlayFlyClicked(nullptr); else PlayDisableAiClicked(nullptr);
+            reply = c + (on ? " on" : " off"); return reply.c_str();
         }
         if (c == "unhook") { reply = PlayRemoveGscHooks(); return reply.c_str(); }
         if (c == "check")
@@ -13753,9 +14574,27 @@ namespace
             // Team Create: a peer's edit arrives as an in-place import that is selected for a moment. It is published like the follow-up after a delete:
             // brushes back at their compiled hull drop their live twin instead of getting one. No game, no Live Edit: nothing to do.
             if (!g_playLivePreview || !PlayLiveEditBuild() || !g_playLiveShared || !g_playLiveBridgeInjected) { reply = "Live Edit: no running game"; return reply.c_str(); }
+            {
+                // assets that came with the session: gdt.db is read again
+                static uint64_t seen = 0;
+                const uint64_t time = PlayFileTime(PlayJoin(PlayJoin(PlayToolsRoot(PlayGameRoot()), L"gdtdb"), L"gdt.db"));
+                if (time != seen) { if (seen) PlayGdtSqlClose(); seen = time; }
+            }
             PlayPublishSettledSelection(GetTickCount64(),true);
+            g_playPeerDueMs = GetTickCount64() + 150; g_playPeerPasses = 2;
             reply = "Live Edit: the peer's import was published.";
             return reply.c_str();
+        }
+        if (c == "live peer changed")   // Team Create: a peer's edit went in without an import (a delete)
+        {
+            g_playPeerDueMs = GetTickCount64() + 150; g_playPeerPasses = 2;
+            return "ok";
+        }
+        if (c == "live diff")   // compare the whole open map with the running level now (test loops)
+        {
+            if (!g_playBakedHullsLoaded || !PlayDiffHostReady()) return "no reference: no running level of this map";
+            PlayPublishDifferences(GetTickCount64());
+            reply = "compared, " + std::to_string(g_playLiveRegistry.size()) + " live object(s)"; return reply.c_str();
         }
         if (c == "live bake")   // export Radiant's built lighting, link, swap it into the running game
         {
@@ -13891,6 +14730,8 @@ namespace
         }
         if (c == "live reconcile")   // run the hide / prefab / model / fill reconcile now (test loops, the tick needs a running game)
         {
+            PlayTryPublishSelectionEdit(GetTickCount64(), true);
+            PlayReconcileLiveRegistryDeletes(GetTickCount64(), true);
             PlayReconcileLiveHides(GetTickCount64(), true);
             size_t hides=0; for (const auto& h:g_playLiveHides) if (h.second.active) ++hides;
             size_t prefabsHidden=0; for (const auto& b:g_playBakedPrefabs) if (b.second.hidden) ++prefabsHidden;
@@ -13938,13 +14779,14 @@ extern "C" MODTOOLS_PLUGIN_EXPORT const ModToolsPluginApi* ModToolsPluginEntry(M
     api.apiVersion = MODTOOLS_PLUGIN_API_VERSION;
     api.name = "PlayTest";
     api.displayName = "Play Test";
-    api.version = "1.0.1";
+    api.version = "1.0.2";
     api.author = "Figglebottom and SaintVertigo";
     api.description = "Play test your maps within Radiant, see edits live while playing, and join a Team Create host's game.";
     api.url = "https://github.com/Aidan601/MTPlugins/tree/main/plugins/PlayTest";
     api.OnLoad = OnLoad;
     api.OnUnload = OnUnload;
     api.OnTick = OnTick;
+    api.OnMapLoading = OnMapLoading;
     api.OnMapLoaded = OnMapLoaded;
     api.OnBeforeScopeChange = OnBeforeScopeChange;
     api.OnScopeChanged = OnScopeChanged;

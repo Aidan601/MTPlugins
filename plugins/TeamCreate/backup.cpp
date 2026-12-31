@@ -239,6 +239,30 @@ namespace backup
             presence::Notice("Could not back up your map before the session: " + Narrow(err) + " Your saves overwrite it without a copy.");
     }
 
+    bool SaveText(const std::wstring& path, const std::string& text)
+    {
+        if (path.empty()) return false;
+        const std::wstring dir = DirFor(path), stem = Stem(path);
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        std::wstring dst;
+        HANDLE h = INVALID_HANDLE_VALUE;
+        for (int i = 0; i < 5 && h == INVALID_HANDLE_VALUE; ++i)     // the session snapshot may own this second
+        {
+            if (i) Sleep(300);
+            dst = dir + L"\\" + stem + L"_" + Stamp() + L".map";
+            h = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+        if (h == INVALID_HANDLE_VALUE) { LOG("backup: WARNING cannot write %S (error %lu)", dst.c_str(), GetLastError()); return false; }
+        DWORD done = 0;
+        const bool ok = WriteFile(h, text.data(), DWORD(text.size()), &done, nullptr) && done == text.size();
+        CloseHandle(h);
+        LOG("backup: this PC's version of the map %s %S", ok ? "saved as" : "COULD NOT be saved as", dst.c_str());
+        if (!ok) { DeleteFileW(dst.c_str()); return false; }
+        { std::lock_guard<std::mutex> lock(g_mutex); g_made.push_back(dst); }
+        Prune(dir, stem, Cfg().backupKeep);
+        return true;
+    }
+
     bool BeforeWrite(const std::wstring& path)
     {
         std::wstring err;

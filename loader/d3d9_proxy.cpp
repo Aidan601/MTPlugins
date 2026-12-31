@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <string>
+#include "updateset.h"
 
 #pragma comment(lib, "shlwapi.lib")
 
@@ -84,6 +85,26 @@ namespace
         return g_real ? GetProcAddress(g_real, name) : nullptr;
     }
 
+    // Swaps in a downloaded update before the host is loaded. The mutex is held until it is, so a second program cannot swap in between.
+    HANDLE SwapUpdate(const std::wstring& dll)
+    {
+        SetEnvironmentVariableW(L"MTPLUGINS_REVERTED", nullptr);        // a parent's
+        SetEnvironmentVariableW(L"MTPLUGINS_LOADER", L"2");             // tells the host that this loader does it
+        std::wstring dir = dll.substr(0, dll.find_last_of(L"\\/"));
+        const size_t cut = dir.find_last_of(L"\\/");
+        if (cut == std::wstring::npos || _wcsicmp(dir.c_str() + cut, L"\\plugins") != 0) return nullptr;
+        std::wstring cl = GetCommandLineW();
+        CharLowerBuffW(&cl[0], static_cast<DWORD>(cl.size()));
+        if (cl.find(L" -led") != std::wstring::npos) return nullptr;    // the launcher's light bake: no window, never settles
+        HANDLE m = CreateMutexW(nullptr, FALSE, L"Local\\MTPlugins.UpdateSet");
+        if (!m) return nullptr;
+        const DWORD w = WaitForSingleObject(m, 15000);
+        if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { CloseHandle(m); return nullptr; }
+        const std::wstring reverted = updateset::LoaderStep(dir.substr(0, cut), ProcessName(), Log);
+        if (!reverted.empty()) SetEnvironmentVariableW(L"MTPLUGINS_REVERTED", reverted.c_str());
+        return m;
+    }
+
     DWORD WINAPI LoadHostThread(LPVOID)
     {
         // runs after the loader lock is released, so LoadLibraryW is safe, and still before Radiant's main()
@@ -122,8 +143,10 @@ namespace
             Log(L"host already loaded in this process, nothing to do");
             return 0;
         }
+        const HANDLE swap = SwapUpdate(dll);
         if (!PathFileExistsW(dll.c_str()))
         {
+            if (swap) { ReleaseMutex(swap); CloseHandle(swap); }
             Log(L"host NOT found: %s  (set [loader] dll= in RadiantLoader.ini)", dll.c_str());
             return 0;
         }
@@ -132,8 +155,10 @@ namespace
         if (delay > 0) Sleep(static_cast<DWORD>(delay));
 
         HMODULE h = LoadLibraryW(dll.c_str());
+        const DWORD error = GetLastError();
+        if (swap) { ReleaseMutex(swap); CloseHandle(swap); }
         if (h) Log(L"loaded %s into %s (pid %lu)", dll.c_str(), self.c_str(), GetCurrentProcessId());
-        else   Log(L"LoadLibrary FAILED for %s (%lu)", dll.c_str(), GetLastError());
+        else   Log(L"LoadLibrary FAILED for %s (%lu)", dll.c_str(), error);
         return 0;
     }
 }
@@ -213,7 +238,7 @@ extern "C"
     }
 
     // marker export: --install-loader / --uninstall-loader tell our d3d9.dll from someone else's with it
-    __declspec(dllexport) const char* RadiantPluginsLoader(void) { return "RadiantPlugins loader 1.0"; }
+    __declspec(dllexport) const char* RadiantPluginsLoader(void) { return "RadiantPlugins loader 1.1"; }
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)

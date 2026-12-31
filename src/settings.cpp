@@ -578,8 +578,10 @@ namespace settings
         qt::BoxAddWidget(box, g_status);
         void* buttons = qt::HBox();
         g_btnReset = qt::PushButton("Restore defaults", g_panel);
+        qt::NoAutoDefault(g_btnReset);
         qt::SetToolTip(g_btnReset, "Set every setting of the selected plugin back to its default");
         g_btnFile = qt::PushButton("Edit settings file", g_panel);
+        qt::NoAutoDefault(g_btnFile);
         qt::SetToolTip(g_btnFile, "Open the plugin's .ini file, which also holds settings not listed here");
         qt::Connect(g_btnReset, qt::Signal::ButtonClicked, ClickThunk, g_btnReset);
         qt::Connect(g_btnFile, qt::Signal::ButtonClicked, ClickThunk, g_btnFile);

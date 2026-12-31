@@ -6,6 +6,32 @@ under the terms of the GNU General Public License as published by the
 Free Software Foundation, version 3. The full license text follows the
 additional terms below.
 
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
+Public License for more details.
+
+You may install and use MTPlugins freely. The terms below matter when you
+copy, change or share it.
+
+                      WHAT THIS LICENSE DOES NOT COVER
+
+Game content. APE+ comes with player animations, weapon and movement
+sounds, animation scripts, a player skeleton and sky lighting taken or made
+from Call of Duty: Black Ops III (some skies from a community asset pack),
+and with changed copies of asset editor scripts from its mod tools. The
+MTPlugins logo shows the icons of the mod tools. These belong to their
+owners, are not under the GNU GPL, and Figglebottom gives no rights to them.
+They are meant only for use with Black Ops III and its mod tools.
+
+Other projects. MinHook (BSD 2-clause license), meshoptimizer (MIT license)
+and DXVK (zlib license) keep their own licenses. Setup installs their full
+texts as bin\plugins\MTPlugins-NOTICES.txt. In the source code they are
+installer/NOTICES.txt.
+
+MTPlugins is not affiliated with or endorsed by Activision or Treyarch.
+Call of Duty and Black Ops are trademarks of Activision.
+
                 ADDITIONAL TERMS UNDER SECTION 7 OF THE GNU GPL v3
 
 Under section 7(b) of the GNU General Public License version 3, the

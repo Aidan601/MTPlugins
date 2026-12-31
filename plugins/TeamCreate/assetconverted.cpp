@@ -189,7 +189,9 @@ namespace assetfiles
         return !KeyOf(parts[4]).empty();
     }
 
-    ConvertedCache::ConvertedCache(const fs::path& convertRoot) : root_(convertRoot) {}
+    ConvertedCache::ConvertedCache(const fs::path& convertRoot, HashCache* hashes) : root_(convertRoot), hashes_(hashes) {}
+    static std::string Hex(const std::string& s) { std::string o; char h[3]; for (unsigned char c : s) { snprintf(h, 3, "%02x", c); o += h; } return o; }
+    static std::string Unhex(const std::string& s) { std::string o; for (size_t i = 0; i + 1 < s.size(); i += 2) o += char(strtoul(s.substr(i, 2).c_str(), nullptr, 16)); return o; }
 
     bool ConvertedCache::Stat(const fs::path& path, uint64_t& size, int64_t& time)
     {
@@ -246,7 +248,13 @@ namespace assetfiles
         Seen& seen = radiantHashes_[source.wstring()];
         if (seen.hash.empty() || seen.size != size || seen.time != time)
         {
-            try { seen.hash = RadiantHash(Read(source)); seen.size = size; seen.time = time; }
+            try
+            {
+                std::string hex;
+                if (hashes_ && hashes_->Get('r', source, size, time, hex) && hex.size() == 32) seen.hash = Unhex(hex);
+                else { seen.hash = RadiantHash(Read(source)); if (hashes_) hashes_->Put('r', source, size, time, Hex(seen.hash)); }
+                seen.size = size; seen.time = time;
+            }
             catch (...) { radiantHashes_.erase(source.wstring()); return out; }
         }
         if (!mesh)
@@ -288,7 +296,13 @@ namespace assetfiles
         Seen& seen = fileHashes_[file.wstring()];
         if (seen.hash.empty() || seen.size != size || seen.time != time)
         {
-            try { std::string bytes = Read(file, size_t(ConvertedMax)); seen.hash = Hash(bytes); seen.size = bytes.size(); seen.time = time; }
+            try
+            {
+                std::string hash;
+                if (hashes_ && hashes_->Get('c', file, size, time, hash) && hash.size() == 16) { seen.hash = hash; seen.size = size; }
+                else { std::string bytes = Read(file, size_t(ConvertedMax)); seen.hash = Hash(bytes); seen.size = bytes.size(); if (hashes_ && bytes.size() == size) hashes_->Put('c', file, size, time, seen.hash); }
+                seen.time = time;
+            }
             catch (...) { fileHashes_.erase(file.wstring()); return false; }
         }
         out.path = path; out.hash = seen.hash; out.size = uint32_t(seen.size); return true;

@@ -10,20 +10,34 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup><OutDir>$(SolutionDir)build\$(Configuration)\plugins\LauncherPlus\</OutDir><IntDir>$(SolutionDir)build\obj\$(ProjectName)\$(Configuration)\</IntDir><TargetName>BuildPlusLightRT</TargetName></PropertyGroup>
   <ItemDefinitionGroup>
-    <ClCompile><WarningLevel>Level3</WarningLevel><SDLCheck>true</SDLCheck><LanguageStandard>stdcpp17</LanguageStandard><PrecompiledHeader>NotUsing</PrecompiledHeader><RuntimeLibrary>MultiThreaded</RuntimeLibrary><Optimization>MaxSpeed</Optimization><FloatingPointModel>Precise</FloatingPointModel><PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\..\RadiantPlus;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    <ClCompile><WarningLevel>Level3</WarningLevel><SDLCheck>true</SDLCheck><LanguageStandard>stdcpp17</LanguageStandard><PrecompiledHeader>NotUsing</PrecompiledHeader><RuntimeLibrary>MultiThreaded</RuntimeLibrary><Optimization>MaxSpeed</Optimization><FloatingPointModel>Precise</FloatingPointModel><PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\..\RadiantPlus;$(ProjectDir)..\..\..\sdk;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
     <Link><SubSystem>Windows</SubSystem><GenerateDebugInformation>true</GenerateDebugInformation></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <!-- The bake module is RadiantPlus's (one source for the editor and the launcher's Light step). -->
     <ClCompile Include="BuildPlusLightRT.cpp" />
     <ClCompile Include="light_prefetch.cpp" />
+    <ClCompile Include="light_load.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_guiding.cpp" />
     <ClCompile Include="..\..\RadiantPlus\cone_correct.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_fill.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\bake_worldspawn.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\bake_export.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\bake_sun.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\bake_probes.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\bake_halfimages.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_gather.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_tracecache.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_lowrays.cpp" />
     <ClCompile Include="..\..\RadiantPlus\ray_guiding.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\assettouch.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\facearray.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\filesearch.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\filtercache.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\lightbounds.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\lightpairs.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\matpin.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\meshload.cpp" />
     <ClCompile Include="..\..\..\src\third_party\minhook\src\buffer.c" />
     <ClCompile Include="..\..\..\src\third_party\minhook\src\hook.c" />
     <ClCompile Include="..\..\..\src\third_party\minhook\src\trampoline.c" />

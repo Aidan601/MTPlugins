@@ -17,6 +17,8 @@ bool Command(const std::string& command, std::string& reply);
 bool HidingMap();
 // True during the same frames: the brush collection walks (entity helpers, the selection) are skipped too.
 bool HidingMapHelpers();
+// True while a hidden frame of the previews is drawn.
+bool HiddenFrame();
 // Enter/Leave Prefab: the levels above keep their fx list for "All In Use Top". Plugin OnBeforeScopeChange, OnScopeChanged.
 void BeforeScopeChange();
 void ScopeChanged(int depth);
