@@ -54,6 +54,7 @@ namespace
         { I, "bake", "budget_ms", "8", "Bake step budget per tick (ms)", nullptr, "Light bake", A, 0, 200, nullptr, "@config" },
         { I, "bake", "redraw_ms", "500", "3D redraw interval while baking (ms)", nullptr, "Light bake", A, 0, 10000, nullptr, "@config" },
         { C, "bake", "world_cache", "1", "Worldspawn search cache", "Large maps start baking sooner: the worldspawn is searched once per bake", "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
+        { C, "bake", "export_lean", "1", "Lean light export", "Writes the finished light without extra copies in memory: gigabytes less at the end of a large bake", "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
         { C, "bake", "fill_cache", "1", "Free-space fill neighbour cache", nullptr, "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
         { C, "bake", "fill_fast", "1", "Fast fill plane fits", nullptr, "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },
         { C, "bake", "gather_fast", "1", "Fast voxel gather", "Bit-identical, about 30 % faster per bounce", "Light bake", A | R, 0, 0, kOnVerifyOff, nullptr },

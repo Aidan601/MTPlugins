@@ -21,6 +21,7 @@
     <ClCompile Include="..\..\RadiantPlus\cone_correct.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_fill.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_worldspawn.cpp" />
+    <ClCompile Include="..\..\RadiantPlus\bake_export.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_gather.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_tracecache.cpp" />
     <ClCompile Include="..\..\RadiantPlus\bake_lowrays.cpp" />
