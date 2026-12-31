@@ -10,8 +10,8 @@
     }
   ],
   "files": {
-    "url": "https://github.com/Aidan601/MTPlugins/releases/download/experimental-1.2.1.2/MTPlugins-files-1.2.1.2.json",
-    "sha256": "5a77235a1552a7fd655ad99c478779e0bf14b04c20e080ea4e72f5add33c0135",
+    "url": "https://github.com/Aidan601/MTPlugins/releases/download/experimental-1.2.1.2/MTPlugins-files-1.2.1.2-2.json",
+    "sha256": "3b84070c154588ec399fde90e94e5022cac9e3063f70baa648eea774995a2d70",
     "from": "1.2.1.1",
     "setup": "d632311c589cefc2"
   }
