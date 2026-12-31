@@ -104,8 +104,8 @@ namespace brff
         const int kDistExtra[32] = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13,0,0 };
     }
 
-    // A zlib stream into exactly outLen bytes (the fastfile's blocks say their decompressed size).
-    inline bool Inflate(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen)
+    // A zlib stream into exactly outLen bytes (the fastfile's blocks say their decompressed size), with `made` into at most that many.
+    inline bool Inflate(const uint8_t* in, size_t inLen, uint8_t* out, size_t outLen, size_t* made = nullptr)
     {
         using namespace detail;
         if (inLen < 2 || (in[0] & 15) != 8 || ((in[0] << 8) | in[1]) % 31 != 0 || (in[1] & 32)) return false;
@@ -184,7 +184,7 @@ namespace brff
             }
             if (last) break;
         }
-        return o == outLen;
+        if (made) { *made = o; return true; } return o == outLen;
     }
 
     // ---- fastfile -----------------------------------------------------------------------------------------------

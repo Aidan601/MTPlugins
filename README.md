@@ -1,4 +1,4 @@
-> **Experimental branch.** This is the code of the newest experimental build (1.2.1.1), ahead of the 1.2.1 release. The released code is on [main](https://github.com/Aidan601/MTPlugins).
+> **Experimental branch.** This is the code of the newest experimental build (1.2.1.2), ahead of the 1.2.1 release. The released code is on [main](https://github.com/Aidan601/MTPlugins).
 
 <h1 align="center"><img src="assets/logo-wide.png" alt="MTPlugins" width="640"></h1>
 

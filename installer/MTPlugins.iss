@@ -287,6 +287,7 @@ Type: filesandordirs; Name: "{app}\bin\plugins\LauncherPlus\linker_state"
 Type: filesandordirs; Name: "{app}\radiant\fx_thumbs"
 Type: filesandordirs; Name: "{localappdata}\RadiantPlugins\TeamCreate\asset_cache"
 Type: files; Name: "{localappdata}\RadiantPlugins\TeamCreate\asset_hashes.txt"
+Type: filesandordirs; Name: "{localappdata}\RadiantPlugins\WalkMode"
 
 [Code]
 function IsGameDir(const Dir: String): Boolean;
