@@ -220,6 +220,7 @@ namespace
         g_cam = cam;
         const int64_t r = g_oUpdateGI(cam, tickMode);
         br::bakesun::AfterUpdate();
+        br::bakeprobes::AfterUpdate();
         if (g_timeline && cam) { try { Timeline(cam); } catch (...) {} }
         return r;
     }
@@ -260,7 +261,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI BuildPlusLightStart(void*)
         br::bakeworld::Setup(env);
         br::bakeexport::Setup(env);
         br::bakesun::Setup(env, false);
-        br::bakeprobes::Setup(env);
+        br::bakeprobes::Setup(env, true);
         br::bakefill::Setup(env);
         br::bakegather::Setup(env);
         br::halfimages::Setup(env);

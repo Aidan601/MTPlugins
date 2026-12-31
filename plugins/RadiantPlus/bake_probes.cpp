@@ -1,5 +1,7 @@
 // Memory of the probes given back early, see bake_probes.h.
 #include "bake_probes.h"
+#include "bake_halfimages.h"
+#include "bake_export.h"
 #include <windows.h>
 #include <intrin.h>
 #include <atomic>
@@ -9,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace br::bakeprobes
 {
@@ -57,10 +60,42 @@ void __fastcall hk_Pack(Byte* store, void* voxels)
 void DropPacked(Byte* probe);
 void __fastcall hk_Clear(Byte* store) { DropPacked(store - 0x5E0); o_Clear(store); }
 
-// ---- the probes' arrays, one entry a voxel each: 196 bytes together
+// ---- the probes' working arrays, in the Light step ------------------------------------------------------------------------------------
+// One entry a voxel each, 196 bytes together, and three sets of images (9 sizes of 6 faces): used by the bounces, the smoothing and the final
+// images, not by the export. The Light step ends with the export, so they go before it. In an open Radiant they stay: an edited light starts
+// from them.
+const size_t kProbes = 6664, kProbeSize = 112, kProbeData = 0x28;   // CCamWnd: vector of probes, each with its ProbeBakeData*
 const struct { size_t at, size; } kArrays[] = { { 0x550, 72 }, { 0x6D8, 72 }, { 0x6B8, 24 }, { 0x688, 12 }, { 0x6A0, 12 }, { 0x5C8, 4 } };
+const struct { size_t at, texel; } kImages[] = { { 0x11A8, 16 }, { 0x788, 4 }, { 0xC98, 4 } };
+const uintptr_t kDelete = 0x140B894F0;
+std::atomic<u64> g_freed{0}, g_freedImages{0}, g_strange{0};
+// Radiant empties its list of probes when the bake is over, before the export: the list is kept here, each probe held by its shared pointer.
+struct Held { Byte* data; long* use; };
+std::vector<Held> g_probes; bool g_keepProbes = false;
+void LetGo(long* use)                      // a shared pointer's counters: +8 its owners, +12 its watchers
+{
+    auto call = [&](int k) { (*reinterpret_cast<void(__fastcall***)(void*)>(use))[k](use); };
+    if (InterlockedDecrement(use + 2)) return;
+    call(0); if (!InterlockedDecrement(use + 3)) call(1);
+}
+void KeepProbes()
+{
+    Byte* cam = g_env.camWnd ? static_cast<Byte*>(g_env.camWnd()) : nullptr;
+    if (!cam) return;
+    Byte *p = Read<Byte*>(cam, kProbes), *e = Read<Byte*>(cam, kProbes + 8);
+    if (p == e || size_t(e - p) / kProbeSize == g_probes.size()) return;
+    std::vector<Held> now;
+    for (; p != e; p += kProbeSize)
+    {
+        Held h{ Read<Byte*>(p, kProbeData), Read<long*>(p, kProbeData + 8) };
+        if (!h.data || !h.use || reinterpret_cast<Byte*>(h.use) + 16 != h.data) { now.push_back({}); continue; }   // counters and probe are one block, or this is something else
+        InterlockedIncrement(h.use + 2); now.push_back(h);
+    }
+    for (Held& h : g_probes) if (h.use) LetGo(h.use);
+    g_probes.swap(now);
+}
 
-// ---- packed between the jobs -----------------------------------------------------------------------------------------
+// ---- the same arrays, packed between the jobs -----------------------------------------------------------------------------------------
 // Only the jobs of their own probe use them: its trace, its bounces and its final pass. Most voxels hold nothing (3 in 4 on a large map), so
 // between two jobs an array keeps one bit a voxel, "not the same as the one before", and the entries of those voxels. Each job finds its
 // arrays as the last one left them, byte for byte.
@@ -169,6 +204,35 @@ int64_t __fastcall hk_Bounce(Byte** ctx)
     return r;
 }
 
+void FreeArrays()
+{
+    const auto release = reinterpret_cast<void(__fastcall*)(void*)>(At(kDelete)); unsigned held = 0;
+    for (Held& h : g_probes)
+    {
+        if (!h.use) continue;
+        ++held; Byte* d = h.data; DropPacked(d); br::halfimages::Unshare(d);
+        const u64 voxels = u64(Read<u32>(d, 0x60)) * Read<u32>(d, 0x64) * Read<u32>(d, 0x68);
+        auto let = [&](size_t at, u64 bytes, std::atomic<u64>& sum)
+        {
+            Table t = Read<Table>(d, at);
+            if (!t.begin) return;
+            if (t.end < t.begin || t.cap < t.end || u64(t.end - t.begin) != bytes)   // not what it is taken for: left alone
+            {
+                if (at < 0x11A8 + 0x510 && at >= 0x11A8 && u64(t.end - t.begin) * 2 == bytes) { sum += t.end - t.begin; release(t.begin); t = {}; memcpy(d + at, &t, sizeof t); return; }   // bake_halfimages.h
+                if (!g_strange++) Log("bake: array +" + std::to_string(at) + " of " + std::to_string(t.end - t.begin) + " bytes, not " + std::to_string(bytes));
+                return;
+            }
+            sum += t.cap - t.begin; release(t.begin); t = {}; memcpy(d + at, &t, sizeof t);
+        };
+        for (auto& a : kArrays) let(a.at, voxels * a.size, g_freed);
+        for (auto& m : kImages) for (u32 size = 0; size < 9; ++size) for (u32 face = 0; face < 6; ++face)
+            let(m.at + 0x90 * size + 0x18 * face, u64(256 >> size) * (256 >> size) * m.texel, g_freedImages);
+        LetGo(h.use);
+    }
+    Log("bake: " + std::to_string(held) + " of " + std::to_string(g_probes.size()) + " probes held"); g_probes.clear();
+    Log("bake: " + std::to_string(g_freed.load() >> 20) + " MB of the probes' working arrays and " + std::to_string(g_freedImages.load() >> 20) + " MB of their images freed before the export, " + std::to_string(g_strange.load()) + " arrays of another size left");
+}
+
 bool SetupHits()
 {
     if (!Known(kHitCode)) return false;
@@ -176,6 +240,8 @@ bool SetupHits()
     return Hook(kClear, &hk_Clear, &o_Clear) && Hook(kPack, &hk_Pack, &o_Pack);
 }
 }
+
+void AfterUpdate() { if (g_keepProbes) KeepProbes(); }
 
 std::string Status()
 {
@@ -186,10 +252,11 @@ std::string Status()
     return buf;
 }
 
-void Setup(const br::bakeguide::Env& env)
+void Setup(const br::bakeguide::Env& env, bool lightStep)
 {
     g_env = env;
     auto on = [&](const char* key) { return !env.get || env.get(key, "1") != "0"; };
+    if (lightStep && on("probe_memory")) g_keepProbes = true, br::bakeexport::OnExport(&FreeArrays);
     if (on("hits_memory") && !(g_hits = SetupHits())) Log("bake: hits_memory unavailable (code or detours)");
     // It lives on the hooks above, which say when a probe ends.
     if (on("probe_pack") && g_hits && Known(kPackCode)) g_pack = Hook(kUpload, &hk_Upload, &o_Upload) && Hook(kBounceJob, &hk_Bounce, &o_Bounce) && Hook(kFinal, &hk_Final, &o_Final) && Hook(kTraceCall, &hk_Trace, &o_Trace);

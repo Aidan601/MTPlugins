@@ -8919,7 +8919,7 @@ namespace
             br::bakeworld::Setup(env);
             br::bakeexport::Setup(env);
             br::bakesun::Setup(env, true);
-            br::bakeprobes::Setup(env);
+            br::bakeprobes::Setup(env, false);
             br::bakefill::Setup(env);
             br::bakegather::Setup(env);
             br::halfimages::Setup(env);
