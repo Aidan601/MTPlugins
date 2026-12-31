@@ -1,17 +1,17 @@
 {
-  "tag_name": "1.2.1.1",
-  "html_url": "https://github.com/Aidan601/MTPlugins/releases/tag/experimental-1.2.1.1",
-  "body": "- New: Walk Mode in Play Test. Press Walk in the Play Test pane to walk through your map in Radiant's 3D view, with the game's movement and the map's own scripts, without building or starting BO3.\n- Walk Mode with Team Create: people who walk through the same map see each other.\n- APE+: lights in effects light the preview's models, and effect trails are drawn.\n- APE+: beams repeat their texture and hide behind models, and effects start, move and turn more like in the game.",
+  "tag_name": "1.2.1.2",
+  "html_url": "https://github.com/Aidan601/MTPlugins/releases/tag/experimental-1.2.1.2",
+  "body": "- Walk Mode shows the zombies HUD: points, ammo, perks, power-ups, round and scoreboard, or your map's own Lua HUD. It is read from your own Black Ops III files, nothing to set up. The first walk reads them once, which takes a few seconds.\n- Walk Mode: hints and prompts use the game's own texts.",
   "assets": [
     {
-      "name": "MTPlugins-Setup-1.2.1.1.exe",
-      "browser_download_url": "https://github.com/Aidan601/MTPlugins/releases/download/experimental-1.2.1.1/MTPlugins-Setup-1.2.1.1.exe",
-      "digest": "sha256:24b07bc67a560ed0f351c92e41810d0afa85af56a3b0e7ea39e4632f2a9c7225"
+      "name": "MTPlugins-Setup-1.2.1.2.exe",
+      "browser_download_url": "https://github.com/Aidan601/MTPlugins/releases/download/experimental-1.2.1.2/MTPlugins-Setup-1.2.1.2.exe",
+      "digest": "sha256:d087983e7ee5b3b52ffcb7373b9c915a105806ac5f1c969c35a77bd809ace248"
     }
   ],
   "files": {
-    "url": "https://github.com/Aidan601/MTPlugins/releases/download/experimental-1.2.1.1/MTPlugins-files-1.2.1.1.json",
-    "sha256": "380722d88e69159d8316523c955aa8c4c05219dce613494805a5cbff23aa904d",
+    "url": "https://github.com/Aidan601/MTPlugins/releases/download/experimental-1.2.1.2/MTPlugins-files-1.2.1.2.json",
+    "sha256": "5a77235a1552a7fd655ad99c478779e0bf14b04c20e080ea4e72f5add33c0135",
     "from": "1.2.1.1",
     "setup": "d632311c589cefc2"
   }
