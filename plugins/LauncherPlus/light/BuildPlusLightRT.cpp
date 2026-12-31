@@ -11,6 +11,7 @@
 #include "../../RadiantPlus/bake_guiding.h"
 #include "../../RadiantPlus/bake_fill.h"
 #include "../../RadiantPlus/bake_export.h"
+#include "../../RadiantPlus/bake_sun.h"
 #include "../../RadiantPlus/bake_worldspawn.h"
 #include "../../RadiantPlus/bake_gather.h"
 #include "../../RadiantPlus/bake_tracecache.h"
@@ -216,6 +217,7 @@ namespace
         }
         g_cam = cam;
         const int64_t r = g_oUpdateGI(cam, tickMode);
+        br::bakesun::AfterUpdate();
         if (g_timeline && cam) { try { Timeline(cam); } catch (...) {} }
         return r;
     }
@@ -255,6 +257,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI BuildPlusLightStart(void*)
         br::bakeguide::Setup(env);
         br::bakeworld::Setup(env);
         br::bakeexport::Setup(env);
+        br::bakesun::Setup(env, false);
         br::bakefill::Setup(env);
         br::bakegather::Setup(env);
         br::baketrace::Setup(env, dir + L"\\trace_cache");
@@ -283,6 +286,7 @@ namespace
         Log(summary.c_str());
         Log(br::bakeworld::Status().c_str());
         Log(br::bakeexport::Status().c_str());
+        Log(br::bakesun::Status().c_str());
         Log(br::bakefill::Status().c_str());
         Log(br::bakegather::Status().c_str());
         Log(br::baketrace::Status().c_str());
